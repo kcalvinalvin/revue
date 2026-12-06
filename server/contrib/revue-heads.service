@@ -1,0 +1,7 @@
+[Unit]
+Description=revue-heads — save GitHub PR head commits into immutable local mirror refs
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/go/bin/revue-heads -login kcalvinalvin -repos utreexo/utreexo,utreexo/utreexod,btcsuite/btcd,utreexo/rustreexo,bitcoin/bitcoin

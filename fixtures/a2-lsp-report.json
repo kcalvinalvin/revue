@@ -1,0 +1,63 @@
+[
+  {
+    "name": "go",
+    "shellFile": "/home/calvin/bitcoin-projects/btcd/shell.nix",
+    "ok": true,
+    "durationNs": 2031115444,
+    "durationMs": 2031,
+    "targetUri": "file:///home/calvin/bitcoin-projects/btcd-utxocache-fresh-flag/blockchain/utxoviewpoint.go",
+    "targetLine": 43
+  },
+  {
+    "name": "rust",
+    "shellFile": "/home/calvin/bitcoin-projects/rustreexo/shell.nix",
+    "ok": true,
+    "durationNs": 8094585459,
+    "durationMs": 8094,
+    "targetUri": "file:///home/calvin/bitcoin-projects/rustreexo/rustreexo/src/accumulator/stump.rs",
+    "targetLine": 69
+  },
+  {
+    "name": "python",
+    "shellFile": "/home/calvin/bitcoin-projects/pytreexo/shell.nix",
+    "ok": false,
+    "durationNs": 258746977,
+    "durationMs": 258,
+    "error": "wait initialize: EOF (stderr: ...\n         at /nix/store/xqp0sr52bkldfw5fd35r3x1b4pxq8vhg-nixos-26.05/nixos/lib/customisation.nix:403:17:\n          402|       commonAttrs =\n          403|         drv // (listToAttrs outputsList) // { all = map (x: x.value) outputsList; } // passthru;\n             |                 ^\n          404|\n\n       (stack trace truncated; use '--show-trace' to show the full, detailed trace)\n\n       error: `env` must be an attribute set of environment variables. Set `env.env` or pick a more specific name.)"
+  },
+  {
+    "name": "python (server shell)",
+    "shellFile": "/home/calvin/bitcoin-projects/revue/server/shells/python.nix",
+    "ok": true,
+    "durationNs": 1410892761,
+    "durationMs": 1410,
+    "targetUri": "file:///home/calvin/bitcoin-projects/pytreexo/pytreexo.py",
+    "targetLine": 96
+  },
+  {
+    "name": "cpp",
+    "shellFile": "/home/calvin/bitcoin-projects/bitcoin-core/shell.nix",
+    "ok": false,
+    "durationNs": 244099948,
+    "durationMs": 244,
+    "error": "wait initialize: EOF (stderr: ...\n         at /nix/store/xqp0sr52bkldfw5fd35r3x1b4pxq8vhg-nixos-26.05/nixos/lib/customisation.nix:403:17:\n          402|       commonAttrs =\n          403|         drv // (listToAttrs outputsList) // { all = map (x: x.value) outputsList; } // passthru;\n             |                 ^\n          404|\n\n       (stack trace truncated; use '--show-trace' to show the full, detailed trace)\n\n       error: `env` must be an attribute set of environment variables. Set `env.env` or pick a more specific name.)"
+  },
+  {
+    "name": "cpp (server shell)",
+    "shellFile": "/home/calvin/bitcoin-projects/revue/server/shells/bitcoin-core.nix",
+    "ok": true,
+    "durationNs": 3413854197,
+    "durationMs": 3413,
+    "targetUri": "file:///home/calvin/bitcoin-projects/bitcoin-core/bitcoin/src/chain.h",
+    "targetLine": 378
+  },
+  {
+    "name": "lean",
+    "shellFile": "/home/calvin/bitcoin-projects/lean-oracle/shell.nix",
+    "ok": true,
+    "durationNs": 1597983377,
+    "durationMs": 1597,
+    "targetUri": "file:///home/calvin/bitcoin-projects/lean-oracle/lean/LeanOracle.lean",
+    "targetLine": 55
+  }
+]

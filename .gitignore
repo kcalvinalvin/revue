@@ -1,0 +1,18 @@
+# Build artifacts
+/bin/
+*.exe
+*.test
+*.out
+
+# Swift / Xcode
+ios/.build/
+ios/Packages/RevueCore/.build/
+ios/RevueApp/Revue.xcodeproj/
+ios/DerivedData/
+*.xcuserdata
+*.xcuserstate
+
+# Runtime state & local configs
+/state/
+*.local.json
+.DS_Store

@@ -1,0 +1,12 @@
+[Unit]
+Description=revued — iPad code review server (loopback behind tailscale serve)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/go/bin/revued -listen 127.0.0.1:8790 -fixture %h/bitcoin-projects/revue/fixtures/btcd-12-commits.json
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
