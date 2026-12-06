@@ -1,0 +1,149 @@
+name: iPadOS Build & TestFlight Upload
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      upload_testflight:
+        description: "Archive and upload signed build to TestFlight"
+        type: boolean
+        default: true
+      bundle_id:
+        description: "Override Bundle Identifier (defaults to info.kcalvinalvin.revue)"
+        type: string
+        default: "info.kcalvinalvin.revue"
+
+jobs:
+  build-and-testflight:
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Run pure-Swift RevueCore unit tests
+        run: |
+          cd ios/Packages/RevueCore
+          swift test
+
+      - name: Install XcodeGen and generate Xcode project
+        run: |
+          brew install xcodegen
+          cd ios/RevueApp
+          xcodegen generate
+
+      - name: Verify iPadOS Simulator build
+        run: |
+          xcodebuild build \
+            -project ios/RevueApp/Revue.xcodeproj \
+            -scheme RevueApp \
+            -configuration Debug \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath ios/DerivedData \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Archive & Upload to TestFlight (Cloud Managed Automatic Signing)
+        if: ${{ secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' && secrets.ASC_PRIVATE_KEY != '' && secrets.APPLE_TEAM_ID != '' && (github.event_name != 'workflow_dispatch' || inputs.upload_testflight) }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          BUNDLE_ID: ${{ inputs.bundle_id || secrets.APPLE_BUNDLE_ID || 'info.kcalvinalvin.revue' }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          KEY_DIR="$PWD/private_keys"
+          KEY_PATH="$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          mkdir -p "$KEY_DIR"
+
+          # Normalize .p8 private key whether stored as multi-line PEM, single-line PEM, or base64.
+          python3 - "$KEY_PATH" <<'PY'
+          import base64, os, re, sys
+
+          out_path = sys.argv[1]
+          raw = os.environ["ASC_PRIVATE_KEY"].strip()
+          if "BEGIN PRIVATE KEY" not in raw:
+              try:
+                  decoded = base64.b64decode(raw).decode("utf-8")
+                  if "BEGIN PRIVATE KEY" in decoded:
+                      raw = decoded
+              except Exception:
+                  pass
+
+          m = re.search(r"-----BEGIN PRIVATE KEY-----(.*?)-----END PRIVATE KEY-----", raw, re.S)
+          if m:
+              body = re.sub(r"\s+", "", m.group(1))
+              lines = [body[i:i+64] for i in range(0, len(body), 64)]
+              pem = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
+          else:
+              # Assume bare base64 DER body
+              body = re.sub(r"\s+", "", raw)
+              lines = [body[i:i+64] for i in range(0, len(body), 64)]
+              pem = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
+
+          with open(out_path, "w") as f:
+              f.write(pem)
+          os.chmod(out_path, 0o600)
+          PY
+
+          ARCHIVE_PATH="$PWD/build/Revue.xcarchive"
+          EXPORT_DIR="$PWD/build/export"
+          EXPORT_PLIST="$PWD/build/ExportOptions.plist"
+          mkdir -p "$PWD/build"
+
+          cat > "$EXPORT_PLIST" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>method</key>
+              <string>app-store-connect</string>
+              <key>destination</key>
+              <string>upload</string>
+              <key>signingStyle</key>
+              <string>automatic</string>
+              <key>teamID</key>
+              <string>${APPLE_TEAM_ID}</string>
+              <key>uploadSymbols</key>
+              <true/>
+              <key>manageAppVersionAndBuildNumber</key>
+              <false/>
+          </dict>
+          </plist>
+          EOF
+
+          echo "==> Archiving Revue (${BUNDLE_ID}, build ${BUILD_NUMBER})..."
+          xcodebuild archive \
+            -project ios/RevueApp/Revue.xcodeproj \
+            -scheme RevueApp \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+          echo "==> Cloud signing and uploading directly to TestFlight..."
+          xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportPath "$EXPORT_DIR" \
+            -exportOptionsPlist "$EXPORT_PLIST" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+          rm -rf "$KEY_DIR"
+          echo "==> Upload complete! Build ${BUILD_NUMBER} will appear in TestFlight after Apple processing."
