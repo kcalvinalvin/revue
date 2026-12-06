@@ -20,7 +20,7 @@ struct Stage1DiagnosticsView: View {
     let onToggleEdgeAudit: (Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var serverURL: String = UserDefaults.standard.string(forKey: "revue.serverURL") ?? "https://nixos.tailnet.ts.net:9443"
+    @State private var serverURL: String = UserDefaults.standard.string(forKey: RevueAPIClient.serverURLDefaultsKey) ?? RevueAPIClient.defaultServerURL
     @State private var a5aResult: String = "Not run yet"
     @State private var a3Result: String = "Not run yet"
     @State private var sseResult: String = "Not run yet"

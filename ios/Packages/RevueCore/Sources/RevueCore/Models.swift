@@ -63,6 +63,119 @@ public struct SyntaxSpan: Codable, Equatable, Sendable {
     public var isAnswerable: Bool { answerable ?? false }
 }
 
+// MARK: - Stage 2 Wire Models
+
+public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let repoName: String
+    public let repoPath: String
+    public let branch: String
+    public let baseRef: String
+    public let headSha: String
+    public let shortHead: String
+    public let commitCount: Int
+    public let approved: Int
+    public let rejected: Int
+    public let pending: Int
+    public let registered: Bool
+    public let updatedAt: String
+}
+
+public struct ReviewListResponse: Codable, Equatable, Sendable {
+    public let reviews: [ReviewSummary]
+}
+
+public struct CommitWithState: Codable, Equatable, Sendable {
+    public let sha: String
+    public let shortSha: String
+    public let subject: String
+    public let body: String
+    public let author: String
+    public let authoredAt: String
+    public let files: [DiffFile]
+    public let commitKey: String
+    public let decision: String
+
+    public var asCommit: Commit {
+        Commit(sha: sha, shortSha: shortSha, subject: subject, body: body, author: author, authoredAt: authoredAt, files: files)
+    }
+}
+
+public struct PushInfo: Codable, Equatable, Sendable {
+    public let remote: String
+    public let remoteUrl: String
+    public let host: String
+    public let branch: String
+    public let headSha: String
+    public let rewrites: Bool
+    public let allowed: Bool
+    public let ready: Bool
+}
+
+public struct ReviewDetail: Codable, Equatable, Sendable {
+    public let id: String
+    public let schemaVersion: Int
+    public let repoName: String
+    public let repoPath: String
+    public let branch: String
+    public let baseSha: String
+    public let headSha: String
+    public let commits: [CommitWithState]
+    public let push: PushInfo?
+
+    public var asFixture: ReviewFixture {
+        ReviewFixture(
+            schemaVersion: schemaVersion,
+            repoName: repoName,
+            baseSha: baseSha,
+            headSha: headSha,
+            commits: commits.map(\.asCommit)
+        )
+    }
+}
+
+public struct FileContent: Codable, Equatable, Sendable {
+    public let path: String
+    public let sha: String
+    public let language: String
+    public let lines: [DiffLine]
+}
+
+public struct DefinitionTarget: Codable, Equatable, Sendable {
+    public let path: String
+    public let absolutePath: String?
+    public let inRepo: Bool
+    public let line: Int
+    public let character: Int
+    public let snippetStartLine: Int
+    public let snippetLines: [String]?
+}
+
+public struct PeekResponse: Codable, Equatable, Sendable {
+    public let found: Bool
+    public let source: String
+    public let language: String
+    public let hover: String?
+    public let definition: DefinitionTarget?
+    public let latencyMs: Int64
+}
+
+public struct ReferenceSite: Codable, Equatable, Sendable {
+    public let path: String
+    public let inChange: Bool
+    public let line: Int
+    public let character: Int
+    public let snippetStartLine: Int
+    public let snippetLines: [String]?
+}
+
+public struct ReferencesResponse: Codable, Equatable, Sendable {
+    public let source: String
+    public let count: Int
+    public let sites: [ReferenceSite]?
+    public let latencyMs: Int64
+}
+
 public enum RailSide: String, Codable, Equatable, Sendable {
     case left
     case right

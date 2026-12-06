@@ -1,0 +1,860 @@
+package review
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/kcalvinalvin/revue/server/internal/diff"
+	"github.com/kcalvinalvin/revue/server/internal/outbound"
+)
+
+var (
+	ErrReviewNotFound    = errors.New("review not found")
+	ErrSensitiveRefused  = errors.New("sensitive repository refused until Stage 6")
+	ErrHeadMoved         = errors.New("branch head moved since review was shown")
+	ErrCommitNotInBranch = errors.New("commit is no longer on this branch")
+	ErrNotAllApproved    = errors.New("all commits must be approved before pushing")
+)
+
+// ReviewSummary is one row in GET /v1/reviews (the iPad Inbox).
+type ReviewSummary struct {
+	ID          string `json:"id"`
+	RepoName    string `json:"repoName"`
+	RepoPath    string `json:"repoPath"`
+	Branch      string `json:"branch"`
+	BaseRef     string `json:"baseRef"`
+	HeadSHA     string `json:"headSha"`
+	ShortHead   string `json:"shortHead"`
+	CommitCount int    `json:"commitCount"`
+	Approved    int    `json:"approved"`
+	Rejected    int    `json:"rejected"`
+	Pending     int    `json:"pending"`
+	Registered  bool   `json:"registered"`
+	UpdatedAt   string `json:"updatedAt"`
+}
+
+// CommitWithState extends diff.Commit with its content-addressed key and current decision.
+type CommitWithState struct {
+	diff.Commit
+	CommitKey string `json:"commitKey"`
+	Decision  string `json:"decision"` // undecided, yes, no
+}
+
+// PushInfo describes the remote target for the Push Card.
+type PushInfo struct {
+	Remote    string `json:"remote"`
+	RemoteURL string `json:"remoteUrl"`
+	Host      string `json:"host"`
+	Branch    string `json:"branch"`
+	HeadSHA   string `json:"headSha"`
+	Rewrites  bool   `json:"rewrites"`
+	Allowed   bool   `json:"allowed"`
+	Ready     bool   `json:"ready"`
+}
+
+// ReviewDetail is returned by GET /v1/reviews/{id}.
+type ReviewDetail struct {
+	ID            string            `json:"id"`
+	SchemaVersion int               `json:"schemaVersion"`
+	RepoName      string            `json:"repoName"`
+	RepoPath      string            `json:"repoPath"`
+	Branch        string            `json:"branch"`
+	BaseSHA       string            `json:"baseSha"`
+	HeadSHA       string            `json:"headSha"`
+	Commits       []CommitWithState `json:"commits"`
+	Push          *PushInfo         `json:"push,omitempty"`
+}
+
+// FileContent is returned by GET /v1/reviews/{id}/file (whole file at a revision, syntax highlighted).
+type FileContent struct {
+	Path     string      `json:"path"`
+	SHA      string      `json:"sha"`
+	Language string      `json:"language"`
+	Lines    []diff.Line `json:"lines"`
+}
+
+// DecisionRecord is one immutable append-only line in decisions.jsonl.
+type DecisionRecord struct {
+	OpID        string `json:"opId"`
+	At          string `json:"at"`
+	ReviewID    string `json:"reviewId"`
+	RepoPath    string `json:"repoPath"`
+	Branch      string `json:"branch"`
+	CommitKey   string `json:"commitKey"`
+	SHA         string `json:"sha"`
+	Decision    string `json:"decision"` // yes, no, undo, push
+	SeenStops   int    `json:"seenStops,omitempty"`
+	UnseenStops int    `json:"unseenStops,omitempty"`
+}
+
+// RegisteredReview is persisted in <stateDir>/inbox.json by `revue send`.
+type RegisteredReview struct {
+	ID        string `json:"id"`
+	RepoName  string `json:"repoName"`
+	RepoPath  string `json:"repoPath"`
+	Branch    string `json:"branch"`
+	BaseRef   string `json:"baseRef"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
+// Manager manages registered reviews, local repo discovery, commit keys, decisions, and pushing.
+type Manager struct {
+	StateDir       string
+	ScanRoots      []string
+	SensitivePaths map[string]bool
+	Guard          *outbound.Guard
+
+	mu sync.Mutex
+}
+
+// NewManager initializes a Manager and ensures StateDir exists.
+func NewManager(stateDir string, scanRoots []string, sensitivePaths []string, guard *outbound.Guard) (*Manager, error) {
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		return nil, err
+	}
+	sens := make(map[string]bool, len(sensitivePaths))
+	for _, p := range sensitivePaths {
+		if p != "" {
+			sens[filepath.Clean(p)] = true
+		}
+	}
+	return &Manager{
+		StateDir:       stateDir,
+		ScanRoots:      scanRoots,
+		SensitivePaths: sens,
+		Guard:          guard,
+	}, nil
+}
+
+func (m *Manager) isSensitive(repoPath string) bool {
+	clean := filepath.Clean(repoPath)
+	if m.SensitivePaths[clean] {
+		return true
+	}
+	for p := range m.SensitivePaths {
+		if strings.HasPrefix(clean, p+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// StableReviewID derives an opaque, stable ID from clone path + branch (never leaks paths in URLs).
+func StableReviewID(repoPath, branch string) string {
+	h := sha256.Sum256([]byte(filepath.Clean(repoPath) + "\x00" + branch))
+	return "rev_" + hex.EncodeToString(h[:8])
+}
+
+// Register adds or updates an agent branch in inbox.json (`revue send`).
+func (m *Manager) Register(ctx context.Context, repoPath, branch, baseRef string) (RegisteredReview, error) {
+	absRepo, err := filepath.Abs(repoPath)
+	if err != nil {
+		return RegisteredReview{}, err
+	}
+	absRepo = filepath.Clean(absRepo)
+	if m.isSensitive(absRepo) {
+		return RegisteredReview{}, ErrSensitiveRefused
+	}
+	if branch == "" {
+		b, err := gitOut(ctx, absRepo, "rev-parse", "--abbrev-ref", "HEAD")
+		if err != nil {
+			return RegisteredReview{}, fmt.Errorf("detect branch: %w", err)
+		}
+		branch = b
+	}
+	if baseRef == "" {
+		baseRef = detectBaseRef(ctx, absRepo, branch)
+	}
+	// Verify repo & commit range exist.
+	if _, err := gitOut(ctx, absRepo, "rev-parse", "--verify", branch+"^{commit}"); err != nil {
+		return RegisteredReview{}, fmt.Errorf("invalid branch %q: %w", branch, err)
+	}
+	if _, err := gitOut(ctx, absRepo, "rev-parse", "--verify", baseRef+"^{commit}"); err != nil {
+		return RegisteredReview{}, fmt.Errorf("invalid base %q: %w", baseRef, err)
+	}
+
+	entry := RegisteredReview{
+		ID:        StableReviewID(absRepo, branch),
+		RepoName:  filepath.Base(absRepo),
+		RepoPath:  absRepo,
+		Branch:    branch,
+		BaseRef:   baseRef,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list, _ := m.loadInboxLocked()
+	replaced := false
+	for i := range list {
+		if list[i].ID == entry.ID {
+			list[i] = entry
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		list = append(list, entry)
+	}
+	if err := m.saveInboxLocked(list); err != nil {
+		return RegisteredReview{}, err
+	}
+	return entry, nil
+}
+
+// ListReviews returns registered reviews plus auto-discovered local git repos (excluding sensitive paths).
+func (m *Manager) ListReviews(ctx context.Context) ([]ReviewSummary, error) {
+	m.mu.Lock()
+	registered, _ := m.loadInboxLocked()
+	m.mu.Unlock()
+
+	seen := make(map[string]bool)
+	var entries []struct {
+		reg        RegisteredReview
+		isReg      bool
+	}
+	for _, r := range registered {
+		if m.isSensitive(r.RepoPath) {
+			continue
+		}
+		seen[r.ID] = true
+		entries = append(entries, struct {
+			reg   RegisteredReview
+			isReg bool
+		}{reg: r, isReg: true})
+	}
+
+	// Auto-discover top-level git repos in ScanRoots (up to 40 non-sensitive repos with Go/Rust/C++/Python/Lean).
+	for _, root := range m.ScanRoots {
+		dents, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, de := range dents {
+			if !de.IsDir() || strings.HasPrefix(de.Name(), ".") {
+				continue
+			}
+			repoPath := filepath.Clean(filepath.Join(root, de.Name()))
+			if m.isSensitive(repoPath) {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(repoPath, ".git")); err != nil {
+				continue
+			}
+			branch, err := gitOut(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
+			if err != nil || branch == "" {
+				continue
+			}
+			id := StableReviewID(repoPath, branch)
+			if seen[id] {
+				continue
+			}
+			baseRef := detectBaseRef(ctx, repoPath, branch)
+			if baseRef == "" {
+				continue
+			}
+			seen[id] = true
+			entries = append(entries, struct {
+				reg   RegisteredReview
+				isReg bool
+			}{
+				reg: RegisteredReview{
+					ID:        id,
+					RepoName:  de.Name(),
+					RepoPath:  repoPath,
+					Branch:    branch,
+					BaseRef:   baseRef,
+					UpdatedAt: "",
+				},
+				isReg: false,
+			})
+		}
+	}
+
+	var out []ReviewSummary
+	for _, e := range entries {
+		sum, err := m.summarize(ctx, e.reg, e.isReg)
+		if err != nil {
+			continue
+		}
+		out = append(out, sum)
+	}
+
+	// Registered reviews first, then most pending commits, then alphabetically.
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Registered != out[j].Registered {
+			return out[i].Registered
+		}
+		if (out[i].CommitCount > 0) != (out[j].CommitCount > 0) {
+			return out[i].CommitCount > 0
+		}
+		return out[i].RepoName < out[j].RepoName
+	})
+	return out, nil
+}
+
+// ResolveReview locates the RegisteredReview metadata for id.
+func (m *Manager) ResolveReview(ctx context.Context, id string) (RegisteredReview, error) {
+	m.mu.Lock()
+	registered, _ := m.loadInboxLocked()
+	m.mu.Unlock()
+	for _, r := range registered {
+		if r.ID == id {
+			if m.isSensitive(r.RepoPath) {
+				return RegisteredReview{}, ErrSensitiveRefused
+			}
+			return r, nil
+		}
+	}
+
+	// Also check discovered repos.
+	for _, root := range m.ScanRoots {
+		dents, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, de := range dents {
+			if !de.IsDir() || strings.HasPrefix(de.Name(), ".") {
+				continue
+			}
+			repoPath := filepath.Clean(filepath.Join(root, de.Name()))
+			if _, err := os.Stat(filepath.Join(repoPath, ".git")); err != nil {
+				continue
+			}
+			branch, err := gitOut(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
+			if err != nil || branch == "" {
+				continue
+			}
+			if StableReviewID(repoPath, branch) == id {
+				if m.isSensitive(repoPath) {
+					return RegisteredReview{}, ErrSensitiveRefused
+				}
+				return RegisteredReview{
+					ID:       id,
+					RepoName: de.Name(),
+					RepoPath: repoPath,
+					Branch:   branch,
+					BaseRef:  detectBaseRef(ctx, repoPath, branch),
+				}, nil
+			}
+		}
+	}
+	return RegisteredReview{}, ErrReviewNotFound
+}
+
+// LoadReview returns the full Stage 2 diff, commit keys, decisions, and push readiness for id.
+func (m *Manager) LoadReview(ctx context.Context, id string) (*ReviewDetail, error) {
+	reg, err := m.ResolveReview(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	fix, err := diff.ExtractRange(ctx, reg.RepoPath, reg.RepoName, reg.BaseRef, reg.Branch)
+	if err != nil {
+		return nil, err
+	}
+	// If branch equals base (0 commits ahead), show the latest 5 commits so exploring any repo at HEAD works!
+	if len(fix.Commits) == 0 {
+		fallbackBase, err := gitOut(ctx, reg.RepoPath, "rev-parse", "--verify", reg.Branch+"~5^{commit}")
+		if err != nil {
+			fallbackBase, _ = gitOut(ctx, reg.RepoPath, "rev-list", "--max-parents=0", reg.Branch)
+			fallbackBase = strings.Fields(fallbackBase)[0]
+		}
+		if fallbackBase != "" && fallbackBase != fix.HeadSHA {
+			if alt, err := diff.ExtractRange(ctx, reg.RepoPath, reg.RepoName, fallbackBase, reg.Branch); err == nil {
+				fix = alt
+			}
+		}
+	}
+
+	records, _ := m.loadDecisions(reg.RepoPath)
+	decisions := computeEffectiveDecisions(records)
+
+	commits := make([]CommitWithState, 0, len(fix.Commits))
+	allApproved := len(fix.Commits) > 0
+	for _, c := range fix.Commits {
+		key, err := ComputeCommitKey(ctx, reg.RepoPath, c.SHA)
+		if err != nil {
+			key = c.SHA
+		}
+		state := decisions.stateFor(key, c.SHA)
+		if state != "yes" {
+			allApproved = false
+		}
+		commits = append(commits, CommitWithState{
+			Commit:    c,
+			CommitKey: key,
+			Decision:  state,
+		})
+	}
+
+	pushInfo := m.buildPushInfo(ctx, reg, fix.HeadSHA, allApproved)
+
+	return &ReviewDetail{
+		ID:            reg.ID,
+		SchemaVersion: 2,
+		RepoName:      reg.RepoName,
+		RepoPath:      reg.RepoPath,
+		Branch:        reg.Branch,
+		BaseSHA:       fix.BaseSHA,
+		HeadSHA:       fix.HeadSHA,
+		Commits:       commits,
+		Push:          pushInfo,
+	}, nil
+}
+
+// Decide records an idempotent yes, no, or undo decision for a commit in review id.
+func (m *Manager) Decide(ctx context.Context, id, opID, sha, decision string, seenStops, unseenStops int) (*DecisionRecord, error) {
+	if decision != "yes" && decision != "no" && decision != "undo" {
+		return nil, fmt.Errorf("invalid decision %q", decision)
+	}
+	reg, err := m.ResolveReview(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	records, _ := m.loadDecisions(reg.RepoPath)
+	if opID != "" {
+		for _, r := range records {
+			if r.OpID == opID {
+				return &r, nil // idempotent replay
+			}
+		}
+	}
+
+	var key string
+	if decision == "undo" {
+		// Find last yes/no decision for this review before any push.
+		var target *DecisionRecord
+		for i := len(records) - 1; i >= 0; i-- {
+			r := records[i]
+			if r.ReviewID != id {
+				continue
+			}
+			if r.Decision == "push" {
+				return nil, fmt.Errorf("cannot undo past a push")
+			}
+			if r.Decision == "yes" || r.Decision == "no" {
+				cp := r
+				target = &cp
+				break
+			}
+		}
+		if target == nil {
+			return nil, fmt.Errorf("nothing to undo")
+		}
+		sha = target.SHA
+		key = target.CommitKey
+	} else {
+		// Verify commit is currently on the branch.
+		if _, err := gitOut(ctx, reg.RepoPath, "merge-base", "--is-ancestor", sha, reg.Branch); err != nil {
+			return nil, ErrCommitNotInBranch
+		}
+		key, err = ComputeCommitKey(ctx, reg.RepoPath, sha)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	rec := DecisionRecord{
+		OpID:        opID,
+		At:          time.Now().UTC().Format(time.RFC3339),
+		ReviewID:    id,
+		RepoPath:    reg.RepoPath,
+		Branch:      reg.Branch,
+		CommitKey:   key,
+		SHA:         sha,
+		Decision:    decision,
+		SeenStops:   seenStops,
+		UnseenStops: unseenStops,
+	}
+	if err := m.appendDecisionLocked(reg.RepoPath, rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// Push executes a safe `git push --force-with-lease` after checking approvals, HEAD, and push-host allowlist.
+func (m *Manager) Push(ctx context.Context, id, expectedHeadSHA string) (string, error) {
+	detail, err := m.LoadReview(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if detail.HeadSHA != expectedHeadSHA {
+		return "", fmt.Errorf("%w: expected %s, current %s", ErrHeadMoved, expectedHeadSHA, detail.HeadSHA)
+	}
+	if detail.Push == nil || !detail.Push.Ready {
+		return "", ErrNotAllApproved
+	}
+	if !detail.Push.Allowed {
+		return "", fmt.Errorf("%w: %s", outbound.ErrPushHostDenied, detail.Push.Host)
+	}
+
+	out, err := gitOut(ctx, detail.RepoPath, "push", "--force-with-lease", detail.Push.Remote, detail.Branch)
+	if err != nil {
+		return "", err
+	}
+
+	m.mu.Lock()
+	_ = m.appendDecisionLocked(detail.RepoPath, DecisionRecord{
+		OpID:      fmt.Sprintf("push_%d", time.Now().UnixNano()),
+		At:        time.Now().UTC().Format(time.RFC3339),
+		ReviewID:  id,
+		RepoPath:  detail.RepoPath,
+		Branch:    detail.Branch,
+		CommitKey: detail.HeadSHA,
+		SHA:       detail.HeadSHA,
+		Decision:  "push",
+	})
+	m.mu.Unlock()
+	return out, nil
+}
+
+// ReadFileAtCommit returns the full syntax-highlighted file at sha:relPath.
+func (m *Manager) ReadFileAtCommit(ctx context.Context, id, sha, relPath string) (*FileContent, error) {
+	reg, err := m.ResolveReview(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if sha == "" {
+		sha = reg.Branch
+	}
+	cleanRel := filepath.ToSlash(filepath.Clean(relPath))
+	if strings.HasPrefix(cleanRel, "/") || strings.HasPrefix(cleanRel, "..") {
+		return nil, fmt.Errorf("invalid relative path %q", relPath)
+	}
+
+	raw, err := gitRaw(ctx, reg.RepoPath, "show", sha+":"+cleanRel)
+	if err != nil {
+		return nil, err
+	}
+
+	rawLines := strings.Split(string(raw), "\n")
+	// Drop trailing empty line caused by final newline.
+	if len(rawLines) > 0 && rawLines[len(rawLines)-1] == "" {
+		rawLines = rawLines[:len(rawLines)-1]
+	}
+
+	lines := make([]diff.Line, len(rawLines))
+	for i, text := range rawLines {
+		lines[i] = diff.Line{
+			Kind:  "context",
+			OldNo: i + 1,
+			NewNo: i + 1,
+			Text:  strings.TrimRight(text, "\r"),
+		}
+	}
+
+	tmpFile := diff.File{
+		Path: cleanRel,
+		Hunks: []diff.Hunk{{
+			OldStart: 1, OldCount: len(lines),
+			NewStart: 1, NewCount: len(lines),
+			Lines: lines,
+		}},
+	}
+	diff.HighlightFile(&tmpFile)
+
+	return &FileContent{
+		Path:     cleanRel,
+		SHA:      sha,
+		Language: tmpFile.Language,
+		Lines:    tmpFile.Hunks[0].Lines,
+	}, nil
+}
+
+// ComputeCommitKey computes a content-addressed commit key (survives pure rebases that only move line positions).
+func ComputeCommitKey(ctx context.Context, repoDir, sha string) (string, error) {
+	msg, err := gitRaw(ctx, repoDir, "show", "-s", "--format=%B", sha)
+	if err != nil {
+		return "", err
+	}
+	patch, err := gitRaw(ctx, repoDir,
+		"diff-tree", "--root", "-p", "--no-commit-id",
+		"--no-ext-diff", "--no-textconv",
+		"--diff-algorithm=myers", "-U3", "-M",
+		"--src-prefix=a/", "--dst-prefix=b/",
+		sha,
+	)
+	if err != nil {
+		return "", err
+	}
+
+	h := sha256.New()
+	h.Write([]byte("revue key v1\x00"))
+	fmt.Fprintf(h, "%d\x00", len(msg))
+	h.Write(msg)
+	h.Write([]byte{0})
+
+	// Strip line numbers from @@ headers so moving a commit in a rebase keeps the same key.
+	sc := bufio.NewScanner(bytes.NewReader(patch))
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "index ") {
+			continue
+		}
+		if strings.HasPrefix(line, "@@ ") {
+			if idx := strings.Index(line[3:], " @@"); idx >= 0 {
+				section := strings.TrimSpace(line[3+idx+3:])
+				h.Write([]byte("@@ " + section + "\n"))
+				continue
+			}
+		}
+		h.Write([]byte(line))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (m *Manager) summarize(ctx context.Context, reg RegisteredReview, isReg bool) (ReviewSummary, error) {
+	headSHA, err := gitOut(ctx, reg.RepoPath, "rev-parse", "--verify", reg.Branch+"^{commit}")
+	if err != nil {
+		return ReviewSummary{}, err
+	}
+	shortHead := headSHA
+	if len(shortHead) > 10 {
+		shortHead = shortHead[:10]
+	}
+	revList, err := gitOut(ctx, reg.RepoPath, "rev-list", "--reverse", reg.BaseRef+".."+reg.Branch)
+	if err != nil {
+		revList = ""
+	}
+	shas := strings.Fields(revList)
+
+	records, _ := m.loadDecisions(reg.RepoPath)
+	eff := computeEffectiveDecisions(records)
+
+	approved, rejected, pending := 0, 0, 0
+	for _, sha := range shas {
+		key, err := ComputeCommitKey(ctx, reg.RepoPath, sha)
+		if err != nil {
+			key = sha
+		}
+		switch eff.stateFor(key, sha) {
+		case "yes":
+			approved++
+		case "no":
+			rejected++
+		default:
+			pending++
+		}
+	}
+
+	updatedAt := reg.UpdatedAt
+	if updatedAt == "" {
+		if ts, err := gitOut(ctx, reg.RepoPath, "show", "-s", "--format=%cI", headSHA); err == nil {
+			updatedAt = ts
+		}
+	}
+
+	return ReviewSummary{
+		ID:          reg.ID,
+		RepoName:    reg.RepoName,
+		RepoPath:    reg.RepoPath,
+		Branch:      reg.Branch,
+		BaseRef:     reg.BaseRef,
+		HeadSHA:     headSHA,
+		ShortHead:   shortHead,
+		CommitCount: len(shas),
+		Approved:    approved,
+		Rejected:    rejected,
+		Pending:     pending,
+		Registered:  isReg,
+		UpdatedAt:   updatedAt,
+	}, nil
+}
+
+func (m *Manager) buildPushInfo(ctx context.Context, reg RegisteredReview, headSHA string, allApproved bool) *PushInfo {
+	remote := "origin"
+	if r, err := gitOut(ctx, reg.RepoPath, "config", "--get", "branch."+reg.Branch+".remote"); err == nil && r != "" {
+		remote = r
+	}
+	remoteURL, err := gitOut(ctx, reg.RepoPath, "remote", "get-url", remote)
+	if err != nil || remoteURL == "" {
+		return nil
+	}
+	host, _ := outbound.ExtractRemoteHost(remoteURL)
+	allowed := strings.EqualFold(host, "github.com")
+	if m.Guard != nil {
+		allowed = (m.Guard.CheckPushRemote(reg.RepoPath, remoteURL) == nil)
+	}
+	rewrites := false
+	if remoteSHA, err := gitOut(ctx, reg.RepoPath, "rev-parse", "--verify", "refs/remotes/"+remote+"/"+reg.Branch); err == nil && remoteSHA != "" {
+		if _, err := gitOut(ctx, reg.RepoPath, "merge-base", "--is-ancestor", remoteSHA, headSHA); err != nil {
+			rewrites = true
+		}
+	}
+	return &PushInfo{
+		Remote:    remote,
+		RemoteURL: remoteURL,
+		Host:      host,
+		Branch:    reg.Branch,
+		HeadSHA:   headSHA,
+		Rewrites:  rewrites,
+		Allowed:   allowed,
+		Ready:     allApproved && allowed,
+	}
+}
+
+type effectiveDecisions struct {
+	yesByKey map[string]bool
+	noBySHA  map[string]bool
+}
+
+func (e effectiveDecisions) stateFor(key, sha string) string {
+	if e.noBySHA[sha] {
+		return "no"
+	}
+	if e.yesByKey[key] {
+		return "yes"
+	}
+	return "undecided"
+}
+
+func computeEffectiveDecisions(records []DecisionRecord) effectiveDecisions {
+	eff := effectiveDecisions{
+		yesByKey: make(map[string]bool),
+		noBySHA:  make(map[string]bool),
+	}
+	for _, r := range records {
+		switch r.Decision {
+		case "yes":
+			eff.yesByKey[r.CommitKey] = true
+			delete(eff.noBySHA, r.SHA)
+		case "no":
+			eff.noBySHA[r.SHA] = true
+			delete(eff.yesByKey, r.CommitKey)
+		case "undo":
+			delete(eff.yesByKey, r.CommitKey)
+			delete(eff.noBySHA, r.SHA)
+		}
+	}
+	return eff
+}
+
+func (m *Manager) inboxPath() string {
+	return filepath.Join(m.StateDir, "inbox.json")
+}
+
+func (m *Manager) loadInboxLocked() ([]RegisteredReview, error) {
+	b, err := os.ReadFile(m.inboxPath())
+	if err != nil {
+		return nil, err
+	}
+	var out []RegisteredReview
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (m *Manager) saveInboxLocked(list []RegisteredReview) error {
+	b, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := m.inboxPath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, m.inboxPath())
+}
+
+func (m *Manager) decisionsPath(repoPath string) string {
+	h := sha256.Sum256([]byte(filepath.Clean(repoPath)))
+	return filepath.Join(m.StateDir, "decisions", hex.EncodeToString(h[:8])+".jsonl")
+}
+
+func (m *Manager) loadDecisions(repoPath string) ([]DecisionRecord, error) {
+	b, err := os.ReadFile(m.decisionsPath(repoPath))
+	if err != nil {
+		return nil, err
+	}
+	var out []DecisionRecord
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rec DecisionRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			return nil, fmt.Errorf("malformed decision record: %w", err)
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+func (m *Manager) appendDecisionLocked(repoPath string, rec DecisionRecord) error {
+	p := m.decisionsPath(repoPath)
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(append(b, '\n'))
+	return err
+}
+
+func detectBaseRef(ctx context.Context, repoPath, branch string) string {
+	candidates := []string{"origin/HEAD", "origin/master", "origin/main", "upstream/master", "upstream/main", "master", "main"}
+	for _, ref := range candidates {
+		if ref == branch {
+			continue
+		}
+		if base, err := gitOut(ctx, repoPath, "merge-base", ref, branch); err == nil && base != "" {
+			return base
+		}
+	}
+	if prev, err := gitOut(ctx, repoPath, "rev-parse", "--verify", branch+"~5^{commit}"); err == nil && prev != "" {
+		return prev
+	}
+	if prev, err := gitOut(ctx, repoPath, "rev-parse", "--verify", branch+"~1^{commit}"); err == nil && prev != "" {
+		return prev
+	}
+	return ""
+}
+
+func gitOut(ctx context.Context, repoDir string, args ...string) (string, error) {
+	b, err := gitRaw(ctx, repoDir, args...)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+func gitRaw(ctx context.Context, repoDir string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repoDir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}

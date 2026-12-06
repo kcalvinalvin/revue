@@ -3,6 +3,7 @@ package api
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -11,11 +12,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kcalvinalvin/revue/server/internal/broker"
 	"github.com/kcalvinalvin/revue/server/internal/diff"
+	"github.com/kcalvinalvin/revue/server/internal/outbound"
+	"github.com/kcalvinalvin/revue/server/internal/review"
 	"github.com/kcalvinalvin/revue/server/internal/tunables"
 )
 
-// Event is a sequenced server event delivered over SSE or long polling (Experiment A3).
+// Event is a sequenced server event delivered over SSE or long polling.
 type Event struct {
 	Seq       int64  `json:"seq"`
 	Kind      string `json:"kind"`
@@ -23,16 +27,18 @@ type Event struct {
 	Timestamp int64  `json:"timestampNs"`
 }
 
-// Config configures the Stage 1 revued HTTP server.
+// Config configures the revued HTTP server.
 type Config struct {
 	AllowedTailscaleUser string
 	BearerToken          string
 	Tunables             tunables.Config
 	Fixture              *diff.ReviewFixture
+	Reviews              *review.Manager
+	Broker               *broker.Broker
 	HeartbeatInterval    time.Duration
 }
 
-// Server serves the Stage 1 revue API on loopback behind tailscale serve.
+// Server serves the Stage 1 + Stage 2 revue API on loopback behind tailscale serve.
 type Server struct {
 	cfg     Config
 	mux     *http.ServeMux
@@ -60,13 +66,23 @@ func NewServer(cfg Config) *Server {
 		nextSeq:  1,
 		subs:     make(map[chan Event]struct{}),
 	}
-	s.Publish("server_ready", "stage1")
+	s.Publish("server_ready", "stage2")
 
+	// Stage 1 endpoints
 	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/ping", s.handlePing)
 	s.mux.HandleFunc("GET /v1/tunables", s.handleTunables)
 	s.mux.HandleFunc("GET /v1/fixture", s.handleFixture)
 	s.mux.HandleFunc("GET /v1/events", s.handleEvents)
+
+	// Stage 2 endpoints
+	s.mux.HandleFunc("GET /v1/reviews", s.handleListReviews)
+	s.mux.HandleFunc("POST /v1/reviews/register", s.handleRegisterReview)
+	s.mux.HandleFunc("GET /v1/reviews/{id}", s.handleGetReview)
+	s.mux.HandleFunc("GET /v1/reviews/{id}/file", s.handleGetFile)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/ask", s.handleAsk)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/decide", s.handleDecide)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/push", s.handlePush)
 	return s
 }
 
@@ -128,7 +144,7 @@ func (s *Server) SetTunables(t tunables.Config) {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
-		"stage":  1,
+		"stage":  2,
 	})
 }
 
@@ -153,6 +169,193 @@ func (s *Server) handleFixture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.cfg.Fixture)
+}
+
+func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"reviews": []any{}})
+		return
+	}
+	list, err := s.cfg.Reviews.ListReviews(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reviews": list})
+}
+
+func (s *Server) handleRegisterReview(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		RepoPath string `json:"repoPath"`
+		Branch   string `json:"branch"`
+		BaseRef  string `json:"baseRef"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	entry, err := s.cfg.Reviews.Register(r.Context(), req.RepoPath, req.Branch, req.BaseRef)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, review.ErrSensitiveRefused) {
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	s.Publish("review_registered", entry.ID)
+	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) handleGetReview(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	detail, err := s.cfg.Reviews.LoadReview(r.Context(), id)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	sha := r.URL.Query().Get("sha")
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		http.Error(w, "missing path query param", http.StatusBadRequest)
+		return
+	}
+	fc, err := s.cfg.Reviews.ReadFileAtCommit(r.Context(), id, sha, path)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, fc)
+}
+
+func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil || s.cfg.Broker == nil {
+		http.Error(w, "code intelligence broker not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	reg, err := s.cfg.Reviews.ResolveReview(r.Context(), id)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	var req struct {
+		Kind         string   `json:"kind"` // "peek" (default) or "references"
+		SHA          string   `json:"sha"`
+		Path         string   `json:"path"`
+		Line         int      `json:"line"`      // 1-based line number from client
+		Character    int      `json:"character"` // 0-based character column
+		ChangedFiles []string `json:"changedFiles,omitempty"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.Path == "" || req.Line < 1 {
+		http.Error(w, "path and 1-based line are required", http.StatusBadRequest)
+		return
+	}
+	line0 := req.Line - 1
+	switch req.Kind {
+	case "", "peek":
+		res, err := s.cfg.Broker.Peek(r.Context(), reg.RepoPath, req.SHA, req.Path, line0, req.Character)
+		if err != nil {
+			http.Error(w, "lsp peek failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	case "references":
+		changed := make(map[string]bool, len(req.ChangedFiles))
+		for _, f := range req.ChangedFiles {
+			changed[f] = true
+		}
+		res, err := s.cfg.Broker.References(r.Context(), reg.RepoPath, req.SHA, req.Path, line0, req.Character, changed)
+		if err != nil {
+			http.Error(w, "lsp references failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	default:
+		http.Error(w, "unknown ask kind: "+req.Kind, http.StatusBadRequest)
+	}
+}
+
+func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	var req struct {
+		OpID        string `json:"opId"`
+		SHA         string `json:"sha"`
+		Decision    string `json:"decision"` // yes, no, undo
+		SeenStops   int    `json:"seenStops"`
+		UnseenStops int    `json:"unseenStops"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	rec, err := s.cfg.Reviews.Decide(r.Context(), id, req.OpID, req.SHA, req.Decision, req.SeenStops, req.UnseenStops)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	s.Publish("decision_recorded", id+":"+rec.Decision)
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	var req struct {
+		ExpectedHeadSHA string `json:"expectedHeadSha"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	out, err := s.cfg.Reviews.Push(r.Context(), id, req.ExpectedHeadSHA)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	s.Publish("branch_pushed", id)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "pushed", "output": out})
+}
+
+func writeReviewError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, review.ErrReviewNotFound):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	case errors.Is(err, review.ErrSensitiveRefused), errors.Is(err, outbound.ErrPushHostDenied):
+		http.Error(w, err.Error(), http.StatusForbidden)
+	case errors.Is(err, review.ErrHeadMoved), errors.Is(err, review.ErrCommitNotInBranch), errors.Is(err, review.ErrNotAllApproved):
+		http.Error(w, err.Error(), http.StatusConflict)
+	default:
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	}
 }
 
 func (s *Server) eventsAfter(after int64) []Event {
@@ -190,7 +393,6 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		after = n
 	}
 
-	// Long-polling fallback (?mode=poll) for Experiment A3 if SSE stalls through tailscale serve.
 	if r.URL.Query().Get("mode") == "poll" {
 		timeout := 25 * time.Second
 		if raw := r.URL.Query().Get("timeoutMs"); raw != "" {

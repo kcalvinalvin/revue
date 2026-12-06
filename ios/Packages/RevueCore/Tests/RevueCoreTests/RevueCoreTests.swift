@@ -229,6 +229,22 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertLessThan(p99, 5000.0)
     }
 
+    func testWholeFileDisplayMapAndLineLookup() {
+        let lines = (1...50).map { n in
+            DiffLine(kind: "context", oldNo: n, newNo: n, text: "func Fn\(n)() int { return \(n) }", spans: [
+                SyntaxSpan(start: 0, end: 4, kind: "keyword", answerable: false),
+                SyntaxSpan(start: 5, end: 7 + String(n).count, kind: "func", answerable: true),
+            ])
+        }
+        let fc = FileContent(path: "pkg/demo.go", sha: "deadbeef123456", language: "go", lines: lines)
+        let metrics = GridMetrics(codeWidthPt: 640, fontSizePt: 15, tabWidth: 4)
+        let map = DisplayMap.buildWholeFile(file: fc, metrics: metrics)
+        XCTAssertEqual(map.rows.count, 51) // 1 file header + 50 lines
+        XCTAssertEqual(map.rowIndex(forLineNo: 25), 25)
+        let row25 = map.rows[25]
+        XCTAssertTrue(row25.tokens.contains(where: { $0.text == "Fn25" && $0.answerable }))
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -237,5 +253,6 @@ final class RevueCoreTests: XCTestCase {
         ("testNoCodeGestureSequenceCanDecideOrPush", testNoCodeGestureSequenceCanDecideOrPush),
         ("testDecisionArmingDelayAndTwoTapPushConfirm", testDecisionArmingDelayAndTwoTapPushConfirm),
         ("testPickSpeedBenchmarkOnBTCDFixture", testPickSpeedBenchmarkOnBTCDFixture),
+        ("testWholeFileDisplayMapAndLineLookup", testWholeFileDisplayMapAndLineLookup),
     ]
 }

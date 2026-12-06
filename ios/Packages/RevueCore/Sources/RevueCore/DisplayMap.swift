@@ -212,6 +212,76 @@ public struct DisplayMap: Sendable {
         let end = rowIndex(atY: max(0, maxY)) ?? (rows.count - 1)
         return start..<min(rows.count, end + 1)
     }
+
+    /// Builds a DisplayMap for a whole file (used by `Go` dive and `View: Whole File`).
+    public static func buildWholeFile(file: FileContent, metrics: GridMetrics) -> DisplayMap {
+        var rows: [DisplayRow] = []
+        var prefixY: [Double] = [0]
+
+        func appendRow(
+            kind: RowKind,
+            oldNo: Int? = nil,
+            newNo: Int? = nil,
+            isWrapped: Bool = false,
+            text: String,
+            heightPt: Double? = nil,
+            tokens: [RenderToken] = [],
+            escapedInvisible: Bool = false
+        ) {
+            let h = heightPt ?? metrics.rowHeightPt
+            let idx = rows.count
+            rows.append(DisplayRow(
+                index: idx,
+                kind: kind,
+                oldNo: oldNo,
+                newNo: newNo,
+                isWrappedContinuation: isWrapped,
+                text: text,
+                heightPt: h,
+                tokens: tokens,
+                hasEscapedInvisible: escapedInvisible
+            ))
+            prefixY.append((prefixY.last ?? 0) + h)
+        }
+
+        appendRow(
+            kind: .fileHeader(fileIndex: 0),
+            text: "FILE  \(file.path)  @ \(String(file.sha.prefix(10)))  (\(file.lines.count) lines)",
+            heightPt: metrics.rowHeightPt * 1.45
+        )
+        for (li, line) in file.lines.enumerated() {
+            let wrapped = layoutCodeLine(
+                line: line,
+                fileIndex: 0,
+                hunkIndex: 0,
+                lineIndex: li,
+                baseRowIndex: rows.count,
+                metrics: metrics
+            )
+            for item in wrapped {
+                appendRow(
+                    kind: .code(fileIndex: 0, hunkIndex: 0, lineIndex: li, diffKind: "context"),
+                    oldNo: item.isWrapped ? nil : line.oldNo,
+                    newNo: item.isWrapped ? nil : line.newNo,
+                    isWrapped: item.isWrapped,
+                    text: item.text,
+                    tokens: item.tokens,
+                    escapedInvisible: item.hadInvisible
+                )
+            }
+        }
+        return DisplayMap(commitSHA: "\(file.sha):\(file.path)", metrics: metrics, rows: rows, prefixY: prefixY)
+    }
+
+    /// Finds the first display row corresponding to a 1-based line number (for `Go` dive scroll landing).
+    public func rowIndex(forLineNo targetLine: Int) -> Int? {
+        for r in rows {
+            if r.newNo == targetLine || r.oldNo == targetLine {
+                return r.index
+            }
+        }
+        return nil
+    }
 }
 
 private struct WrappedCodeRow {

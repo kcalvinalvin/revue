@@ -1,6 +1,6 @@
 name: Revue
 options:
-  bundleIdPrefix: info.kcalvinalvin.revue
+  bundleIdPrefix: info.kcalvinalvin
   deploymentTarget:
     iOS: "17.0"
   xcodeVersion: "16.0"
@@ -16,14 +16,17 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+      - path: Assets.xcassets
       - path: Resources
         buildPhase: resources
     dependencies:
       - package: RevueCore
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: info.kcalvinalvin.revue.bench
+        PRODUCT_BUNDLE_IDENTIFIER: info.kcalvinalvin.revue
         PRODUCT_NAME: Revue
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "2"
         SWIFT_VERSION: "6.0"
         SWIFT_STRICT_CONCURRENCY: complete

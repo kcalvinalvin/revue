@@ -7,17 +7,25 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/kcalvinalvin/revue/server/internal/api"
+	"github.com/kcalvinalvin/revue/server/internal/broker"
 	"github.com/kcalvinalvin/revue/server/internal/diff"
+	"github.com/kcalvinalvin/revue/server/internal/review"
 	"github.com/kcalvinalvin/revue/server/internal/tunables"
 )
 
 func main() {
+	home, _ := os.UserHomeDir()
 	listen := flag.String("listen", "127.0.0.1:8790", "loopback listen address")
-	fixturePath := flag.String("fixture", "", "path to Stage 1 review fixture JSON")
+	stateDir := flag.String("state", filepath.Join(home, ".local/share/revue"), "durable state directory")
+	scanRootsCSV := flag.String("scan-roots", filepath.Join(home, "bitcoin-projects"), "comma-separated directories to auto-discover git repos")
+	sensitiveCSV := flag.String("sensitive", "", "comma-separated clone paths refused until Stage 6")
+	shellsDir := flag.String("shells", filepath.Join(home, "bitcoin-projects/revue/server/shells"), "directory of server-owned nix shell files")
+	fixturePath := flag.String("fixture", filepath.Join(home, "bitcoin-projects/revue/fixtures/btcd-12-commits.json"), "optional Stage 1 fixture JSON")
 	tunablesPath := flag.String("tunables", "", "optional path to tunables JSON override")
 	allowedUser := flag.String("allowed-user", "", "required Tailscale-User-Login header (optional in local dev)")
 	tokenFile := flag.String("token-file", "", "optional path to bearer token file (mode 0600)")
@@ -25,15 +33,12 @@ func main() {
 
 	var fix *diff.ReviewFixture
 	if *fixturePath != "" {
-		b, err := os.ReadFile(*fixturePath)
-		if err != nil {
-			log.Fatalf("read fixture %s: %v", *fixturePath, err)
+		if b, err := os.ReadFile(*fixturePath); err == nil {
+			var parsed diff.ReviewFixture
+			if err := json.Unmarshal(b, &parsed); err == nil {
+				fix = &parsed
+			}
 		}
-		var parsed diff.ReviewFixture
-		if err := json.Unmarshal(b, &parsed); err != nil {
-			log.Fatalf("parse fixture %s: %v", *fixturePath, err)
-		}
-		fix = &parsed
 	}
 
 	t := tunables.Default()
@@ -63,11 +68,20 @@ func main() {
 		token = strings.TrimSpace(string(b))
 	}
 
+	mgr, err := review.NewManager(*stateDir, splitCSV(*scanRootsCSV), splitCSV(*sensitiveCSV), nil)
+	if err != nil {
+		log.Fatalf("init review manager: %v", err)
+	}
+	lspBroker := broker.NewBroker(*stateDir, *shellsDir)
+	defer lspBroker.Close()
+
 	srv := api.NewServer(api.Config{
 		AllowedTailscaleUser: *allowedUser,
 		BearerToken:          token,
 		Tunables:             t,
 		Fixture:              fix,
+		Reviews:              mgr,
+		Broker:               lspBroker,
 		HeartbeatInterval:    15 * time.Second,
 	})
 
@@ -76,6 +90,16 @@ func main() {
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	fmt.Printf("revued listening on http://%s (publish via: tailscale serve --bg --https=9443 http://%s)\n", *listen, *listen)
+	fmt.Printf("revued (Stage 2) listening on http://%s (state=%s, scan=%s)\n", *listen, *stateDir, *scanRootsCSV)
 	log.Fatal(httpSrv.ListenAndServe())
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

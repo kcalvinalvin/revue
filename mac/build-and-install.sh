@@ -68,7 +68,7 @@ if [[ "$MODE" == "device" ]]; then
   echo "==> 4. Installing over Wi-Fi/USB via devicectl..."
   xcrun devicectl device install app --device "$DEVICE_UDID" "$APP_BUNDLE"
   echo "==> 5. Launching on iPad..."
-  xcrun devicectl device process launch --device "$DEVICE_UDID" info.kcalvinalvin.revue.bench
+  xcrun devicectl device process launch --device "$DEVICE_UDID" info.kcalvinalvin.revue
 
   if [[ "$RUN_UITEST" -eq 1 ]]; then
     echo "==> 6. Running Experiment A1 XCUITest (tap + screenshot)..."

@@ -2,15 +2,21 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kcalvinalvin/revue/server/internal/broker"
 	"github.com/kcalvinalvin/revue/server/internal/diff"
+	"github.com/kcalvinalvin/revue/server/internal/review"
 	"github.com/kcalvinalvin/revue/server/internal/tunables"
 )
 
@@ -136,4 +142,109 @@ func TestEventsSSEAndLongPollResume(t *testing.T) {
 	if len(payload.Events) != 1 || payload.Events[0].Message != "resumed" {
 		t.Fatalf("unexpected poll events: %+v", payload.Events)
 	}
+}
+
+func TestStage2EndToEndRegisterReviewAskDecide(t *testing.T) {
+	repo := t.TempDir()
+	stateDir := t.TempDir()
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=Calvin", "GIT_AUTHOR_EMAIL=calvin@example.com",
+			"GIT_COMMITTER_NAME=Calvin", "GIT_COMMITTER_EMAIL=calvin@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	run("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/e2e\n\ngo 1.22\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "e2e.go"), []byte("package e2e\n\nfunc Helper() int { return 7 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "base")
+	baseSHA := run("rev-parse", "HEAD")
+
+	run("checkout", "-b", "feat-lsp")
+	if err := os.WriteFile(filepath.Join(repo, "e2e.go"), []byte("package e2e\n\nfunc Helper() int { return 7 }\nfunc Use() int { return Helper() }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "add Use")
+	headSHA := run("rev-parse", "HEAD")
+
+	mgr, err := review.NewManager(stateDir, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := broker.NewBroker(stateDir, "")
+	defer b.Close()
+
+	ts := httptest.NewServer(NewServer(Config{Reviews: mgr, Broker: b}))
+	defer ts.Close()
+
+	// 1. Register branch
+	regBody, _ := json.Marshal(map[string]string{"repoPath": repo, "branch": "feat-lsp", "baseRef": baseSHA})
+	resp, err := http.Post(ts.URL+"/v1/reviews/register", "application/json", bytes.NewReader(regBody))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("register failed: err=%v resp=%v", err, resp)
+	}
+	var reg review.RegisteredReview
+	_ = json.NewDecoder(resp.Body).Decode(&reg)
+	resp.Body.Close()
+
+	// 2. Load review detail
+	resp, err = http.Get(ts.URL + "/v1/reviews/" + reg.ID)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("get review failed: err=%v resp=%v", err, resp)
+	}
+	var detail review.ReviewDetail
+	_ = json.NewDecoder(resp.Body).Decode(&detail)
+	resp.Body.Close()
+	if len(detail.Commits) != 1 || detail.Commits[0].SHA != headSHA {
+		t.Fatalf("unexpected review detail: %+v", detail)
+	}
+
+	// 3. Live LSP peek for Helper() on line 4 char 25
+	askBody, _ := json.Marshal(map[string]any{
+		"kind": "peek", "sha": headSHA, "path": "e2e.go", "line": 4, "character": 25,
+	})
+	resp, err = http.Post(ts.URL+"/v1/reviews/"+reg.ID+"/ask", "application/json", bytes.NewReader(askBody))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("ask peek failed: err=%v resp=%v", err, resp)
+	}
+	var peek broker.PeekResponse
+	_ = json.NewDecoder(resp.Body).Decode(&peek)
+	resp.Body.Close()
+	if !peek.Found || peek.Definition == nil || peek.Definition.Line != 3 {
+		t.Fatalf("unexpected live peek: %+v", peek)
+	}
+
+	// 4. Whole file read
+	resp, err = http.Get(ts.URL + "/v1/reviews/" + reg.ID + "/file?sha=" + headSHA + "&path=e2e.go")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("get file failed: err=%v resp=%v", err, resp)
+	}
+	var fc review.FileContent
+	_ = json.NewDecoder(resp.Body).Decode(&fc)
+	resp.Body.Close()
+	if len(fc.Lines) != 4 {
+		t.Fatalf("want 4 lines, got %d", len(fc.Lines))
+	}
+
+	// 5. Decide yes
+	decBody, _ := json.Marshal(map[string]any{"opId": "op-e2e-1", "sha": headSHA, "decision": "yes"})
+	resp, err = http.Post(ts.URL+"/v1/reviews/"+reg.ID+"/decide", "application/json", bytes.NewReader(decBody))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("decide failed: err=%v resp=%v", err, resp)
+	}
+	resp.Body.Close()
 }
