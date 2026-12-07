@@ -48,12 +48,32 @@ jobs:
             -derivedDataPath ios/DerivedData \
             CODE_SIGNING_ALLOWED=NO
 
+      - name: Build unsigned iPadOS .ipa (zero secrets needed; for sideloading)
+        run: |
+          xcodebuild build \
+            -project ios/RevueApp/Revue.xcodeproj \
+            -scheme RevueApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ios/DerivedDataDevice \
+            CODE_SIGNING_ALLOWED=NO
+          mkdir -p build/ipa/Payload
+          cp -R ios/DerivedDataDevice/Build/Products/Release-iphoneos/Revue.app build/ipa/Payload/
+          (cd build/ipa && zip -qry ../revue-unsigned.ipa Payload)
+
+      - name: Upload unsigned .ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: revue-ipad-unsigned
+          path: build/revue-unsigned.ipa
+          retention-days: 7
+
       - name: Archive & Upload to TestFlight (Cloud Managed Automatic Signing)
-        if: ${{ secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' && secrets.ASC_PRIVATE_KEY != '' && secrets.APPLE_TEAM_ID != '' && (github.event_name != 'workflow_dispatch' || inputs.upload_testflight) }}
+        if: ${{ (secrets.ASC_KEY_ID != '' || secrets.APPSTORE_KEY_ID != '') && (secrets.ASC_ISSUER_ID != '' || secrets.APPSTORE_ISSUER_ID != '') && (secrets.ASC_PRIVATE_KEY != '' || secrets.APPSTORE_KEY != '') && secrets.APPLE_TEAM_ID != '' && (github.event_name != 'workflow_dispatch' || inputs.upload_testflight) }}
         env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID || secrets.APPSTORE_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID || secrets.APPSTORE_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY || secrets.APPSTORE_KEY }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           BUNDLE_ID: ${{ inputs.bundle_id || secrets.APPLE_BUNDLE_ID || 'info.kcalvinalvin.revue' }}
           BUILD_NUMBER: ${{ github.run_number }}
@@ -83,7 +103,6 @@ jobs:
               lines = [body[i:i+64] for i in range(0, len(body), 64)]
               pem = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
           else:
-              # Assume bare base64 DER body
               body = re.sub(r"\s+", "", raw)
               lines = [body[i:i+64] for i in range(0, len(body), 64)]
               pem = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
