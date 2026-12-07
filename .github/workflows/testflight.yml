@@ -14,9 +14,13 @@ on:
         type: string
         default: "info.kcalvinalvin.revue"
 
+permissions:
+  contents: read
+
 jobs:
   build-and-testflight:
-    runs-on: macos-26
+    runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -69,7 +73,7 @@ jobs:
           retention-days: 7
 
       - name: Archive & Upload to TestFlight (Cloud Managed Automatic Signing)
-        if: ${{ (secrets.ASC_KEY_ID != '' || secrets.APPSTORE_KEY_ID != '') && (secrets.ASC_ISSUER_ID != '' || secrets.APPSTORE_ISSUER_ID != '') && (secrets.ASC_PRIVATE_KEY != '' || secrets.APPSTORE_KEY != '') && secrets.APPLE_TEAM_ID != '' && (github.event_name != 'workflow_dispatch' || inputs.upload_testflight) }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.upload_testflight }}
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID || secrets.APPSTORE_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID || secrets.APPSTORE_ISSUER_ID }}
@@ -79,6 +83,11 @@ jobs:
           BUILD_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
+          if [[ -z "$ASC_KEY_ID" || -z "$ASC_ISSUER_ID" || -z "$ASC_PRIVATE_KEY" || -z "$APPLE_TEAM_ID" ]]; then
+            echo "Skipping TestFlight upload: one or more of APPLE_TEAM_ID, ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY is unset."
+            exit 0
+          fi
+
           KEY_DIR="$PWD/private_keys"
           KEY_PATH="$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
           mkdir -p "$KEY_DIR"
@@ -100,12 +109,10 @@ jobs:
           m = re.search(r"-----BEGIN PRIVATE KEY-----(.*?)-----END PRIVATE KEY-----", raw, re.S)
           if m:
               body = re.sub(r"\s+", "", m.group(1))
-              lines = [body[i:i+64] for i in range(0, len(body), 64)]
-              pem = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
           else:
               body = re.sub(r"\s+", "", raw)
-              lines = [body[i:i+64] for i in range(0, len(body), 64)]
-              pem = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
+          lines = [body[i:i+64] for i in range(0, len(body), 64)]
+          pem = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
 
           with open(out_path, "w") as f:
               f.write(pem)
