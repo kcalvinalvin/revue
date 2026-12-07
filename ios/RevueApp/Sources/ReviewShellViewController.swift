@@ -74,6 +74,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     private var currentRefs: ReferencesResponse?
     private var currentRefIndex: Int = 0
     private var showingRefsInPane = false
+    private var lastPeekContentKey: String = ""
+    private var lastPeekRenderSignature: String = ""
 
     // Chrome containers
     private let topBar = UIView()
@@ -350,6 +352,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         peekBodyText.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         peekBodyText.textColor = pal.textPrimary
         peekBodyText.textContainerInset = UIEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
+        peekBodyText.textContainer.lineFragmentPadding = 0
         peekPane.addSubview(peekBodyText)
         view.addSubview(peekPane)
 
@@ -725,16 +728,49 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         rebuildStripSlots()
     }
 
+    private func setPeekHeader(_ attributedTitle: NSAttributedString) {
+        peekHeadButton.setAttributedTitle(attributedTitle, for: .normal)
+        peekHeadButton.accessibilityLabel = attributedTitle.string
+    }
+
+    private func setPeekBody(_ document: PeekDocument, contentKey: String) {
+        let pal = ThemePalette.forName(tunables.theme)
+        let peekFontSize = max(13.0, min(16.0, CGFloat(state.fontSizePt)))
+        let renderSig = "\(contentKey)|\(tunables.theme)|\(tunables.fontFamily)|\(Int(peekFontSize))|\(tunables.tabWidth)"
+        guard renderSig != lastPeekRenderSignature else { return }
+
+        let contentChanged = (contentKey != lastPeekContentKey)
+        let priorOffset = peekBodyText.contentOffset
+        peekBodyText.attributedText = PeekAttributedBuilder.build(
+            document: document,
+            palette: pal,
+            fontFamily: tunables.fontFamily,
+            fontSize: peekFontSize
+        )
+        lastPeekRenderSignature = renderSig
+        if contentChanged {
+            lastPeekContentKey = contentKey
+            peekBodyText.setContentOffset(.zero, animated: false)
+        } else {
+            peekBodyText.setContentOffset(priorOffset, animated: false)
+        }
+    }
+
     private func updatePeekPane() {
         guard let map = displayMap else {
             peekPane.isHidden = true
+            lastPeekContentKey = ""
+            lastPeekRenderSignature = ""
             return
         }
         let commit = activeDisplayCommit()
+        let pal = ThemePalette.forName(tunables.theme)
 
         switch state.pane {
         case .closed:
             peekPane.isHidden = true
+            lastPeekContentKey = ""
+            lastPeekRenderSignature = ""
 
         case let .token(pick):
             peekPane.isHidden = false
@@ -745,51 +781,72 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 let idx = max(0, min(sites.count - 1, currentRefIndex))
                 let site = sites[idx]
                 let tag = site.inChange ? "in change" : "repo"
-                peekHeadButton.setTitle("refs \(idx + 1) of \(sites.count) • \(site.path):\(site.line)", for: .normal)
-                peekSourceLabel.text = "\(refs.source) • \(tag) • \(refs.latencyMs) ms"
-                let snippet = (site.snippetLines ?? []).enumerated().map { off, line in
-                    String(format: "%4d  %@", site.snippetStartLine + off, line)
-                }.joined(separator: "\n")
-                peekBodyText.text = snippet
+                setPeekHeader(PeekAttributedBuilder.referenceHeaderTitle(
+                    index: idx,
+                    total: sites.count,
+                    path: site.path,
+                    line: site.line,
+                    palette: pal,
+                    fontFamily: tunables.fontFamily
+                ))
+                let goHint = !site.path.hasPrefix("/") ? " • tap header to Go" : ""
+                peekSourceLabel.text = "\(refs.source) • \(tag) • \(refs.latencyMs) ms\(goHint)"
+                let doc = PeekDocument.build(
+                    referenceSite: site,
+                    language: currentPeek?.language ?? "",
+                    tabWidth: tunables.tabWidth
+                )
+                setPeekBody(doc, contentKey: "ref:\(tok.id):\(idx):\(site.path):\(site.line)")
             } else {
-                peekHeadButton.setTitle("\(tok.text)  (\(tok.spanKind))", for: .normal)
+                setPeekHeader(PeekAttributedBuilder.tokenHeaderTitle(
+                    token: tok,
+                    palette: pal,
+                    fontFamily: tunables.fontFamily
+                ))
                 if isLoadingPeek {
                     peekSourceLabel.text = "Asking live LSP • \(filePath):\(tok.lineNo)..."
-                    peekBodyText.text = ""
+                    setPeekBody(PeekDocument.plain("", style: .muted), contentKey: "loading:\(tok.id)")
                 } else if let peek = currentPeek, peek.found {
-                    peekSourceLabel.text = "\(peek.source) • \(peek.latencyMs) ms • tap header to Go"
-                    var sections: [String] = []
-                    if let hover = peek.hover, !hover.isEmpty {
-                        sections.append(hover)
-                    }
-                    if let def = peek.definition, let lines = def.snippetLines, !lines.isEmpty {
-                        let header = "--- \(def.path):\(def.line) ---"
-                        let numbered = lines.enumerated().map { off, ln in
-                            String(format: "%4d  %@", def.snippetStartLine + off, ln)
-                        }.joined(separator: "\n")
-                        sections.append(header + "\n" + numbered)
-                    }
-                    peekBodyText.text = sections.joined(separator: "\n\n")
+                    let goHint = (peek.definition?.inRepo == true) ? " • tap header to Go" : ""
+                    peekSourceLabel.text = "\(peek.source) • \(peek.latencyMs) ms\(goHint)"
+                    let doc = PeekDocument.build(peek: peek, tabWidth: tunables.tabWidth)
+                    let defKey = peek.definition.map { "\($0.path):\($0.line)" } ?? ""
+                    setPeekBody(doc, contentKey: "peek:\(tok.id):\(peek.source):\(defKey)")
                 } else if liveReviewID != nil && tok.answerable {
                     let src = currentPeek?.source ?? "no answer"
                     peekSourceLabel.text = "\(src) • \(filePath):\(tok.lineNo)"
-                    peekBodyText.text = "No definition or hover returned at this position."
+                    setPeekBody(
+                        PeekDocument.plain("No definition or hover returned at this position.", style: .muted),
+                        contentKey: "empty:\(tok.id):\(src)"
+                    )
                 } else if tok.answerable {
                     peekSourceLabel.text = "Bundled fixture • \(filePath):\(tok.lineNo) (open live branch for gopls/rust-analyzer)"
-                    peekBodyText.text = "Token: \(tok.text)\nPick->paint: \(String(format: "%.2f ms", codeCanvas.lastPickToPaintMs))"
+                    setPeekBody(
+                        PeekDocument.plain("Token: \(tok.text)\nPick->paint: \(String(format: "%.2f ms", codeCanvas.lastPickToPaintMs))", style: .muted),
+                        contentKey: "fixture:\(tok.id)"
+                    )
                 } else {
                     peekSourceLabel.text = "no answer, text only • \(filePath):\(tok.lineNo)"
-                    peekBodyText.text = "Use Copy."
+                    setPeekBody(PeekDocument.plain("Use Copy.", style: .muted), contentKey: "copy:\(tok.id)")
                 }
             }
             positionPeekPane(avoidingContentY: pick.primaryGlyphRect.minY, rowHeight: map.metrics.rowHeightPt)
 
         case let .line(rowIndex, lineNo):
             peekPane.isHidden = false
-            let text = (rowIndex < map.rows.count) ? map.rows[rowIndex].text : ""
-            peekHeadButton.setTitle("Line \(lineNo)", for: .normal)
+            setPeekHeader(PeekAttributedBuilder.plainHeaderTitle(
+                "Line \(lineNo)",
+                palette: pal,
+                fontFamily: tunables.fontFamily
+            ))
             peekSourceLabel.text = "Picked from gutter"
-            peekBodyText.text = text.trimmingCharacters(in: .whitespaces)
+            let doc: PeekDocument
+            if rowIndex < map.rows.count {
+                doc = PeekDocument.build(displayRow: map.rows[rowIndex])
+            } else {
+                doc = PeekDocument.plain("", style: .plain)
+            }
+            setPeekBody(doc, contentKey: "line:\(rowIndex):\(lineNo)")
             positionPeekPane(avoidingContentY: map.rowTopY(rowIndex), rowHeight: map.metrics.rowHeightPt)
         }
     }
@@ -1600,8 +1657,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         railView.backgroundColor = pal.chromeBackground
         stripView.backgroundColor = pal.chromeBackground
         peekPane.backgroundColor = pal.paneBackground
-        peekHeadButton.setTitleColor(pal.textPrimary, for: .normal)
-        peekBodyText.textColor = pal.textPrimary
+        peekPane.layer.borderColor = pal.pickHighlightStroke.cgColor
+        peekSourceLabel.textColor = pal.typeColor
+        if state.pane == .closed {
+            peekBodyText.textColor = pal.textPrimary
+        }
         decisionCard.backgroundColor = pal.background
         decisionTitleLabel.textColor = pal.textPrimary
         decisionStatsLabel.textColor = pal.textMuted

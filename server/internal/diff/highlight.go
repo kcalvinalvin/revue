@@ -11,9 +11,9 @@ import (
 
 // HighlightFile populates File.Language and per-line Chroma syntax spans.
 func HighlightFile(f *File) {
-	lexer := lexers.Match(f.Path)
+	lexer := ResolveLexer(f.Path, "")
 	if lexer == nil && f.OldPath != "" {
-		lexer = lexers.Match(f.OldPath)
+		lexer = ResolveLexer(f.OldPath, "")
 	}
 	if lexer == nil {
 		f.Language = strings.TrimPrefix(filepath.Ext(f.Path), ".")
@@ -22,7 +22,6 @@ func HighlightFile(f *File) {
 		}
 		return
 	}
-	lexer = chroma.Coalesce(lexer)
 	f.Language = strings.ToLower(lexer.Config().Name)
 
 	for hi := range f.Hunks {
@@ -34,6 +33,141 @@ func HighlightFile(f *File) {
 			line.Spans = tokenizeLine(lexer, line.Text)
 		}
 	}
+}
+
+// ResolveLexer resolves a Chroma lexer for a file path or language identifier,
+// falling back to fallbackLang when pathOrLang is empty or unrecognized.
+// Explicit plaintext hints ("text", "plaintext", "txt") return nil without falling back.
+func ResolveLexer(pathOrLang, fallbackLang string) chroma.Lexer {
+	if l, explicitPlain := lookupLexer(pathOrLang); explicitPlain {
+		return nil
+	} else if l != nil {
+		return chroma.Coalesce(l)
+	}
+	if l, explicitPlain := lookupLexer(fallbackLang); explicitPlain {
+		return nil
+	} else if l != nil {
+		return chroma.Coalesce(l)
+	}
+	return nil
+}
+
+func lookupLexer(hint string) (lexer chroma.Lexer, explicitPlain bool) {
+	hint = strings.TrimSpace(hint)
+	if hint == "" {
+		return nil, false
+	}
+	lower := strings.ToLower(hint)
+	if lower == "text" || lower == "plaintext" || lower == "txt" {
+		return nil, true
+	}
+	if strings.ContainsAny(hint, "/\\.") {
+		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(hint)), ".")
+		if ext == "txt" || ext == "text" || ext == "plaintext" {
+			return nil, true
+		}
+		if l := lexers.Match(hint); l != nil {
+			if strings.EqualFold(l.Config().Name, "plaintext") {
+				return nil, true
+			}
+			return l, false
+		}
+		if ext != "" {
+			if l := lexers.Get(ext); l != nil {
+				if strings.EqualFold(l.Config().Name, "plaintext") {
+					return nil, true
+				}
+				return l, false
+			}
+		}
+		return nil, false
+	}
+	if l := lexers.Get(lower); l != nil {
+		if strings.EqualFold(l.Config().Name, "plaintext") {
+			return nil, true
+		}
+		return l, false
+	}
+	if l := lexers.Match(hint); l != nil {
+		if strings.EqualFold(l.Config().Name, "plaintext") {
+			return nil, true
+		}
+		return l, false
+	}
+	return nil, false
+}
+
+// HighlightLines tokenizes a contiguous multi-line code snippet using Chroma
+// and returns per-line syntax spans (parallel to lines) in rune offsets.
+// Multi-line tokens (block comments, raw strings) are split across line boundaries.
+func HighlightLines(pathOrLang, fallbackLang string, lines []string) [][]Span {
+	if len(lines) == 0 {
+		return nil
+	}
+	lexer := ResolveLexer(pathOrLang, fallbackLang)
+	if lexer == nil {
+		return nil
+	}
+	return tokenizeLines(lexer, lines)
+}
+
+func tokenizeLines(lexer chroma.Lexer, lines []string) [][]Span {
+	if len(lines) == 0 {
+		return nil
+	}
+	joined := strings.Join(lines, "\n")
+	iter, err := lexer.Tokenise(nil, joined)
+	if err != nil {
+		return nil
+	}
+
+	lineLens := make([]int, len(lines))
+	out := make([][]Span, len(lines))
+	for i, ln := range lines {
+		lineLens[i] = utf8.RuneCountInString(ln)
+		out[i] = []Span{}
+	}
+
+	lineIdx := 0
+	runePos := 0
+	for tok := iter(); tok != chroma.EOF; tok = iter() {
+		if lineIdx >= len(lines) {
+			break
+		}
+		parts := strings.Split(tok.Value, "\n")
+		for pi, part := range parts {
+			if pi > 0 {
+				lineIdx++
+				runePos = 0
+				if lineIdx >= len(lines) {
+					break
+				}
+			}
+			if part == "" {
+				continue
+			}
+			n := utf8.RuneCountInString(part)
+			start := runePos
+			end := runePos + n
+			runePos = end
+			if start >= lineLens[lineIdx] {
+				continue
+			}
+			if end > lineLens[lineIdx] {
+				end = lineLens[lineIdx]
+			}
+			kind, answerable := classifyToken(tok.Type, part)
+			if start < end && (kind != "plain" || answerable) {
+				out[lineIdx] = append(out[lineIdx], Span{
+					Start:      start,
+					End:        end,
+					Kind:       kind,
+					Answerable: answerable,
+				})
+			}
+		}
+	}
+	return out
 }
 
 func tokenizeLine(lexer chroma.Lexer, text string) []Span {

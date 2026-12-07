@@ -132,3 +132,83 @@ func TestExtractRangeUnderHostileGitConfig(t *testing.T) {
 		t.Fatalf("expected unquoted UTF-8 path café.txt, got %+v", c1.Files)
 	}
 }
+
+func TestHighlightLinesMultiLineAndLanguages(t *testing.T) {
+	goLines := []string{
+		"/* multi-line",
+		"   comment café */",
+		"",
+		"func (rw *sync.RWMutex) RLock() {",
+		"\treturn",
+		"}",
+	}
+	spans := HighlightLines("sync/rwmutex.go", "go", goLines)
+	if len(spans) != len(goLines) {
+		t.Fatalf("want %d span rows, got %d", len(goLines), len(spans))
+	}
+	for i, row := range spans {
+		if row == nil {
+			t.Fatalf("row %d must be non-nil slice so JSON encodes [] instead of null", i)
+		}
+		runeLen := utf8.RuneCountInString(goLines[i])
+		for _, sp := range row {
+			if sp.Start < 0 || sp.End > runeLen || sp.Start >= sp.End {
+				t.Fatalf("invalid span %+v on line %d %q (runeLen=%d)", sp, i, goLines[i], runeLen)
+			}
+		}
+	}
+	// Both lines of the block comment must be highlighted as comment.
+	if len(spans[0]) == 0 || spans[0][0].Kind != "comment" {
+		t.Fatalf("expected comment span on line 0, got %+v", spans[0])
+	}
+	if len(spans[1]) == 0 || spans[1][0].Kind != "comment" {
+		t.Fatalf("expected comment span on line 1, got %+v", spans[1])
+	}
+	// Blank line has empty slice.
+	if len(spans[2]) != 0 {
+		t.Fatalf("expected empty spans on blank line, got %+v", spans[2])
+	}
+	// Signature line highlights func (keyword), * (operator), and RLock (func).
+	var sawFuncKw, sawStarOp, sawRLockFunc bool
+	runes := []rune(goLines[3])
+	for _, sp := range spans[3] {
+		tok := string(runes[sp.Start:sp.End])
+		if tok == "func" && sp.Kind == "keyword" {
+			sawFuncKw = true
+		}
+		if tok == "*" && sp.Kind == "operator" {
+			sawStarOp = true
+		}
+		if tok == "RLock" && sp.Kind == "func" {
+			sawRLockFunc = true
+		}
+	}
+	if !sawFuncKw || !sawStarOp || !sawRLockFunc {
+		t.Fatalf("missing expected Go signature spans on %q: %+v", goLines[3], spans[3])
+	}
+
+	// Explicit plaintext must NOT fall back to Go lexer.
+	if got := HighlightLines("text", "go", []string{"func Foo()"}); got != nil {
+		t.Fatalf("expected nil spans for explicit text fence, got %+v", got)
+	}
+	if got := HighlightLines("notes.txt", "go", []string{"func Foo()"}); got != nil {
+		t.Fatalf("expected nil spans for .txt file, got %+v", got)
+	}
+
+	// Verify Rust, C++, Python, and Lean all resolve lexers cleanly.
+	cases := []struct {
+		hint string
+		line string
+	}{
+		{"rust", "pub fn read(&self) -> usize { 1 }"},
+		{"cpp", "class CBlockIndex { int nHeight; };"},
+		{"python", "def add(x: int) -> int:"},
+		{"LeanOracle.lean", "def add (x : Nat) : Nat := x"},
+	}
+	for _, tc := range cases {
+		got := HighlightLines(tc.hint, "", []string{tc.line})
+		if len(got) != 1 || len(got[0]) == 0 {
+			t.Fatalf("expected non-empty spans for %s (%q), got %+v", tc.hint, tc.line, got)
+		}
+	}
+}

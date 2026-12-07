@@ -511,6 +511,32 @@ public struct FileContent: Codable, Equatable, Sendable {
     }
 }
 
+public struct HoverBlock: Codable, Equatable, Sendable {
+    public let kind: String // "code", "text", "divider"
+    public let language: String?
+    public let lines: [String]?
+    public let spans: [[SyntaxSpan]]?
+
+    public init(kind: String, language: String? = nil, lines: [String]? = nil, spans: [[SyntaxSpan]]? = nil) {
+        self.kind = kind
+        self.language = language
+        self.lines = lines
+        self.spans = spans
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = try c.decode(String.self, forKey: .kind)
+        self.language = try c.decodeIfPresent(String.self, forKey: .language)
+        self.lines = try c.decodeIfPresent([String].self, forKey: .lines)
+        if let rawSpans = try c.decodeIfPresent([[SyntaxSpan]?].self, forKey: .spans) {
+            self.spans = rawSpans.map { $0 ?? [] }
+        } else {
+            self.spans = nil
+        }
+    }
+}
+
 public struct DefinitionTarget: Codable, Equatable, Sendable {
     public let path: String
     public let absolutePath: String?
@@ -519,8 +545,18 @@ public struct DefinitionTarget: Codable, Equatable, Sendable {
     public let character: Int
     public let snippetStartLine: Int
     public let snippetLines: [String]?
+    public let snippetSpans: [[SyntaxSpan]]?
 
-    public init(path: String, absolutePath: String?, inRepo: Bool, line: Int, character: Int, snippetStartLine: Int, snippetLines: [String]?) {
+    public init(
+        path: String,
+        absolutePath: String?,
+        inRepo: Bool,
+        line: Int,
+        character: Int,
+        snippetStartLine: Int,
+        snippetLines: [String]?,
+        snippetSpans: [[SyntaxSpan]]? = nil
+    ) {
         self.path = path
         self.absolutePath = absolutePath
         self.inRepo = inRepo
@@ -528,6 +564,23 @@ public struct DefinitionTarget: Codable, Equatable, Sendable {
         self.character = character
         self.snippetStartLine = snippetStartLine
         self.snippetLines = snippetLines
+        self.snippetSpans = snippetSpans
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.path = try c.decode(String.self, forKey: .path)
+        self.absolutePath = try c.decodeIfPresent(String.self, forKey: .absolutePath)
+        self.inRepo = try c.decode(Bool.self, forKey: .inRepo)
+        self.line = try c.decode(Int.self, forKey: .line)
+        self.character = try c.decode(Int.self, forKey: .character)
+        self.snippetStartLine = try c.decode(Int.self, forKey: .snippetStartLine)
+        self.snippetLines = try c.decodeIfPresent([String].self, forKey: .snippetLines)
+        if let rawSpans = try c.decodeIfPresent([[SyntaxSpan]?].self, forKey: .snippetSpans) {
+            self.snippetSpans = rawSpans.map { $0 ?? [] }
+        } else {
+            self.snippetSpans = nil
+        }
     }
 }
 
@@ -536,14 +589,24 @@ public struct PeekResponse: Codable, Equatable, Sendable {
     public let source: String
     public let language: String
     public let hover: String?
+    public let hoverBlocks: [HoverBlock]?
     public let definition: DefinitionTarget?
     public let latencyMs: Int64
 
-    public init(found: Bool, source: String, language: String, hover: String?, definition: DefinitionTarget?, latencyMs: Int64) {
+    public init(
+        found: Bool,
+        source: String,
+        language: String,
+        hover: String?,
+        hoverBlocks: [HoverBlock]? = nil,
+        definition: DefinitionTarget?,
+        latencyMs: Int64
+    ) {
         self.found = found
         self.source = source
         self.language = language
         self.hover = hover
+        self.hoverBlocks = hoverBlocks
         self.definition = definition
         self.latencyMs = latencyMs
     }
@@ -556,14 +619,39 @@ public struct ReferenceSite: Codable, Equatable, Sendable {
     public let character: Int
     public let snippetStartLine: Int
     public let snippetLines: [String]?
+    public let snippetSpans: [[SyntaxSpan]]?
 
-    public init(path: String, inChange: Bool, line: Int, character: Int, snippetStartLine: Int, snippetLines: [String]?) {
+    public init(
+        path: String,
+        inChange: Bool,
+        line: Int,
+        character: Int,
+        snippetStartLine: Int,
+        snippetLines: [String]?,
+        snippetSpans: [[SyntaxSpan]]? = nil
+    ) {
         self.path = path
         self.inChange = inChange
         self.line = line
         self.character = character
         self.snippetStartLine = snippetStartLine
         self.snippetLines = snippetLines
+        self.snippetSpans = snippetSpans
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.path = try c.decode(String.self, forKey: .path)
+        self.inChange = try c.decode(Bool.self, forKey: .inChange)
+        self.line = try c.decode(Int.self, forKey: .line)
+        self.character = try c.decode(Int.self, forKey: .character)
+        self.snippetStartLine = try c.decode(Int.self, forKey: .snippetStartLine)
+        self.snippetLines = try c.decodeIfPresent([String].self, forKey: .snippetLines)
+        if let rawSpans = try c.decodeIfPresent([[SyntaxSpan]?].self, forKey: .snippetSpans) {
+            self.snippetSpans = rawSpans.map { $0 ?? [] }
+        } else {
+            self.snippetSpans = nil
+        }
     }
 }
 

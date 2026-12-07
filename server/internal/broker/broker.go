@@ -18,17 +18,28 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kcalvinalvin/revue/server/internal/diff"
 )
+
+// HoverBlock is one parsed section of an LSP hover payload, with Chroma syntax spans for code blocks.
+type HoverBlock struct {
+	Kind     string        `json:"kind"` // "code", "text", "divider"
+	Language string        `json:"language,omitempty"`
+	Lines    []string      `json:"lines,omitempty"`
+	Spans    [][]diff.Span `json:"spans,omitempty"`
+}
 
 // DefinitionTarget describes where a tapped symbol is defined.
 type DefinitionTarget struct {
-	Path             string   `json:"path"`
-	AbsolutePath     string   `json:"absolutePath,omitempty"`
-	InRepo           bool     `json:"inRepo"`
-	Line             int      `json:"line"`      // 1-based
-	Character        int      `json:"character"` // 0-based
-	SnippetStartLine int      `json:"snippetStartLine"`
-	SnippetLines     []string `json:"snippetLines"`
+	Path             string        `json:"path"`
+	AbsolutePath     string        `json:"absolutePath,omitempty"`
+	InRepo           bool          `json:"inRepo"`
+	Line             int           `json:"line"`      // 1-based
+	Character        int           `json:"character"` // 0-based
+	SnippetStartLine int           `json:"snippetStartLine"`
+	SnippetLines     []string      `json:"snippetLines"`
+	SnippetSpans     [][]diff.Span `json:"snippetSpans,omitempty"`
 }
 
 // PeekResponse is returned by live LSP hover + definition queries.
@@ -37,18 +48,20 @@ type PeekResponse struct {
 	Source      string            `json:"source"` // e.g. "gopls at 7fd50798"
 	Language    string            `json:"language"`
 	Hover       string            `json:"hover,omitempty"`
+	HoverBlocks []HoverBlock      `json:"hoverBlocks,omitempty"`
 	Definition  *DefinitionTarget `json:"definition,omitempty"`
 	LatencyMs   int64             `json:"latencyMs"`
 }
 
 // ReferenceSite is one call/reference site returned by References.
 type ReferenceSite struct {
-	Path             string   `json:"path"`
-	InChange         bool     `json:"inChange"`
-	Line             int      `json:"line"`      // 1-based
-	Character        int      `json:"character"` // 0-based
-	SnippetStartLine int      `json:"snippetStartLine"`
-	SnippetLines     []string `json:"snippetLines"`
+	Path             string        `json:"path"`
+	InChange         bool          `json:"inChange"`
+	Line             int           `json:"line"`      // 1-based
+	Character        int           `json:"character"` // 0-based
+	SnippetStartLine int           `json:"snippetStartLine"`
+	SnippetLines     []string      `json:"snippetLines"`
+	SnippetSpans     [][]diff.Span `json:"snippetSpans,omitempty"`
 }
 
 // ReferencesResponse is returned by live textDocument/references queries.
@@ -512,13 +525,14 @@ func (s *lspSession) peek(ctx context.Context, commitSHA, relPath string, line0,
 
 	// Retry up to a few times if rust-analyzer/gopls is still warming up (-32801 / empty).
 	var hoverText string
+	var hoverBlocks []HoverBlock
 	var defTarget *DefinitionTarget
 	deadline := time.Now().Add(8 * time.Second)
 	for attempt := 0; attempt < 6; attempt++ {
 		hoverRaw, _ := s.call(ctx, "textDocument/hover", params)
 		defRaw, _ := s.call(ctx, "textDocument/definition", params)
 
-		hoverText = extractHoverText(hoverRaw)
+		hoverText, hoverBlocks = extractHover(hoverRaw, s.lang)
 		if defURI, defLine0, defChar0, ok := extractFirstLoc(defRaw); ok {
 			defTarget = s.buildDefinitionTarget(defURI, defLine0, defChar0)
 		}
@@ -537,12 +551,13 @@ func (s *lspSession) peek(ctx context.Context, commitSHA, relPath string, line0,
 		short = short[:8]
 	}
 	return &PeekResponse{
-		Found:      hoverText != "" || defTarget != nil,
-		Source:     fmt.Sprintf("%s at %s", s.serverName, short),
-		Language:   s.lang,
-		Hover:      hoverText,
-		Definition: defTarget,
-		LatencyMs:  time.Since(start).Milliseconds(),
+		Found:       hoverText != "" || defTarget != nil,
+		Source:      fmt.Sprintf("%s at %s", s.serverName, short),
+		Language:    s.lang,
+		Hover:       hoverText,
+		HoverBlocks: hoverBlocks,
+		Definition:  defTarget,
+		LatencyMs:   time.Since(start).Milliseconds(),
 	}, nil
 }
 
@@ -574,6 +589,7 @@ func (s *lspSession) references(ctx context.Context, commitSHA, relPath string, 
 			displayPath = rel
 		}
 		snipStart, snipLines := readSnippet(absPath, l.line0, 1, 3)
+		snipSpans := diff.HighlightLines(absPath, s.lang, snipLines)
 		sites = append(sites, ReferenceSite{
 			Path:             displayPath,
 			InChange:         changedFiles[displayPath],
@@ -581,6 +597,7 @@ func (s *lspSession) references(ctx context.Context, commitSHA, relPath string, 
 			Character:        l.char0,
 			SnippetStartLine: snipStart,
 			SnippetLines:     snipLines,
+			SnippetSpans:     snipSpans,
 		})
 	}
 
@@ -618,6 +635,7 @@ func (s *lspSession) buildDefinitionTarget(defURI string, line0, char0 int) *Def
 		displayPath = rel
 	}
 	snipStart, snipLines := readSnippet(absPath, line0, 2, 24)
+	snipSpans := diff.HighlightLines(absPath, s.lang, snipLines)
 	return &DefinitionTarget{
 		Path:             displayPath,
 		AbsolutePath:     absPath,
@@ -626,6 +644,7 @@ func (s *lspSession) buildDefinitionTarget(defURI string, line0, char0 int) *Def
 		Character:        char0,
 		SnippetStartLine: snipStart,
 		SnippetLines:     snipLines,
+		SnippetSpans:     snipSpans,
 	}
 }
 
@@ -724,49 +743,336 @@ func extractAllLocs(raw json.RawMessage) []simpleLoc {
 	return nil
 }
 
-func extractHoverText(raw json.RawMessage) string {
+func extractHover(raw json.RawMessage, defaultLang string) (string, []HoverBlock) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return ""
+		return "", nil
 	}
 	var h struct {
 		Contents json.RawMessage `json:"contents"`
 	}
 	if err := json.Unmarshal(trimmed, &h); err != nil || len(h.Contents) == 0 {
-		return ""
+		return "", nil
 	}
-	// MarkupContent: {kind, value}
+	// MarkupContent: {kind, value} or single MarkedString object: {language, value}
 	var mc struct {
-		Value string `json:"value"`
+		Kind     string `json:"kind"`
+		Language string `json:"language"`
+		Value    string `json:"value"`
 	}
 	if err := json.Unmarshal(h.Contents, &mc); err == nil && mc.Value != "" {
-		return strings.TrimSpace(mc.Value)
+		val := strings.TrimSpace(mc.Value)
+		if val == "" {
+			return "", nil
+		}
+		if mc.Kind == "" && mc.Language != "" {
+			codeVal := strings.Trim(mc.Value, "\r\n")
+			lines := splitNormalizedLines(codeVal)
+			lang := normalizeFenceLang(mc.Language, defaultLang)
+			return val, []HoverBlock{{
+				Kind:     "code",
+				Language: lang,
+				Lines:    lines,
+				Spans:    diff.HighlightLines(lang, defaultLang, lines),
+			}}
+		}
+		if strings.EqualFold(mc.Kind, "plaintext") {
+			return val, []HoverBlock{{
+				Kind:  "text",
+				Lines: splitNormalizedLines(val),
+			}}
+		}
+		return val, parseMarkdownHoverBlocks(val, defaultLang)
 	}
 	// Plain string
 	var s string
 	if err := json.Unmarshal(h.Contents, &s); err == nil && s != "" {
-		return strings.TrimSpace(s)
+		val := strings.TrimSpace(s)
+		if val == "" {
+			return "", nil
+		}
+		return val, parseMarkdownHoverBlocks(val, defaultLang)
 	}
 	// Array of MarkedString
 	var arr []json.RawMessage
 	if err := json.Unmarshal(h.Contents, &arr); err == nil {
 		var parts []string
+		var blocks []HoverBlock
 		for _, el := range arr {
 			var str string
 			if json.Unmarshal(el, &str) == nil && str != "" {
-				parts = append(parts, str)
+				trimmedPart := strings.TrimSpace(str)
+				if trimmedPart != "" {
+					parts = append(parts, trimmedPart)
+					blocks = appendHoverBlocks(blocks, parseMarkdownHoverBlocks(trimmedPart, defaultLang))
+				}
 				continue
 			}
 			var obj struct {
-				Value string `json:"value"`
+				Language string `json:"language"`
+				Value    string `json:"value"`
 			}
 			if json.Unmarshal(el, &obj) == nil && obj.Value != "" {
-				parts = append(parts, obj.Value)
+				trimmedPart := strings.TrimSpace(obj.Value)
+				if trimmedPart == "" {
+					continue
+				}
+				parts = append(parts, trimmedPart)
+				if obj.Language != "" {
+					codeVal := strings.Trim(obj.Value, "\r\n")
+					lines := splitNormalizedLines(codeVal)
+					lang := normalizeFenceLang(obj.Language, defaultLang)
+					blocks = appendHoverBlocks(blocks, []HoverBlock{{
+						Kind:     "code",
+						Language: lang,
+						Lines:    lines,
+						Spans:    diff.HighlightLines(lang, defaultLang, lines),
+					}})
+				} else {
+					blocks = appendHoverBlocks(blocks, parseMarkdownHoverBlocks(trimmedPart, defaultLang))
+				}
 			}
 		}
-		return strings.TrimSpace(strings.Join(parts, "\n\n"))
+		return strings.TrimSpace(strings.Join(parts, "\n\n")), trimEdgeDividers(blocks)
 	}
-	return ""
+	return "", nil
+}
+
+func splitNormalizedLines(s string) []string {
+	raw := strings.Split(s, "\n")
+	out := make([]string, len(raw))
+	for i, line := range raw {
+		out[i] = strings.TrimRight(line, "\r")
+	}
+	return out
+}
+
+func parseMarkdownHoverBlocks(md, defaultLang string) []HoverBlock {
+	if strings.TrimSpace(md) == "" {
+		return nil
+	}
+	lines := splitNormalizedLines(md)
+	var blocks []HoverBlock
+	var textBuf []string
+
+	flushText := func() {
+		// Trim leading and trailing blank lines and collapse multi-blank runs.
+		start := 0
+		for start < len(textBuf) && strings.TrimSpace(textBuf[start]) == "" {
+			start++
+		}
+		end := len(textBuf)
+		for end > start && strings.TrimSpace(textBuf[end-1]) == "" {
+			end--
+		}
+		if start >= end {
+			textBuf = textBuf[:0]
+			return
+		}
+		cleaned := make([]string, 0, end-start)
+		prevBlank := false
+		for _, ln := range textBuf[start:end] {
+			blank := strings.TrimSpace(ln) == ""
+			if blank && prevBlank {
+				continue
+			}
+			if blank {
+				cleaned = append(cleaned, "")
+			} else {
+				cleaned = append(cleaned, ln)
+			}
+			prevBlank = blank
+		}
+		blocks = append(blocks, HoverBlock{
+			Kind:  "text",
+			Lines: cleaned,
+		})
+		textBuf = textBuf[:0]
+	}
+
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	fenceInfo := ""
+	var codeBuf []string
+
+	flushCode := func() {
+		// Trim trailing completely empty lines inside the fence only if all empty.
+		hasNonEmpty := false
+		for _, ln := range codeBuf {
+			if strings.TrimSpace(ln) != "" {
+				hasNonEmpty = true
+				break
+			}
+		}
+		if !hasNonEmpty {
+			codeBuf = codeBuf[:0]
+			return
+		}
+		codeLines := append([]string(nil), codeBuf...)
+		lang := normalizeFenceLang(fenceInfo, defaultLang)
+		blocks = append(blocks, HoverBlock{
+			Kind:     "code",
+			Language: lang,
+			Lines:    codeLines,
+			Spans:    diff.HighlightLines(lang, defaultLang, codeLines),
+		})
+		codeBuf = codeBuf[:0]
+	}
+
+	for _, line := range lines {
+		if inFence {
+			if isClosingFence(line, fenceChar, fenceLen) {
+				flushCode()
+				inFence = false
+				fenceInfo = ""
+				continue
+			}
+			codeBuf = append(codeBuf, line)
+			continue
+		}
+
+		if ch, n, info, ok := parseOpeningFence(line); ok {
+			flushText()
+			inFence = true
+			fenceChar = ch
+			fenceLen = n
+			fenceInfo = info
+			codeBuf = codeBuf[:0]
+			continue
+		}
+
+		if isMarkdownDivider(line) {
+			flushText()
+			if len(blocks) > 0 && blocks[len(blocks)-1].Kind != "divider" {
+				blocks = append(blocks, HoverBlock{Kind: "divider"})
+			}
+			continue
+		}
+
+		textBuf = append(textBuf, line)
+	}
+
+	if inFence {
+		flushCode()
+	} else {
+		flushText()
+	}
+	return trimEdgeDividers(blocks)
+}
+
+func appendHoverBlocks(dst, src []HoverBlock) []HoverBlock {
+	for _, b := range src {
+		if b.Kind == "divider" && (len(dst) == 0 || dst[len(dst)-1].Kind == "divider") {
+			continue
+		}
+		dst = append(dst, b)
+	}
+	return dst
+}
+
+func trimEdgeDividers(blocks []HoverBlock) []HoverBlock {
+	for len(blocks) > 0 && blocks[0].Kind == "divider" {
+		blocks = blocks[1:]
+	}
+	for len(blocks) > 0 && blocks[len(blocks)-1].Kind == "divider" {
+		blocks = blocks[:len(blocks)-1]
+	}
+	return blocks
+}
+
+func parseOpeningFence(line string) (fenceChar byte, fenceLen int, info string, ok bool) {
+	// CommonMark allows up to 3 leading spaces before a code fence.
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	if i >= len(line) || (line[i] != '`' && line[i] != '~') {
+		return 0, 0, "", false
+	}
+	ch := line[i]
+	start := i
+	for i < len(line) && line[i] == ch {
+		i++
+	}
+	n := i - start
+	if n < 3 {
+		return 0, 0, "", false
+	}
+	rest := strings.TrimSpace(line[i:])
+	// CommonMark: backtick fence info strings cannot contain backticks.
+	if ch == '`' && strings.ContainsRune(rest, '`') {
+		return 0, 0, "", false
+	}
+	return ch, n, rest, true
+}
+
+func isClosingFence(line string, fenceChar byte, minLen int) bool {
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	start := i
+	for i < len(line) && line[i] == fenceChar {
+		i++
+	}
+	if i-start < minLen {
+		return false
+	}
+	return strings.TrimSpace(line[i:]) == ""
+}
+
+func isMarkdownDivider(line string) bool {
+	// CommonMark thematic breaks allow at most 3 leading spaces.
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	if i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		return false
+	}
+	trimmed := strings.TrimSpace(line[i:])
+	if len(trimmed) < 3 {
+		return false
+	}
+	var ch byte
+	count := 0
+	for j := 0; j < len(trimmed); j++ {
+		c := trimmed[j]
+		if c == ' ' || c == '\t' {
+			continue
+		}
+		if c != '-' && c != '*' && c != '_' {
+			return false
+		}
+		if ch == 0 {
+			ch = c
+		} else if c != ch {
+			return false
+		}
+		count++
+	}
+	return count >= 3
+}
+
+func normalizeFenceLang(info, defaultLang string) string {
+	fields := strings.Fields(info)
+	if len(fields) > 0 {
+		first := fields[0]
+		for _, part := range strings.Split(first, ",") {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if tok == "" {
+				continue
+			}
+			if tok == "text" || tok == "plaintext" || tok == "txt" {
+				return "text"
+			}
+			if diff.ResolveLexer(tok, "") != nil {
+				return tok
+			}
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(defaultLang))
 }
 
 func readMessage(r *bufio.Reader) (json.RawMessage, error) {

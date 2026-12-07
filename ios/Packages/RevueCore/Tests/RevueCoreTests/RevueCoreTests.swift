@@ -621,6 +621,255 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(state.screen, .code)
     }
 
+    func testPeekModelsDecodeHoverBlocksNullSpansAndLegacyPayload() throws {
+        // New server payload with hoverBlocks and snippetSpans (including defensive null row).
+        let modernJSON = """
+        {
+          "found": true,
+          "source": "gopls at f627d54f",
+          "language": "go",
+          "hover": "```go\\nfunc (rw *sync.RWMutex) RLock()\\n```",
+          "hoverBlocks": [
+            {
+              "kind": "code",
+              "language": "go",
+              "lines": ["func (rw *sync.RWMutex) RLock()", ""],
+              "spans": [
+                [{"start": 0, "end": 4, "kind": "keyword"}, {"start": 24, "end": 29, "kind": "func", "answerable": true}],
+                null
+              ]
+            }
+          ],
+          "definition": {
+            "path": "sync/rwmutex.go",
+            "inRepo": false,
+            "line": 67,
+            "character": 20,
+            "snippetStartLine": 66,
+            "snippetLines": ["", "func (rw *RWMutex) RLock() {"],
+            "snippetSpans": [null, [{"start": 0, "end": 4, "kind": "keyword"}, {"start": 19, "end": 24, "kind": "func"}]]
+          },
+          "latencyMs": 4
+        }
+        """
+        let decoded = try JSONDecoder().decode(PeekResponse.self, from: Data(modernJSON.utf8))
+        XCTAssertEqual(decoded.hoverBlocks?.count, 1)
+        XCTAssertEqual(decoded.hoverBlocks?[0].spans?.count, 2)
+        XCTAssertEqual(decoded.hoverBlocks?[0].spans?[1], [])
+        XCTAssertEqual(decoded.definition?.snippetSpans?.count, 2)
+        XCTAssertEqual(decoded.definition?.snippetSpans?[0], [])
+        XCTAssertEqual(decoded.definition?.snippetSpans?[1].first?.kind, "keyword")
+
+        // Legacy server payload without hoverBlocks or snippetSpans still decodes cleanly.
+        let legacyJSON = """
+        {
+          "found": true,
+          "source": "gopls at f627d54f",
+          "language": "go",
+          "hover": "```go\\nfunc RLock()\\n```",
+          "definition": {
+            "path": "sync/rwmutex.go",
+            "inRepo": false,
+            "line": 67,
+            "character": 0,
+            "snippetStartLine": 67,
+            "snippetLines": ["func (rw *RWMutex) RLock() {"]
+          },
+          "latencyMs": 3
+        }
+        """
+        let legacy = try JSONDecoder().decode(PeekResponse.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacy.hoverBlocks)
+        XCTAssertNil(legacy.definition?.snippetSpans)
+    }
+
+    func testPeekDocumentColorsGoplsHoverAndDefinitionSnippet() {
+        let peek = PeekResponse(
+            found: true,
+            source: "gopls at f627d54f",
+            language: "go",
+            hover: "raw fallback unused when hoverBlocks present",
+            hoverBlocks: [
+                HoverBlock(
+                    kind: "code",
+                    language: "go",
+                    lines: ["func (rw *sync.RWMutex) RLock()"],
+                    spans: [[
+                        SyntaxSpan(start: 0, end: 4, kind: "keyword", answerable: false),
+                        SyntaxSpan(start: 9, end: 10, kind: "operator", answerable: false),
+                        SyntaxSpan(start: 24, end: 29, kind: "func", answerable: true),
+                    ]]
+                ),
+                HoverBlock(kind: "divider"),
+                HoverBlock(
+                    kind: "text",
+                    lines: [
+                        "### method `RLock`",
+                        "See [RWMutex](file:///nix/store/gh3yzw1/share/go/src/sync/rwmutex.go#39,6) for **read** locks when n \\< m.",
+                        "[`(sync.RWMutex).RLock` on pkg.go.dev](https://pkg.go.dev/sync#RWMutex.RLock)",
+                    ]
+                ),
+            ],
+            definition: DefinitionTarget(
+                path: "sync/rwmutex.go",
+                absolutePath: "/nix/store/gh3yzw1/share/go/src/sync/rwmutex.go",
+                inRepo: false,
+                line: 67,
+                character: 20,
+                snippetStartLine: 66,
+                snippetLines: [
+                    "// RLock locks rw.",
+                    "func (rw *RWMutex) RLock() {",
+                    "\tif race.Enabled { // \u{202E}bidi",
+                ],
+                snippetSpans: [
+                    [SyntaxSpan(start: 0, end: 18, kind: "comment", answerable: false)],
+                    [
+                        SyntaxSpan(start: 0, end: 4, kind: "keyword", answerable: false),
+                        SyntaxSpan(start: 9, end: 10, kind: "operator", answerable: false),
+                        SyntaxSpan(start: 19, end: 24, kind: "func", answerable: true),
+                    ],
+                    [
+                        SyntaxSpan(start: 1, end: 3, kind: "keyword", answerable: false),
+                        SyntaxSpan(start: 19, end: 27, kind: "comment", answerable: false),
+                    ],
+                ]
+            ),
+            latencyMs: 4
+        )
+
+        let doc = PeekDocument.build(peek: peek, tabWidth: 4)
+        let fullText = doc.plainText
+        XCTAssertFalse(fullText.contains("```"), "Raw markdown fences must not appear")
+        XCTAssertFalse(fullText.contains("file:///nix/store"), "Raw file:// markdown link targets must be stripped from prose")
+        XCTAssertTrue(fullText.contains("See RWMutex for read locks when n < m."))
+        XCTAssertTrue(fullText.contains("(sync.RWMutex).RLock on pkg.go.dev"))
+
+        // Hover code block has syntax styles
+        let sigLine = doc.lines[0]
+        XCTAssertTrue(sigLine.isCodeLine)
+        XCTAssertTrue(sigLine.runs.contains(PeekRun(text: "func", style: .syntax(kind: "keyword", nonASCII: false))))
+        XCTAssertTrue(sigLine.runs.contains(PeekRun(text: "*", style: .syntax(kind: "operator", nonASCII: false))))
+        XCTAssertTrue(sigLine.runs.contains(PeekRun(text: "RLock", style: .syntax(kind: "func", nonASCII: false))))
+
+        // Prose heading, inline code, link, and bold styles
+        let headingLine = doc.lines.first(where: { $0.plainText.contains("method RLock") })!
+        XCTAssertTrue(headingLine.runs.contains(PeekRun(text: "method ", style: .heading)))
+        XCTAssertTrue(headingLine.runs.contains(PeekRun(text: "RLock", style: .inlineCode)))
+
+        let docLine = doc.lines.first(where: { $0.plainText.contains("See RWMutex") })!
+        XCTAssertTrue(docLine.runs.contains(PeekRun(text: "RWMutex", style: .markdownLink)))
+        XCTAssertTrue(docLine.runs.contains(PeekRun(text: "read", style: .bold)))
+
+        // Definition section header + highlighted target line + syntax colors + tab expansion + bidi escape
+        XCTAssertTrue(doc.lines.contains(where: { $0.runs == [PeekRun(text: "sync/rwmutex.go:67", style: .sectionHeader)] }))
+        let targetDefLine = doc.lines.first(where: { $0.isHighlightedLine })!
+        XCTAssertEqual(targetDefLine.runs.first, PeekRun(text: "▸  67  ", style: .gutterNumber(highlighted: true)))
+        XCTAssertTrue(targetDefLine.runs.contains(PeekRun(text: "func", style: .syntax(kind: "keyword", nonASCII: false))))
+        XCTAssertTrue(targetDefLine.runs.contains(PeekRun(text: "RLock", style: .syntax(kind: "func", nonASCII: false))))
+
+        let bodyLine = doc.lines.last!
+        XCTAssertFalse(bodyLine.plainText.contains("\t"), "Tabs must be expanded cleanly")
+        XCTAssertTrue(bodyLine.plainText.contains("    if race.Enabled"))
+        XCTAssertTrue(bodyLine.runs.contains(PeekRun(text: "[U+202E]", style: .syntax(kind: "bidi_escape", nonASCII: true))))
+    }
+
+    func testPeekDocumentFallbackHighlightingReferencesAndGutterLine() {
+        // Legacy server response (no hoverBlocks, no snippetSpans): client parses markdown & colors fallback syntax.
+        let legacyPeek = PeekResponse(
+            found: true,
+            source: "rust-analyzer at deadbeef",
+            language: "rust",
+            hover: "```no_run,rust\npub fn read<'a, 'b>(x: &'a str, y: &'b str) -> usize // get\n```\n\nSee [``foo`bar``](https://example.com) and `'x'`.\n\n```plaintext\nfunc plainOnly()\n```",
+            hoverBlocks: nil,
+            definition: DefinitionTarget(
+                path: "src/lib.rs",
+                absolutePath: nil,
+                inRepo: true,
+                line: 10,
+                character: 7,
+                snippetStartLine: 10,
+                snippetLines: ["pub fn read(&self) -> usize { 42 }"],
+                snippetSpans: nil
+            ),
+            latencyMs: 6
+        )
+
+        let doc = PeekDocument.build(peek: legacyPeek, tabWidth: 4)
+        XCTAssertFalse(doc.plainText.contains("```"))
+        let rustSig = doc.lines[0]
+        XCTAssertTrue(rustSig.runs.contains(PeekRun(text: "pub", style: .syntax(kind: "keyword", nonASCII: false))))
+        XCTAssertTrue(rustSig.runs.contains(PeekRun(text: "fn", style: .syntax(kind: "keyword", nonASCII: false))))
+        XCTAssertTrue(rustSig.runs.contains(PeekRun(text: "'a", style: .syntax(kind: "type", nonASCII: false))))
+        XCTAssertTrue(rustSig.runs.contains(PeekRun(text: "'b", style: .syntax(kind: "type", nonASCII: false))))
+        XCTAssertFalse(rustSig.runs.contains(where: { $0.style == .syntax(kind: "string", nonASCII: false) }),
+                       "Adjacent lifetimes <'a, 'b> must not be misparsed as a single-quoted string")
+        XCTAssertTrue(rustSig.runs.contains(PeekRun(text: "// get", style: .syntax(kind: "comment", nonASCII: false))))
+
+        // Double-backtick inline code inside markdown link unwraps cleanly
+        let linkProse = doc.lines.first(where: { $0.plainText.contains("foo`bar") })!
+        XCTAssertTrue(linkProse.runs.contains(PeekRun(text: "foo`bar", style: .markdownLink)))
+        XCTAssertFalse(linkProse.plainText.contains("https://example.com"))
+
+        // Explicit plaintext block must stay plain (not highlighted as Rust).
+        let plainCodeLine = doc.lines.first(where: { $0.plainText == "func plainOnly()" })!
+        XCTAssertEqual(plainCodeLine.runs, [PeekRun(text: "func plainOnly()", style: .plain)])
+
+        // Definition line fallback colors number 42 and keyword pub/fn.
+        let defLine = doc.lines.first(where: { $0.isHighlightedLine })!
+        XCTAssertTrue(defLine.runs.contains(PeekRun(text: "42", style: .syntax(kind: "number", nonASCII: false))))
+
+        // Reference site snippet highlighting
+        let refSite = ReferenceSite(
+            path: "calc.go",
+            inChange: true,
+            line: 9,
+            character: 8,
+            snippetStartLine: 8,
+            snippetLines: ["func Caller() int {", "\treturn Sum(1, 2)"],
+            snippetSpans: [
+                [SyntaxSpan(start: 0, end: 4, kind: "keyword", answerable: false)],
+                [
+                    SyntaxSpan(start: 1, end: 7, kind: "keyword", answerable: false),
+                    SyntaxSpan(start: 8, end: 11, kind: "func", answerable: true),
+                ],
+            ]
+        )
+        let refDoc = PeekDocument.build(referenceSite: refSite, language: "go", tabWidth: 4)
+        XCTAssertEqual(refDoc.lines.count, 2)
+        XCTAssertFalse(refDoc.lines[0].isHighlightedLine)
+        XCTAssertTrue(refDoc.lines[1].isHighlightedLine)
+        XCTAssertTrue(refDoc.lines[1].runs.contains(PeekRun(text: "return", style: .syntax(kind: "keyword", nonASCII: false))))
+        XCTAssertTrue(refDoc.lines[1].runs.contains(PeekRun(text: "Sum", style: .syntax(kind: "func", nonASCII: false))))
+
+        // Gutter line peek preserves DisplayRow token colors
+        let diffLine = DiffLine(
+            kind: "add",
+            oldNo: nil,
+            newNo: 10,
+            text: "\treturn sum + 42",
+            spans: [
+                SyntaxSpan(start: 1, end: 7, kind: "keyword", answerable: false),
+                SyntaxSpan(start: 8, end: 11, kind: "ident", answerable: true),
+                SyntaxSpan(start: 14, end: 16, kind: "number", answerable: false),
+            ]
+        )
+        let commit = Commit(
+            sha: "abc", shortSha: "abc", subject: "test", body: "", author: "a", authoredAt: "2026",
+            files: [DiffFile(path: "a.go", oldPath: nil, change: "modified", language: "go", notes: nil, added: 1, deleted: 0,
+                             hunks: [DiffHunk(oldStart: 10, oldCount: 0, newStart: 10, newCount: 1, section: nil, lines: [diffLine])])]
+        )
+        let map = DisplayMap.build(commit: commit, metrics: GridMetrics(codeWidthPt: 640, fontSizePt: 15, tabWidth: 4))
+        let codeRow = map.rows.first(where: {
+            if case .code = $0.kind { return true }
+            return false
+        })!
+        let lineDoc = PeekDocument.build(displayRow: codeRow)
+        XCTAssertEqual(lineDoc.plainText, "return sum + 42")
+        XCTAssertTrue(lineDoc.lines[0].runs.contains(PeekRun(text: "return", style: .syntax(kind: "keyword", nonASCII: false))))
+        XCTAssertTrue(lineDoc.lines[0].runs.contains(PeekRun(text: "42", style: .syntax(kind: "number", nonASCII: false))))
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -637,5 +886,8 @@ final class RevueCoreTests: XCTestCase {
         ("testOverlappingHitBoxesPreferCloserTokenAndExactGlyphRetapClosesNonAnswerable", testOverlappingHitBoxesPreferCloserTokenAndExactGlyphRetapClosesNonAnswerable),
         ("testLoupeCancelClearsLoupeWithoutPickingAndRestRuleEnforced", testLoupeCancelClearsLoupeWithoutPickingAndRestRuleEnforced),
         ("testReturnToCodeDismissesDecisionAndPushCardsWithoutRestDelay", testReturnToCodeDismissesDecisionAndPushCardsWithoutRestDelay),
+        ("testPeekModelsDecodeHoverBlocksNullSpansAndLegacyPayload", testPeekModelsDecodeHoverBlocksNullSpansAndLegacyPayload),
+        ("testPeekDocumentColorsGoplsHoverAndDefinitionSnippet", testPeekDocumentColorsGoplsHoverAndDefinitionSnippet),
+        ("testPeekDocumentFallbackHighlightingReferencesAndGutterLine", testPeekDocumentFallbackHighlightingReferencesAndGutterLine),
     ]
 }
