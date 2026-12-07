@@ -101,7 +101,7 @@ public struct DisplayMap: Sendable {
 
     public var totalHeightPt: Double { prefixY.last ?? 0 }
 
-    public static func build(commit: Commit, metrics: GridMetrics) -> DisplayMap {
+    public static func build(commit: Commit, metrics: GridMetrics, cacheKey: String? = nil) -> DisplayMap {
         var rows: [DisplayRow] = []
         var prefixY: [Double] = [0]
 
@@ -187,7 +187,7 @@ public struct DisplayMap: Sendable {
             }
         }
 
-        return DisplayMap(commitSHA: commit.sha, metrics: metrics, rows: rows, prefixY: prefixY)
+        return DisplayMap(commitSHA: cacheKey ?? commit.sha, metrics: metrics, rows: rows, prefixY: prefixY)
     }
 
     public func rowTopY(_ rowIndex: Int) -> Double {
@@ -281,6 +281,104 @@ public struct DisplayMap: Sendable {
             }
         }
         return DisplayMap(commitSHA: "\(file.sha):\(file.path)", metrics: metrics, rows: rows, prefixY: prefixY)
+    }
+
+    /// Builds a DisplayMap for plain `git range-diff` text with add/del/header row styling.
+    public static func buildRangeDiff(
+        title: String,
+        subtitle: String,
+        text: String,
+        metrics: GridMetrics,
+        cacheKey: String
+    ) -> DisplayMap {
+        var rows: [DisplayRow] = []
+        var prefixY: [Double] = [0]
+
+        func appendRow(
+            kind: RowKind,
+            lineNo: Int? = nil,
+            isWrapped: Bool = false,
+            text: String,
+            heightPt: Double? = nil,
+            escapedInvisible: Bool = false
+        ) {
+            let h = heightPt ?? metrics.rowHeightPt
+            let idx = rows.count
+            rows.append(DisplayRow(
+                index: idx,
+                kind: kind,
+                oldNo: nil,
+                newNo: lineNo,
+                isWrappedContinuation: isWrapped,
+                text: text,
+                heightPt: h,
+                tokens: [],
+                hasEscapedInvisible: escapedInvisible
+            ))
+            prefixY.append((prefixY.last ?? 0) + h)
+        }
+
+        appendRow(kind: .commitHeader, text: title, heightPt: metrics.rowHeightPt * 1.5)
+        if !subtitle.isEmpty {
+            let san = sanitizeVisible(subtitle)
+            for seg in wrapPlainText(san.text, maxColumns: metrics.columns) {
+                appendRow(kind: .commitBody, text: seg, escapedInvisible: san.hadInvisible)
+            }
+        }
+
+        let bodyText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if bodyText.isEmpty {
+            appendRow(kind: .commitBody, text: "(No git range-diff output available for this comparison.)")
+            return DisplayMap(commitSHA: cacheKey, metrics: metrics, rows: rows, prefixY: prefixY)
+        }
+
+        let rawLines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        for (idx, rawSub) in rawLines.enumerated() {
+            let raw = String(rawSub)
+            let san = sanitizeVisible(raw)
+            let trimmed = san.text.trimmingCharacters(in: .whitespaces)
+            let isIndentedBody = san.text.hasPrefix("    ")
+            let isPairHeader = !isIndentedBody && !trimmed.isEmpty
+            let isFileBanner = isIndentedBody && trimmed.hasPrefix("## ")
+            let isHunk = trimmed.hasPrefix("@@ ")
+            let isAdd = isIndentedBody && san.text.dropFirst(4).hasPrefix("+")
+            let isDel = isIndentedBody && san.text.dropFirst(4).hasPrefix("-")
+
+            let wrapped = wrapPlainText(san.text, maxColumns: metrics.columns)
+            for (wi, seg) in wrapped.enumerated() {
+                let rowKind: RowKind
+                let height: Double?
+                if isPairHeader {
+                    rowKind = .commitHeader
+                    height = (wi == 0) ? metrics.rowHeightPt * 1.35 : nil
+                } else if isFileBanner {
+                    rowKind = .fileHeader(fileIndex: 0)
+                    height = (wi == 0) ? metrics.rowHeightPt * 1.25 : nil
+                } else if isHunk {
+                    rowKind = .hunkHeader(fileIndex: 0, hunkIndex: 0)
+                    height = (wi == 0) ? metrics.rowHeightPt * 1.2 : nil
+                } else if isAdd {
+                    rowKind = .code(fileIndex: 0, hunkIndex: 0, lineIndex: idx, diffKind: "add")
+                    height = nil
+                } else if isDel {
+                    rowKind = .code(fileIndex: 0, hunkIndex: 0, lineIndex: idx, diffKind: "del")
+                    height = nil
+                } else {
+                    rowKind = .code(fileIndex: 0, hunkIndex: 0, lineIndex: idx, diffKind: "context")
+                    height = nil
+                }
+                appendRow(
+                    kind: rowKind,
+                    lineNo: wi == 0 ? (idx + 1) : nil,
+                    isWrapped: wi > 0,
+                    text: seg,
+                    heightPt: height,
+                    escapedInvisible: san.hadInvisible
+                )
+            }
+        }
+
+        return DisplayMap(commitSHA: cacheKey, metrics: metrics, rows: rows, prefixY: prefixY)
     }
 
     /// Finds the first display row corresponding to a 1-based line number (for `Go` dive scroll landing).

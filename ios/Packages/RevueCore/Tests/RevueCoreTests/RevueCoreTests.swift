@@ -338,6 +338,78 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(measured.columns, 71)
     }
 
+    func testCompareModelsDecodeNullArraysAndRangeDiffDisplayMap() throws {
+        let json = """
+        {
+          "reviewId": "rev_1234",
+          "repoName": "btcd",
+          "branch": "feat",
+          "againstRef": "origin/feat",
+          "againstSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "againstShortSha": "aaaaaaa",
+          "againstSubject": "orig commit",
+          "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "headShortSha": "bbbbbbb",
+          "oldBaseSha": "1111111111111111111111111111111111111111",
+          "newBaseSha": "2222222222222222222222222222222222222222",
+          "relation": "rebased_rework",
+          "baseMovedCommits": 3,
+          "netDiffMethod": "merge_tree",
+          "netDiffNote": "Rebased cleanly",
+          "netDiff": {
+            "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "shortSha": "aaaaaaa..bbbbbbb",
+            "subject": "Diff vs origin/feat",
+            "body": "ok",
+            "author": "Calvin",
+            "authoredAt": "2026-12-07",
+            "files": null
+          },
+          "entries": null,
+          "rangeDiffText": " 1:  aaaaaaa =  1:  ccccccc unchanged\\n 2:  ddddddd !  2:  bbbbbbb reworked\\n    ## beta.go ##\\n    @@ -1,3 +1,3 @@\\n    -old line\\n    +new line\\n",
+          "summary": {
+            "unchanged": 1,
+            "messageOnly": 0,
+            "reworked": 1,
+            "new": 0,
+            "dropped": 0,
+            "netFiles": 0,
+            "netAdded": 0,
+            "netDeleted": 0
+          }
+        }
+        """
+        let resp = try JSONDecoder().decode(ReviewCompareResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(resp.relation, "rebased_rework")
+        XCTAssertEqual(resp.baseMovedCommits, 3)
+        XCTAssertTrue(resp.netDiff.files.isEmpty)
+        XCTAssertTrue(resp.entries.isEmpty)
+        XCTAssertEqual(resp.summary.changedCommitCount, 1)
+
+        // Verify cacheKey overrides commitSHA so CodeCanvasView invalidates layers cleanly
+        let metrics = GridMetrics(codeWidthPt: 640, fontSizePt: 15, tabWidth: 4)
+        let netMap = DisplayMap.build(commit: resp.netDiff, metrics: metrics, cacheKey: "compare:net:1")
+        XCTAssertEqual(netMap.commitSHA, "compare:net:1")
+
+        let rangeMap = DisplayMap.buildRangeDiff(
+            title: "Range-Diff vs origin/feat",
+            subtitle: "rebased (+3)",
+            text: resp.rangeDiffText ?? "",
+            metrics: metrics,
+            cacheKey: "compare:range:1"
+        )
+        XCTAssertEqual(rangeMap.commitSHA, "compare:range:1")
+        XCTAssertTrue(rangeMap.rows.contains(where: { $0.kind == .fileHeader(fileIndex: 0) && $0.text.contains("beta.go") }))
+        XCTAssertTrue(rangeMap.rows.contains(where: {
+            if case .code(_, _, _, let dk) = $0.kind, dk == "add" { return $0.text.contains("+new line") }
+            return false
+        }))
+        XCTAssertTrue(rangeMap.rows.contains(where: {
+            if case .code(_, _, _, let dk) = $0.kind, dk == "del" { return $0.text.contains("-old line") }
+            return false
+        }))
+    }
+
     func testMeasuredCellWidthMatchesRenderedLineAndRightmostTokens() {
         let importLine = DiffLine(
             kind: "context",
@@ -520,6 +592,7 @@ final class RevueCoreTests: XCTestCase {
         ("testWholeFileDisplayMapAndLineLookup", testWholeFileDisplayMapAndLineLookup),
         ("testReaderPreferencesOverrideAndLegacyServerBounds", testReaderPreferencesOverrideAndLegacyServerBounds),
         ("testSetFontSizeAndReadingLineAnchorPreservation", testSetFontSizeAndReadingLineAnchorPreservation),
+        ("testCompareModelsDecodeNullArraysAndRangeDiffDisplayMap", testCompareModelsDecodeNullArraysAndRangeDiffDisplayMap),
         ("testMeasuredCellWidthMatchesRenderedLineAndRightmostTokens", testMeasuredCellWidthMatchesRenderedLineAndRightmostTokens),
         ("testOverlappingHitBoxesPreferCloserTokenAndExactGlyphRetapClosesNonAnswerable", testOverlappingHitBoxesPreferCloserTokenAndExactGlyphRetapClosesNonAnswerable),
         ("testLoupeCancelClearsLoupeWithoutPickingAndRestRuleEnforced", testLoupeCancelClearsLoupeWithoutPickingAndRestRuleEnforced),

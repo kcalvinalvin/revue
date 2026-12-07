@@ -10,6 +10,36 @@ private struct DiveFrame: Sendable {
     let savedScrollY: Double
 }
 
+private enum CompareSubMode: Equatable, Sendable {
+    case netDiff
+    case perCommit(showUnchanged: Bool)
+    case rangeDiff
+}
+
+private struct ActiveComparison: Sendable {
+    var response: ReviewCompareResponse
+    var subMode: CompareSubMode
+    var entryIndex: Int
+    var directOnly: Bool
+
+    var visibleEntries: [CompareEntry] {
+        switch subMode {
+        case let .perCommit(showUnchanged):
+            if showUnchanged { return response.entries }
+            let changed = response.entries.filter { $0.status != "unchanged" }
+            return changed.isEmpty ? response.entries : changed
+        default:
+            return []
+        }
+    }
+
+    var currentEntry: CompareEntry? {
+        let list = visibleEntries
+        guard entryIndex >= 0 && entryIndex < list.count else { return nil }
+        return list[entryIndex]
+    }
+}
+
 /// Full-screen Stage 2 native iPadOS reader:
 /// - Recycled opaque Core Text CodeCanvasView
 /// - Left-hand thumb rail default (Home, Prev, Back, Next, rest pad, Map)
@@ -35,6 +65,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     // Stage 2 navigation & live LSP state
     private var diveStack: [DiveFrame] = []
     private var savedDiffScrollY: Double = 0
+    private var activeComparison: ActiveComparison?
+    private var compareTask: Task<Void, Never>?
+    private var compareRequestToken: Int = 0
     private var currentPeek: PeekResponse?
     private var isLoadingPeek = false
     private var peekTask: Task<Void, Never>?
@@ -189,6 +222,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             rebuildDisplayMap()
             view.setNeedsLayout()
             refreshAllUI()
+
+            if let configuredCmp = detail.compareRef, !configuredCmp.isEmpty {
+                await activateComparison(against: configuredCmp, directOnly: false, silentFallback: true)
+            }
         } catch {
             scopeLabel.text = "Failed to load review: \(error.localizedDescription)"
             loadBundledFixture()
@@ -508,10 +545,71 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         )
     }
 
+    private func activeDisplayCommit() -> Commit? {
+        if let cmp = activeComparison {
+            switch cmp.subMode {
+            case .netDiff:
+                return cmp.response.netDiff
+            case .perCommit:
+                return cmp.currentEntry?.commit
+            case .rangeDiff:
+                return nil
+            }
+        }
+        guard let fixture, !fixture.commits.isEmpty else { return nil }
+        return fixture.commits[min(state.commitIndex, fixture.commits.count - 1)]
+    }
+
+    private func branchCommitIndex(forSHA sha: String) -> Int? {
+        guard !sha.isEmpty, let fixture else { return nil }
+        return fixture.commits.firstIndex(where: { $0.sha == sha })
+    }
+
+    private func isCurrentViewDecidable() -> Bool {
+        guard diveStack.isEmpty else { return false }
+        if let cmp = activeComparison {
+            guard case .perCommit = cmp.subMode,
+                  let entry = cmp.currentEntry,
+                  entry.decidable,
+                  branchCommitIndex(forSHA: entry.commit.sha) != nil else {
+                return false
+            }
+            return true
+        }
+        return fixture != nil
+    }
+
     private func rebuildDisplayMap() {
         let metrics = currentMetrics()
         if let topDive = diveStack.last {
             displayMap = DisplayMap.buildWholeFile(file: topDive.fileContent, metrics: metrics)
+            return
+        }
+        if let cmp = activeComparison {
+            switch cmp.subMode {
+            case .netDiff:
+                let key = "compare:net:\(cmp.response.againstSha):\(cmp.response.headSha):\(cmp.response.netDiffMethod):\(cmp.directOnly)"
+                displayMap = DisplayMap.build(commit: cmp.response.netDiff, metrics: metrics, cacheKey: key)
+            case .perCommit:
+                if let entry = cmp.currentEntry {
+                    let key = "compare:entry:\(cmp.response.againstSha):\(entry.status):\(entry.commit.sha):\(entry.interdiffMode ?? "")"
+                    displayMap = DisplayMap.build(commit: entry.commit, metrics: metrics, cacheKey: key)
+                } else {
+                    let key = "compare:empty:\(cmp.response.againstSha):\(cmp.response.headSha)"
+                    displayMap = DisplayMap.build(commit: cmp.response.netDiff, metrics: metrics, cacheKey: key)
+                }
+            case .rangeDiff:
+                let moved = cmp.response.baseMovedCommits > 0 ? " • base moved +\(cmp.response.baseMovedCommits)" : ""
+                let subtitle = "\(cmp.response.againstRef) (\(cmp.response.againstShortSha)) -> \(cmp.response.headShortSha) • \(cmp.response.relation)\(moved)"
+                let key = "compare:range:\(cmp.response.againstSha):\(cmp.response.headSha)"
+                displayMap = DisplayMap.buildRangeDiff(
+                    title: "git range-diff vs \(cmp.response.againstRef)",
+                    subtitle: subtitle,
+                    text: cmp.response.rangeDiffText ?? "",
+                    metrics: metrics,
+                    cacheKey: key
+                )
+            }
             return
         }
         guard let fixture, state.commitIndex < fixture.commits.count else { return }
@@ -520,11 +618,40 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     private func refreshAllUI() {
         guard let fixture, let map = displayMap else { return }
-        let commit = fixture.commits[min(state.commitIndex, fixture.commits.count - 1)]
+        let fallbackCommit = fixture.commits[min(state.commitIndex, fixture.commits.count - 1)]
+        let currentCommit = activeDisplayCommit() ?? fallbackCommit
 
         if let dive = diveStack.last {
             scopeLabel.text = "dive (\(diveStack.count)) • \(dive.filePath) @ \(String(dive.sha.prefix(8)))"
             stripView.backgroundColor = UIColor(red: 0.25, green: 0.19, blue: 0.08, alpha: 1.0) // amber tint off diff
+        } else if let cmp = activeComparison {
+            stripView.backgroundColor = UIColor(red: 0.14, green: 0.16, blue: 0.28, alpha: 1.0) // cool indigo tint in compare mode
+            let r = cmp.response
+            let targetLabel = formatCompareTargetLabel(r)
+            switch cmp.subMode {
+            case .netDiff:
+                let moved = r.baseMovedCommits > 0 ? " • +\(r.baseMovedCommits) base" : ""
+                scopeLabel.text = "DIFF vs \(targetLabel) • +\(r.summary.netAdded) -\(r.summary.netDeleted) (\(r.summary.netFiles)f)\(moved)"
+            case .perCommit:
+                let list = cmp.visibleEntries
+                if let entry = cmp.currentEntry {
+                    let decMark: String
+                    if let idx = branchCommitIndex(forSHA: entry.commit.sha) {
+                        switch state.decisions[idx] ?? .undecided {
+                        case .yes: decMark = " [YES]"
+                        case .no: decMark = " [NO]"
+                        case .undecided: decMark = ""
+                        }
+                    } else {
+                        decMark = ""
+                    }
+                    scopeLabel.text = "vs \(r.againstShortSha) • \(cmp.entryIndex + 1)/\(list.count) [\(entry.status.uppercased())]\(decMark) • \(entry.commit.shortSha) • \(entry.commit.subject)"
+                } else {
+                    scopeLabel.text = "vs \(targetLabel) • no changed commits"
+                }
+            case .rangeDiff:
+                scopeLabel.text = "RANGE-DIFF vs \(targetLabel) • \(r.summary.reworked) reworked, \(r.summary.new) new, \(r.summary.unchanged) same"
+            }
         } else {
             stripView.backgroundColor = ThemePalette.forName(tunables.theme).chromeBackground
             let decisionMark: String
@@ -533,7 +660,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             case .no: decisionMark = " [NO]"
             case .undecided: decisionMark = ""
             }
-            scopeLabel.text = "commit \(state.commitIndex + 1)/\(fixture.commits.count)\(decisionMark) • \(commit.shortSha) • \(commit.subject)"
+            scopeLabel.text = "commit \(state.commitIndex + 1)/\(fixture.commits.count)\(decisionMark) • \(currentCommit.shortSha) • \(currentCommit.subject)"
         }
         updateTextSizeButtonAppearance()
 
@@ -544,7 +671,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         } else if !diveStack.isEmpty {
             nextButton.setTitle("Page\nDown", for: .normal)
         } else if state.scrollY >= maxScroll - 2.0 {
-            nextButton.setTitle("Decide", for: .normal)
+            nextButton.setTitle(isCurrentViewDecidable() ? "Decide" : "End", for: .normal)
         } else {
             let remainingRows = max(1, Int(ceil((maxScroll - state.scrollY) / map.metrics.rowHeightPt)))
             nextButton.setTitle("Next\n(\(remainingRows)r)", for: .normal)
@@ -573,10 +700,15 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             peekPane.isHidden = true
             pushCard.isHidden = true
             decisionCard.isHidden = false
-            let added = commit.files.reduce(0) { $0 + $1.added }
-            let deleted = commit.files.reduce(0) { $0 + $1.deleted }
-            decisionTitleLabel.text = "Commit \(state.commitIndex + 1) of \(fixture.commits.count): \(commit.subject)"
-            decisionStatsLabel.text = "\(commit.shortSha) • \(commit.files.count) files (+\(added) / -\(deleted))\nTap Yes or No below (armed after \(tunables.decisionArmDelayMs) ms)."
+            let added = currentCommit.files.reduce(0) { $0 + $1.added }
+            let deleted = currentCommit.files.reduce(0) { $0 + $1.deleted }
+            if let cmp = activeComparison, let entry = cmp.currentEntry {
+                decisionTitleLabel.text = "Interdiff [\(entry.status.uppercased())]: \(entry.commit.subject)"
+                decisionStatsLabel.text = "\(entry.commit.shortSha) vs \(cmp.response.againstShortSha) • \(entry.commit.files.count) files (+\(added) / -\(deleted))\nTap Yes or No below (armed after \(tunables.decisionArmDelayMs) ms)."
+            } else {
+                decisionTitleLabel.text = "Commit \(state.commitIndex + 1) of \(fixture.commits.count): \(currentCommit.subject)"
+                decisionStatsLabel.text = "\(currentCommit.shortSha) • \(currentCommit.files.count) files (+\(added) / -\(deleted))\nTap Yes or No below (armed after \(tunables.decisionArmDelayMs) ms)."
+            }
         case let .pushCard(pressedAt, _):
             peekPane.isHidden = true
             decisionCard.isHidden = true
@@ -592,11 +724,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     }
 
     private func updatePeekPane() {
-        guard let map = displayMap, let fixture else {
+        guard let map = displayMap else {
             peekPane.isHidden = true
             return
         }
-        let commit = fixture.commits[min(state.commitIndex, fixture.commits.count - 1)]
+        let commit = activeDisplayCommit()
 
         switch state.pane {
         case .closed:
@@ -605,7 +737,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         case let .token(pick):
             peekPane.isHidden = false
             let tok = pick.primary
-            let filePath = activeFilePath(for: tok, in: commit)
+            let filePath = commit.map { activeFilePath(for: tok, in: $0) } ?? (diveStack.last?.filePath ?? "")
 
             if showingRefsInPane, let refs = currentRefs, let sites = refs.sites, !sites.isEmpty {
                 let idx = max(0, min(sites.count - 1, currentRefIndex))
@@ -693,20 +825,53 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         var slots: [(title: String, id: String, selector: Selector)] = []
         switch state.pane {
         case .closed:
-            if diveStack.isEmpty {
+            if !diveStack.isEmpty {
+                slots = [
+                    ("Diff", "revue.strip.returnDiff", #selector(tapHome)),
+                    ("Back", "revue.strip.back", #selector(tapBack)),
+                    ("Theme", "revue.strip.theme", #selector(tapToggleTheme)),
+                ]
+            } else if let cmp = activeComparison {
+                let changedCount = cmp.response.summary.changedCommitCount
+                let commitsTitle = changedCount > 0 ? "Commits \(changedCount)" : "Commits"
+                switch cmp.subMode {
+                case .netDiff:
+                    slots = [
+                        ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile)),
+                        (commitsTitle, "revue.strip.compareCommits", #selector(tapComparePerCommit)),
+                        ("Range", "revue.strip.compareRange", #selector(tapCompareRangeDiff)),
+                        ("Target", "revue.strip.compareTarget", #selector(tapOpenComparePicker)),
+                        ("Full", "revue.strip.compareExit", #selector(tapExitCompare)),
+                    ]
+                case .perCommit:
+                    slots = [
+                        ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile)),
+                        ("Net", "revue.strip.compareNet", #selector(tapCompareNetDiff)),
+                        ("Prev Cmt", "revue.strip.prevCommit", #selector(tapPrevCommit)),
+                        ("Next Cmt", "revue.strip.nextCommit", #selector(tapNextCommit)),
+                        ("Target", "revue.strip.compareTarget", #selector(tapOpenComparePicker)),
+                        ("Full", "revue.strip.compareExit", #selector(tapExitCompare)),
+                    ]
+                    if state.lastDecidedCommit != nil {
+                        slots.append(("Undo", "revue.strip.undo", #selector(tapUndo)))
+                    }
+                case .rangeDiff:
+                    slots = [
+                        ("Net", "revue.strip.compareNet", #selector(tapCompareNetDiff)),
+                        (commitsTitle, "revue.strip.compareCommits", #selector(tapComparePerCommit)),
+                        ("Target", "revue.strip.compareTarget", #selector(tapOpenComparePicker)),
+                        ("Full", "revue.strip.compareExit", #selector(tapExitCompare)),
+                    ]
+                }
+            } else {
                 slots = [
                     ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile)),
+                    ("Diff vs", "revue.strip.compare", #selector(tapOpenComparePicker)),
                     ("Prev Cmt", "revue.strip.prevCommit", #selector(tapPrevCommit)),
                     ("Next Cmt", "revue.strip.nextCommit", #selector(tapNextCommit)),
                     ("Rail", "revue.strip.flipRail", #selector(tapFlipRail)),
                     ("Theme", "revue.strip.theme", #selector(tapToggleTheme)),
                     ("Undo", "revue.strip.undo", #selector(tapUndo)),
-                ]
-            } else {
-                slots = [
-                    ("Diff", "revue.strip.returnDiff", #selector(tapHome)),
-                    ("Back", "revue.strip.back", #selector(tapBack)),
-                    ("Theme", "revue.strip.theme", #selector(tapToggleTheme)),
                 ]
             }
         case let .token(pick):
@@ -733,11 +898,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 slots.append(("Close", "revue.strip.close", #selector(tapBack)))
             }
         case .line:
-            slots = [
-                ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile)),
-                ("Copy", "revue.strip.copy", #selector(tapCopy)),
-                ("Close", "revue.strip.close", #selector(tapBack)),
-            ]
+            if let commit = activeDisplayCommit(), !commit.files.isEmpty, !activeCommitSHA().isEmpty {
+                slots.append(("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile)))
+            }
+            slots.append(("Copy", "revue.strip.copy", #selector(tapCopy)))
+            slots.append(("Close", "revue.strip.close", #selector(tapBack)))
         }
 
         let pal = ThemePalette.forName(tunables.theme)
@@ -765,6 +930,17 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         if let dive = diveStack.last {
             return dive.sha
         }
+        if let cmp = activeComparison {
+            switch cmp.subMode {
+            case .netDiff:
+                return cmp.response.headSha
+            case .perCommit:
+                guard let entry = cmp.currentEntry, entry.decidable else { return "" }
+                return entry.commit.sha
+            case .rangeDiff:
+                return ""
+            }
+        }
         guard let fixture, state.commitIndex < fixture.commits.count else { return "" }
         return fixture.commits[state.commitIndex].sha
     }
@@ -776,7 +952,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         showingRefsInPane = false
 
         guard let reviewID = liveReviewID,
-              let fixture,
+              let commit = activeDisplayCommit(),
               case let .token(pick) = state.pane,
               pick.primary.answerable,
               pick.primary.lineNo > 0 else {
@@ -784,9 +960,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             return
         }
 
-        let commit = fixture.commits[min(state.commitIndex, fixture.commits.count - 1)]
         let filePath = activeFilePath(for: pick.primary, in: commit)
         let sha = activeCommitSHA()
+        guard !sha.isEmpty, !filePath.isEmpty else {
+            isLoadingPeek = false
+            return
+        }
         let lineNo = pick.primary.lineNo
         let charCol = pick.primary.sourceCharStart
         let expectedTokID = pick.primary.id
@@ -814,6 +993,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     private func diveInto(path: String, line: Int) {
         guard let reviewID = liveReviewID else { return }
         let sha = activeCommitSHA()
+        guard !sha.isEmpty else { return }
         let priorScroll = Double(codeCanvas.contentOffset.y)
         if diveStack.isEmpty {
             savedDiffScrollY = priorScroll
@@ -858,7 +1038,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             isPinchEvent = false
         }
 
-        // Special handling for Back / Home while inside a `Go` dive stack
+        // Special handling for Back / Home / Next while inside a `Go` dive stack or Compare Mode
         if case let .tapRailKey(key, pressMs, _) = event, pressMs <= tunables.restThresholdMs {
             if key == .back && state.pane == .closed && !diveStack.isEmpty {
                 let popped = diveStack.removeLast()
@@ -889,6 +1069,20 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 refreshAllUI()
                 return
             }
+            if key == .next && diveStack.isEmpty && state.screen == .code && activeComparison != nil {
+                let maxScroll = max(0, map.totalHeightPt - layoutMetrics.codeRect.height)
+                if state.scrollY >= maxScroll - 2.0 {
+                    if !isCurrentViewDecidable() {
+                        state.pane = .closed
+                        refreshAllUI()
+                        return
+                    }
+                    if let entry = activeComparison?.currentEntry,
+                       let realIdx = branchCommitIndex(forSHA: entry.commit.sha) {
+                        state.commitIndex = realIdx
+                    }
+                }
+            }
         }
 
         let effect = GestureReducer.reduce(
@@ -898,7 +1092,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             layout: layoutMetrics,
             tunables: tunables
         )
-        if state.commitIndex != prevCommit {
+        if activeComparison == nil && state.commitIndex != prevCommit {
             diveStack.removeAll()
             rebuildDisplayMap()
             codeCanvas.setContentOffset(.zero, animated: false)
@@ -938,8 +1132,41 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             return
         case let .decisionRecorded(idx, dec):
             persistDecision(commitIndex: idx, decision: dec.rawValue)
+            if var cmp = activeComparison, case .perCommit = cmp.subMode, !state.allCommitsApproved {
+                if cmp.entryIndex + 1 < cmp.visibleEntries.count {
+                    cmp.entryIndex += 1
+                    activeComparison = cmp
+                    diveStack.removeAll()
+                    state.scrollY = 0
+                    state.pane = .closed
+                    state.screen = .code
+                    rebuildDisplayMap()
+                    codeCanvas.setContentOffset(.zero, animated: false)
+                } else {
+                    state.scrollY = 0
+                    state.pane = .closed
+                    state.screen = .code
+                    codeCanvas.setContentOffset(.zero, animated: false)
+                }
+            }
         case let .decisionUndone(idx):
             persistDecision(commitIndex: idx, decision: "undo")
+            if var cmp = activeComparison,
+               case .perCommit = cmp.subMode,
+               let fixture,
+               idx >= 0 && idx < fixture.commits.count {
+                let undoneSHA = fixture.commits[idx].sha
+                if let entryIdx = cmp.visibleEntries.firstIndex(where: { $0.commit.sha == undoneSHA }) {
+                    cmp.entryIndex = entryIdx
+                    activeComparison = cmp
+                    diveStack.removeAll()
+                    state.scrollY = 0
+                    state.pane = .closed
+                    state.screen = .code
+                    rebuildDisplayMap()
+                    codeCanvas.setContentOffset(.zero, animated: false)
+                }
+            }
         case .pushConfirmed:
             executePush()
         case .openMap:
@@ -1048,11 +1275,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     @objc private func tapRefs() {
         guard let reviewID = liveReviewID,
-              let fixture,
+              let commit = activeDisplayCommit(),
               case let .token(pick) = state.pane else { return }
-        let commit = fixture.commits[min(state.commitIndex, fixture.commits.count - 1)]
         let filePath = activeFilePath(for: pick.primary, in: commit)
         let sha = activeCommitSHA()
+        guard !sha.isEmpty, !filePath.isEmpty else { return }
         let changedFiles = commit.files.map(\.path)
 
         isLoadingPeek = true
@@ -1101,8 +1328,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     }
 
     @objc private func tapOpenWholeFile() {
-        guard let fixture, let map = displayMap else { return }
-        let commit = fixture.commits[min(state.commitIndex, fixture.commits.count - 1)]
+        guard let commit = activeDisplayCommit(), let map = displayMap, !commit.files.isEmpty else { return }
         // Pick file currently at the reading line
         let probeY = Double(codeCanvas.contentOffset.y) + layoutMetrics.readingLineY
         if let rowIdx = map.rowIndex(atY: probeY) {
@@ -1132,11 +1358,209 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     }
 
     @objc private func tapPrevCommit() {
+        if var cmp = activeComparison, case .perCommit = cmp.subMode {
+            if cmp.entryIndex > 0 {
+                cmp.entryIndex -= 1
+                activeComparison = cmp
+                diveStack.removeAll()
+                state.scrollY = 0
+                state.pane = .closed
+                state.screen = .code
+                rebuildDisplayMap()
+                codeCanvas.setContentOffset(.zero, animated: false)
+                refreshAllUI()
+            }
+            return
+        }
         if state.commitIndex > 0 { dispatch(.selectCommit(index: state.commitIndex - 1)) }
     }
 
     @objc private func tapNextCommit() {
+        if var cmp = activeComparison, case .perCommit = cmp.subMode {
+            if cmp.entryIndex + 1 < cmp.visibleEntries.count {
+                cmp.entryIndex += 1
+                activeComparison = cmp
+                diveStack.removeAll()
+                state.scrollY = 0
+                state.pane = .closed
+                state.screen = .code
+                rebuildDisplayMap()
+                codeCanvas.setContentOffset(.zero, animated: false)
+                refreshAllUI()
+            }
+            return
+        }
         if state.commitIndex + 1 < state.commitCount { dispatch(.selectCommit(index: state.commitIndex + 1)) }
+    }
+
+    // MARK: - Compare Against Existing Commit
+
+    @objc private func tapOpenComparePicker() {
+        guard let reviewID = liveReviewID else {
+            let alert = UIAlertController(
+                title: "Live Repo Required",
+                message: "Open a live branch from Inbox connected to revued to diff against an existing commit, remote branch, or reflog tip.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        let picker = ComparePickerView(
+            reviewId: reviewID,
+            repoName: liveDetail?.repoName ?? fixture?.repoName ?? "repo",
+            branch: liveDetail?.branch ?? "HEAD",
+            api: api,
+            currentAgainstRef: activeComparison?.response.againstRef,
+            currentRelation: activeComparison?.response.relation,
+            currentDirectOnly: activeComparison?.directOnly ?? false,
+            onSelectTarget: { [weak self] againstRef, directOnly in
+                guard let self else { return }
+                self.compareTask?.cancel()
+                self.compareTask = Task { [weak self] in
+                    await self?.activateComparison(against: againstRef, directOnly: directOnly, silentFallback: false)
+                }
+            },
+            onClearComparison: { [weak self] in
+                self?.exitCompareMode()
+            }
+        )
+        let host = UIHostingController(rootView: picker)
+        host.modalPresentationStyle = .formSheet
+        present(host, animated: true)
+    }
+
+    private func formatCompareTargetLabel(_ response: ReviewCompareResponse) -> String {
+        let ref = response.againstRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ref.isEmpty || response.againstSha.hasPrefix(ref) {
+            return response.againstShortSha
+        }
+        return "\(ref) (\(response.againstShortSha))"
+    }
+
+    private func activateComparison(against ref: String, directOnly: Bool, silentFallback: Bool) async {
+        guard let reviewID = liveReviewID else { return }
+        compareRequestToken += 1
+        let myToken = compareRequestToken
+        loadingOverlay.startAnimating()
+        defer {
+            if compareRequestToken == myToken {
+                loadingOverlay.stopAnimating()
+            }
+        }
+        do {
+            let resp = try await api.compareReview(reviewId: reviewID, against: ref, direct: directOnly)
+            guard !Task.isCancelled, compareRequestToken == myToken else { return }
+
+            // If HEAD moved since the review was opened (e.g. after amending/rebasing), refresh branch detail
+            // so per-commit interdiff decisions and Push readiness bind to the live branch commits.
+            if resp.headSha != liveDetail?.headSha, let refreshed = try? await api.loadReview(id: reviewID) {
+                guard !Task.isCancelled, compareRequestToken == myToken else { return }
+                liveDetail = refreshed
+                fixture = refreshed.asFixture
+                let keepFontSize = state.fontSizePt
+                var refreshedState = ReviewState(commitCount: max(1, refreshed.commits.count), tunables: tunables)
+                refreshedState.fontSizePt = keepFontSize
+                for (i, c) in refreshed.commits.enumerated() {
+                    if let d = CommitDecision(rawValue: c.decision) {
+                        refreshedState.decisions[i] = d
+                    }
+                }
+                if let firstPending = refreshed.commits.firstIndex(where: { $0.decision == "undecided" }) {
+                    refreshedState.commitIndex = firstPending
+                }
+                state = refreshedState
+            }
+
+            // Sync any server-side decisions onto branch state
+            for entry in resp.entries where entry.decidable {
+                if let decStr = entry.decision,
+                   let dec = CommitDecision(rawValue: decStr),
+                   let idx = branchCommitIndex(forSHA: entry.commit.sha) {
+                    state.decisions[idx] = dec
+                }
+            }
+            let initialSubMode: CompareSubMode
+            if resp.netDiff.files.isEmpty && resp.summary.messageOnly > 0 {
+                initialSubMode = .perCommit(showUnchanged: false)
+            } else {
+                initialSubMode = .netDiff
+            }
+            activeComparison = ActiveComparison(
+                response: resp,
+                subMode: initialSubMode,
+                entryIndex: 0,
+                directOnly: directOnly
+            )
+            diveStack.removeAll()
+            state.pane = .closed
+            state.screen = .code
+            state.scrollY = 0
+            rebuildDisplayMap()
+            codeCanvas.setContentOffset(.zero, animated: false)
+            refreshAllUI()
+        } catch {
+            guard !Task.isCancelled else { return }
+            if !silentFallback {
+                let alert = UIAlertController(
+                    title: "Compare Failed",
+                    message: error.localizedDescription,
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "OK", style: .default))
+                present(alert, animated: true)
+            }
+        }
+    }
+
+    private func setCompareSubMode(_ mode: CompareSubMode, entryIndex: Int = 0) {
+        guard var cmp = activeComparison else { return }
+        cmp.subMode = mode
+        let count = cmp.visibleEntries.count
+        cmp.entryIndex = count > 0 ? max(0, min(count - 1, entryIndex)) : 0
+        activeComparison = cmp
+        diveStack.removeAll()
+        state.pane = .closed
+        state.screen = .code
+        state.scrollY = 0
+        rebuildDisplayMap()
+        codeCanvas.setContentOffset(.zero, animated: false)
+        refreshAllUI()
+    }
+
+    private func exitCompareMode() {
+        compareTask?.cancel()
+        activeComparison = nil
+        diveStack.removeAll()
+        state.pane = .closed
+        state.screen = .code
+        state.scrollY = 0
+        rebuildDisplayMap()
+        codeCanvas.setContentOffset(.zero, animated: false)
+        refreshAllUI()
+    }
+
+    @objc private func tapCompareNetDiff() {
+        setCompareSubMode(.netDiff)
+    }
+
+    @objc private func tapComparePerCommit() {
+        guard let cmp = activeComparison else { return }
+        let keepShowUnchanged: Bool
+        if case let .perCommit(show) = cmp.subMode {
+            keepShowUnchanged = show
+        } else {
+            keepShowUnchanged = false
+        }
+        setCompareSubMode(.perCommit(showUnchanged: keepShowUnchanged), entryIndex: 0)
+    }
+
+    @objc private func tapCompareRangeDiff() {
+        setCompareSubMode(.rangeDiff)
+    }
+
+    @objc private func tapExitCompare() {
+        exitCompareMode()
     }
 
     @objc private func tapFlipRail() {
@@ -1243,10 +1667,81 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     private func openCommitPicker() {
         guard let fixture else { return }
+        if let cmp = activeComparison {
+            let r = cmp.response
+            let sheet = UIAlertController(
+                title: "Compare vs \(formatCompareTargetLabel(r))",
+                message: "\(r.relation) • +\(r.summary.netAdded) -\(r.summary.netDeleted) (\(r.summary.netFiles) files)",
+                preferredStyle: .actionSheet
+            )
+            if onDismissToInbox != nil {
+                sheet.addAction(UIAlertAction(title: "← Back to Inbox", style: .default) { [weak self] _ in
+                    self?.onDismissToInbox?()
+                })
+            }
+            sheet.addAction(UIAlertAction(title: "Net Diff (+\(r.summary.netAdded) -\(r.summary.netDeleted))", style: .default) { [weak self] _ in
+                self?.setCompareSubMode(.netDiff)
+            })
+            if let rd = r.rangeDiffText, !rd.isEmpty {
+                sheet.addAction(UIAlertAction(title: "git range-diff", style: .default) { [weak self] _ in
+                    self?.setCompareSubMode(.rangeDiff)
+                })
+            }
+            let showingAll: Bool
+            if case let .perCommit(show) = cmp.subMode {
+                showingAll = show
+            } else {
+                showingAll = false
+            }
+            if r.summary.unchanged > 0 {
+                let toggleLabel = showingAll
+                    ? "Hide Unchanged Commits (\(r.summary.unchanged))"
+                    : "Show All Commits (+\(r.summary.unchanged) unchanged)"
+                sheet.addAction(UIAlertAction(title: toggleLabel, style: .default) { [weak self] _ in
+                    self?.setCompareSubMode(.perCommit(showUnchanged: !showingAll), entryIndex: 0)
+                })
+            }
+            let entriesToList = showingAll ? r.entries : {
+                let changed = r.entries.filter { $0.status != "unchanged" }
+                return changed.isEmpty ? r.entries : changed
+            }()
+            for (idx, entry) in entriesToList.enumerated() {
+                var decTag = ""
+                if let realIdx = branchCommitIndex(forSHA: entry.commit.sha) {
+                    let dec = state.decisions[realIdx] ?? .undecided
+                    if dec != .undecided {
+                        decTag = " [\(dec.rawValue)]"
+                    }
+                }
+                let label = "\(idx + 1). [\(entry.status)]\(decTag) \(entry.commit.shortSha) \(entry.commit.subject)"
+                sheet.addAction(UIAlertAction(title: label, style: .default) { [weak self] _ in
+                    self?.setCompareSubMode(.perCommit(showUnchanged: showingAll), entryIndex: idx)
+                })
+            }
+            sheet.addAction(UIAlertAction(title: "Change Target Commit...", style: .default) { [weak self] _ in
+                self?.tapOpenComparePicker()
+            })
+            sheet.addAction(UIAlertAction(title: "Exit Compare → Full Branch", style: .destructive) { [weak self] _ in
+                self?.exitCompareMode()
+            })
+            sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            if let pop = sheet.popoverPresentationController {
+                pop.sourceView = mapButton
+                pop.sourceRect = mapButton.bounds
+            }
+            present(sheet, animated: true)
+            return
+        }
+
         let sheet = UIAlertController(title: "Commits (\(fixture.repoName))", message: nil, preferredStyle: .actionSheet)
         if onDismissToInbox != nil {
             sheet.addAction(UIAlertAction(title: "← Back to Inbox", style: .default) { [weak self] _ in
                 self?.onDismissToInbox?()
+            })
+        }
+        if liveReviewID != nil {
+            sheet.addAction(UIAlertAction(title: "Diff Against Existing Commit...", style: .default) { [weak self] _ in
+                self?.tapOpenComparePicker()
             })
         }
         for (idx, c) in fixture.commits.enumerated() {

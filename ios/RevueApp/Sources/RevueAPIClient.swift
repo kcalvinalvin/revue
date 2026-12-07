@@ -61,6 +61,21 @@ final class RevueAPIClient: Sendable {
         return try await decode(ReviewDetail.self, from: req)
     }
 
+    func listCompareTargets(reviewId: String) async throws -> CompareTargetsResponse {
+        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/compare-targets"), timeoutInterval: 20)
+        return try await decode(CompareTargetsResponse.self, from: req)
+    }
+
+    func compareReview(reviewId: String, against: String, direct: Bool = false) async throws -> ReviewCompareResponse {
+        var query = [URLQueryItem(name: "against", value: against)]
+        if direct {
+            query.append(URLQueryItem(name: "direct", value: "true"))
+        }
+        let url = try makeURL("/v1/reviews/\(reviewId)/compare", query: query)
+        let req = URLRequest(url: url, timeoutInterval: 45)
+        return try await decode(ReviewCompareResponse.self, from: req)
+    }
+
     func readFile(reviewId: String, sha: String, path: String) async throws -> FileContent {
         let url = try makeURL("/v1/reviews/\(reviewId)/file", query: [
             URLQueryItem(name: "sha", value: sha),

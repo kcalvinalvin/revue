@@ -247,4 +247,67 @@ func TestStage2EndToEndRegisterReviewAskDecide(t *testing.T) {
 		t.Fatalf("decide failed: err=%v resp=%v", err, resp)
 	}
 	resp.Body.Close()
+
+	// 6. Amend commit to address review, then test compare-targets & compare endpoints!
+	if err := os.WriteFile(filepath.Join(repo, "e2e.go"), []byte("package e2e\n\nfunc Helper() int { return 7 }\nfunc Use() int { return Helper() + 1 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "--amend", "-m", "add Use (addressed review)")
+	amendedSHA := run("rev-parse", "HEAD")
+
+	// Register with compareRef pointing to the original commit SHA
+	regCmpBody, _ := json.Marshal(map[string]string{
+		"repoPath": repo, "branch": "feat-lsp", "baseRef": baseSHA, "compareRef": headSHA,
+	})
+	resp, err = http.Post(ts.URL+"/v1/reviews/register", "application/json", bytes.NewReader(regCmpBody))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("register with compareRef failed: err=%v resp=%v", err, resp)
+	}
+	var regCmp review.RegisteredReview
+	_ = json.NewDecoder(resp.Body).Decode(&regCmp)
+	resp.Body.Close()
+	if regCmp.CompareRef != headSHA || regCmp.CompareSHA != headSHA {
+		t.Fatalf("unexpected registered compareRef: %+v", regCmp)
+	}
+
+	// List compare targets
+	resp, err = http.Get(ts.URL + "/v1/reviews/" + reg.ID + "/compare-targets")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("compare-targets failed: err=%v resp=%v", err, resp)
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing Cache-Control: no-store on compare-targets")
+	}
+	var targetsResp review.CompareTargetsResponse
+	_ = json.NewDecoder(resp.Body).Decode(&targetsResp)
+	resp.Body.Close()
+	if targetsResp.HeadSHA != amendedSHA || len(targetsResp.Targets) == 0 {
+		t.Fatalf("unexpected compare-targets: %+v", targetsResp)
+	}
+
+	// Compare using default configured compareRef (no ?against param)
+	resp, err = http.Get(ts.URL + "/v1/reviews/" + reg.ID + "/compare")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("compare failed: err=%v resp=%v", err, resp)
+	}
+	var cmpResp review.ReviewCompareResponse
+	_ = json.NewDecoder(resp.Body).Decode(&cmpResp)
+	resp.Body.Close()
+	if cmpResp.AgainstSHA != headSHA || cmpResp.HeadSHA != amendedSHA {
+		t.Fatalf("unexpected compare SHAs: %+v", cmpResp)
+	}
+	if cmpResp.Summary.NetFiles != 1 || cmpResp.Summary.Reworked != 1 {
+		t.Fatalf("unexpected compare summary: %+v", cmpResp.Summary)
+	}
+
+	// Invalid option-like ref must be rejected with 400
+	resp, err = http.Get(ts.URL + "/v1/reviews/" + reg.ID + "/compare?against=--exec=bad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("want 400 for invalid against ref, got %d", resp.StatusCode)
+	}
 }

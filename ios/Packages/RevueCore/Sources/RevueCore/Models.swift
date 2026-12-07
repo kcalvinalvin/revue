@@ -34,6 +34,17 @@ public struct Commit: Codable, Equatable, Sendable {
         self.authoredAt = authoredAt
         self.files = files
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sha = try c.decode(String.self, forKey: .sha)
+        self.shortSha = try c.decode(String.self, forKey: .shortSha)
+        self.subject = try c.decode(String.self, forKey: .subject)
+        self.body = try c.decodeIfPresent(String.self, forKey: .body) ?? ""
+        self.author = try c.decodeIfPresent(String.self, forKey: .author) ?? ""
+        self.authoredAt = try c.decodeIfPresent(String.self, forKey: .authoredAt) ?? ""
+        self.files = try c.decodeIfPresent([DiffFile].self, forKey: .files) ?? []
+    }
 }
 
 public struct DiffFile: Codable, Equatable, Sendable {
@@ -124,6 +135,42 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
     public let pending: Int
     public let registered: Bool
     public let updatedAt: String
+    public let compareRef: String?
+    public let compareSha: String?
+
+    public init(
+        id: String,
+        repoName: String,
+        repoPath: String,
+        branch: String,
+        baseRef: String,
+        headSha: String,
+        shortHead: String,
+        commitCount: Int,
+        approved: Int,
+        rejected: Int,
+        pending: Int,
+        registered: Bool,
+        updatedAt: String,
+        compareRef: String? = nil,
+        compareSha: String? = nil
+    ) {
+        self.id = id
+        self.repoName = repoName
+        self.repoPath = repoPath
+        self.branch = branch
+        self.baseRef = baseRef
+        self.headSha = headSha
+        self.shortHead = shortHead
+        self.commitCount = commitCount
+        self.approved = approved
+        self.rejected = rejected
+        self.pending = pending
+        self.registered = registered
+        self.updatedAt = updatedAt
+        self.compareRef = compareRef
+        self.compareSha = compareSha
+    }
 }
 
 public struct ReviewListResponse: Codable, Equatable, Sendable {
@@ -167,6 +214,34 @@ public struct ReviewDetail: Codable, Equatable, Sendable {
     public let headSha: String
     public let commits: [CommitWithState]
     public let push: PushInfo?
+    public let compareRef: String?
+    public let compareSha: String?
+
+    public init(
+        id: String,
+        schemaVersion: Int,
+        repoName: String,
+        repoPath: String,
+        branch: String,
+        baseSha: String,
+        headSha: String,
+        commits: [CommitWithState],
+        push: PushInfo?,
+        compareRef: String? = nil,
+        compareSha: String? = nil
+    ) {
+        self.id = id
+        self.schemaVersion = schemaVersion
+        self.repoName = repoName
+        self.repoPath = repoPath
+        self.branch = branch
+        self.baseSha = baseSha
+        self.headSha = headSha
+        self.commits = commits
+        self.push = push
+        self.compareRef = compareRef
+        self.compareSha = compareSha
+    }
 
     public var asFixture: ReviewFixture {
         ReviewFixture(
@@ -176,6 +251,249 @@ public struct ReviewDetail: Codable, Equatable, Sendable {
             headSha: headSha,
             commits: commits.map(\.asCommit)
         )
+    }
+}
+
+// MARK: - Commit Comparison / Interdiff Wire Models
+
+public struct CompareTarget: Codable, Equatable, Identifiable, Sendable {
+    public let ref: String
+    public let sha: String
+    public let shortSha: String
+    public let label: String
+    public let category: String // configured, remote, history, reflog, branch_commit, ref
+    public let subject: String
+    public let timestamp: String?
+
+    public var id: String { "\(category):\(sha):\(ref)" }
+
+    public init(
+        ref: String,
+        sha: String,
+        shortSha: String,
+        label: String,
+        category: String,
+        subject: String,
+        timestamp: String? = nil
+    ) {
+        self.ref = ref
+        self.sha = sha
+        self.shortSha = shortSha
+        self.label = label
+        self.category = category
+        self.subject = subject
+        self.timestamp = timestamp
+    }
+}
+
+public struct CompareTargetsResponse: Codable, Equatable, Sendable {
+    public let reviewId: String
+    public let branch: String
+    public let headSha: String
+    public let baseSha: String
+    public let configuredRef: String?
+    public let targets: [CompareTarget]
+
+    public init(
+        reviewId: String,
+        branch: String,
+        headSha: String,
+        baseSha: String,
+        configuredRef: String? = nil,
+        targets: [CompareTarget]
+    ) {
+        self.reviewId = reviewId
+        self.branch = branch
+        self.headSha = headSha
+        self.baseSha = baseSha
+        self.configuredRef = configuredRef
+        self.targets = targets
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.reviewId = try c.decode(String.self, forKey: .reviewId)
+        self.branch = try c.decode(String.self, forKey: .branch)
+        self.headSha = try c.decode(String.self, forKey: .headSha)
+        self.baseSha = try c.decodeIfPresent(String.self, forKey: .baseSha) ?? ""
+        self.configuredRef = try c.decodeIfPresent(String.self, forKey: .configuredRef)
+        self.targets = try c.decodeIfPresent([CompareTarget].self, forKey: .targets) ?? []
+    }
+}
+
+public struct CompareSummary: Codable, Equatable, Sendable {
+    public let unchanged: Int
+    public let messageOnly: Int
+    public let reworked: Int
+    public let new: Int
+    public let dropped: Int
+    public let netFiles: Int
+    public let netAdded: Int
+    public let netDeleted: Int
+
+    public init(
+        unchanged: Int,
+        messageOnly: Int,
+        reworked: Int,
+        new: Int,
+        dropped: Int,
+        netFiles: Int,
+        netAdded: Int,
+        netDeleted: Int
+    ) {
+        self.unchanged = unchanged
+        self.messageOnly = messageOnly
+        self.reworked = reworked
+        self.new = new
+        self.dropped = dropped
+        self.netFiles = netFiles
+        self.netAdded = netAdded
+        self.netDeleted = netDeleted
+    }
+
+    public var changedCommitCount: Int {
+        reworked + new + messageOnly + dropped
+    }
+}
+
+public struct CompareEntry: Codable, Equatable, Sendable {
+    public let status: String // unchanged, message_only, reworked, new, dropped
+    public let oldIndex: Int?
+    public let newIndex: Int?
+    public let oldSha: String?
+    public let oldShortSha: String?
+    public let oldSubject: String?
+    public let interdiffMode: String?
+    public let interdiffNote: String?
+    public let messageDiff: String?
+    public let decidable: Bool
+    public let commitKey: String?
+    public let decision: String?
+    public let commit: Commit
+
+    public init(
+        status: String,
+        oldIndex: Int? = nil,
+        newIndex: Int? = nil,
+        oldSha: String? = nil,
+        oldShortSha: String? = nil,
+        oldSubject: String? = nil,
+        interdiffMode: String? = nil,
+        interdiffNote: String? = nil,
+        messageDiff: String? = nil,
+        decidable: Bool,
+        commitKey: String? = nil,
+        decision: String? = nil,
+        commit: Commit
+    ) {
+        self.status = status
+        self.oldIndex = oldIndex
+        self.newIndex = newIndex
+        self.oldSha = oldSha
+        self.oldShortSha = oldShortSha
+        self.oldSubject = oldSubject
+        self.interdiffMode = interdiffMode
+        self.interdiffNote = interdiffNote
+        self.messageDiff = messageDiff
+        self.decidable = decidable
+        self.commitKey = commitKey
+        self.decision = decision
+        self.commit = commit
+    }
+}
+
+public struct ReviewCompareResponse: Codable, Equatable, Sendable {
+    public let reviewId: String
+    public let repoName: String
+    public let branch: String
+    public let againstRef: String
+    public let againstSha: String
+    public let againstShortSha: String
+    public let againstSubject: String
+    public let headSha: String
+    public let headShortSha: String
+    public let oldBaseSha: String
+    public let newBaseSha: String
+    public let relation: String
+    public let baseMovedCommits: Int
+    public let netDiffMethod: String
+    public let netDiffNote: String?
+    public let conflictFiles: [String]?
+    public let netDiff: Commit
+    public let entries: [CompareEntry]
+    public let rangeDiffText: String?
+    public let summary: CompareSummary
+    public let push: PushInfo?
+
+    public init(
+        reviewId: String,
+        repoName: String,
+        branch: String,
+        againstRef: String,
+        againstSha: String,
+        againstShortSha: String,
+        againstSubject: String,
+        headSha: String,
+        headShortSha: String,
+        oldBaseSha: String,
+        newBaseSha: String,
+        relation: String,
+        baseMovedCommits: Int,
+        netDiffMethod: String,
+        netDiffNote: String? = nil,
+        conflictFiles: [String]? = nil,
+        netDiff: Commit,
+        entries: [CompareEntry],
+        rangeDiffText: String? = nil,
+        summary: CompareSummary,
+        push: PushInfo? = nil
+    ) {
+        self.reviewId = reviewId
+        self.repoName = repoName
+        self.branch = branch
+        self.againstRef = againstRef
+        self.againstSha = againstSha
+        self.againstShortSha = againstShortSha
+        self.againstSubject = againstSubject
+        self.headSha = headSha
+        self.headShortSha = headShortSha
+        self.oldBaseSha = oldBaseSha
+        self.newBaseSha = newBaseSha
+        self.relation = relation
+        self.baseMovedCommits = baseMovedCommits
+        self.netDiffMethod = netDiffMethod
+        self.netDiffNote = netDiffNote
+        self.conflictFiles = conflictFiles
+        self.netDiff = netDiff
+        self.entries = entries
+        self.rangeDiffText = rangeDiffText
+        self.summary = summary
+        self.push = push
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.reviewId = try c.decode(String.self, forKey: .reviewId)
+        self.repoName = try c.decode(String.self, forKey: .repoName)
+        self.branch = try c.decode(String.self, forKey: .branch)
+        self.againstRef = try c.decode(String.self, forKey: .againstRef)
+        self.againstSha = try c.decode(String.self, forKey: .againstSha)
+        self.againstShortSha = try c.decode(String.self, forKey: .againstShortSha)
+        self.againstSubject = try c.decodeIfPresent(String.self, forKey: .againstSubject) ?? ""
+        self.headSha = try c.decode(String.self, forKey: .headSha)
+        self.headShortSha = try c.decode(String.self, forKey: .headShortSha)
+        self.oldBaseSha = try c.decodeIfPresent(String.self, forKey: .oldBaseSha) ?? ""
+        self.newBaseSha = try c.decodeIfPresent(String.self, forKey: .newBaseSha) ?? ""
+        self.relation = try c.decode(String.self, forKey: .relation)
+        self.baseMovedCommits = try c.decodeIfPresent(Int.self, forKey: .baseMovedCommits) ?? 0
+        self.netDiffMethod = try c.decode(String.self, forKey: .netDiffMethod)
+        self.netDiffNote = try c.decodeIfPresent(String.self, forKey: .netDiffNote)
+        self.conflictFiles = try c.decodeIfPresent([String].self, forKey: .conflictFiles)
+        self.netDiff = try c.decode(Commit.self, forKey: .netDiff)
+        self.entries = try c.decodeIfPresent([CompareEntry].self, forKey: .entries) ?? []
+        self.rangeDiffText = try c.decodeIfPresent(String.self, forKey: .rangeDiffText)
+        self.summary = try c.decode(CompareSummary.self, forKey: .summary)
+        self.push = try c.decodeIfPresent(PushInfo.self, forKey: .push)
     }
 }
 

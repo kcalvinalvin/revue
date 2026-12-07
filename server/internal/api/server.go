@@ -79,6 +79,8 @@ func NewServer(cfg Config) *Server {
 	s.mux.HandleFunc("GET /v1/reviews", s.handleListReviews)
 	s.mux.HandleFunc("POST /v1/reviews/register", s.handleRegisterReview)
 	s.mux.HandleFunc("GET /v1/reviews/{id}", s.handleGetReview)
+	s.mux.HandleFunc("GET /v1/reviews/{id}/compare-targets", s.handleListCompareTargets)
+	s.mux.HandleFunc("GET /v1/reviews/{id}/compare", s.handleCompareReview)
 	s.mux.HandleFunc("GET /v1/reviews/{id}/file", s.handleGetFile)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/ask", s.handleAsk)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/decide", s.handleDecide)
@@ -190,15 +192,16 @@ func (s *Server) handleRegisterReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		RepoPath string `json:"repoPath"`
-		Branch   string `json:"branch"`
-		BaseRef  string `json:"baseRef"`
+		RepoPath   string `json:"repoPath"`
+		Branch     string `json:"branch"`
+		BaseRef    string `json:"baseRef"`
+		CompareRef string `json:"compareRef,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	entry, err := s.cfg.Reviews.Register(r.Context(), req.RepoPath, req.Branch, req.BaseRef)
+	entry, err := s.cfg.Reviews.RegisterWithCompare(r.Context(), req.RepoPath, req.Branch, req.BaseRef, req.CompareRef)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, review.ErrSensitiveRefused) {
@@ -223,6 +226,38 @@ func (s *Server) handleGetReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleListCompareTargets(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	resp, err := s.cfg.Reviews.ListCompareTargets(r.Context(), id)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCompareReview(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	against := r.URL.Query().Get("against")
+	directRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("direct")))
+	directOnly := directRaw == "1" || directRaw == "true" || directRaw == "yes"
+
+	resp, err := s.cfg.Reviews.CompareReview(r.Context(), id, against, directOnly)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {

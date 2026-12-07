@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -25,6 +27,8 @@ func main() {
 		runSend(os.Args[2:])
 	case "status":
 		runStatus(os.Args[2:])
+	case "compare", "diff":
+		runCompare(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -32,7 +36,10 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: revue <send|status> [--server http://127.0.0.1:8790] [--repo .] [--branch <name>] [--base <ref>]")
+	fmt.Fprintln(os.Stderr, "usage:")
+	fmt.Fprintln(os.Stderr, "  revue send    [--server URL] [--repo .] [--branch <name>] [--base <ref>] [--against <commit-or-ref>]")
+	fmt.Fprintln(os.Stderr, "  revue status  [--server URL] [--id <review-id>]")
+	fmt.Fprintln(os.Stderr, "  revue compare [--server URL] [--id <review-id> | --repo . --branch <name>] [--against <ref>] [--list] [--direct] [--range-diff]")
 }
 
 func runSend(args []string) {
@@ -41,16 +48,20 @@ func runSend(args []string) {
 	repo := fs.String("repo", ".", "git repository path")
 	branch := fs.String("branch", "", "branch name (defaults to HEAD)")
 	base := fs.String("base", "", "base ref (defaults to merge-base with origin/HEAD)")
+	var against string
+	fs.StringVar(&against, "against", "", "existing commit or ref to diff against on open (e.g. origin/<branch> or commit SHA)")
+	fs.StringVar(&against, "compare", "", "alias for --against")
 	_ = fs.Parse(args)
 
-	absRepo, err := filepath.Abs(*repo)
+	absRepo, err := resolveRepoRoot(*repo)
 	if err != nil {
 		fatal(err)
 	}
 	payload, _ := json.Marshal(map[string]string{
-		"repoPath": absRepo,
-		"branch":   *branch,
-		"baseRef":  *base,
+		"repoPath":   absRepo,
+		"branch":     *branch,
+		"baseRef":    *base,
+		"compareRef": against,
 	})
 	resp, err := http.Post(strings.TrimRight(*serverURL, "/")+"/v1/reviews/register", "application/json", bytes.NewReader(payload))
 	if err != nil {
@@ -65,7 +76,16 @@ func runSend(args []string) {
 	if err := json.Unmarshal(body, &reg); err != nil {
 		fatal(err)
 	}
-	fmt.Printf("registered %s (%s @ %s, base %s)\n", reg.ID, reg.RepoName, reg.Branch, reg.BaseRef)
+	if reg.CompareRef != "" {
+		shortCmp := reg.CompareSHA
+		if len(shortCmp) > 10 {
+			shortCmp = shortCmp[:10]
+		}
+		fmt.Printf("registered %s (%s @ %s, base %s, compare vs %s [%s])\n",
+			reg.ID, reg.RepoName, reg.Branch, reg.BaseRef, reg.CompareRef, shortCmp)
+	} else {
+		fmt.Printf("registered %s (%s @ %s, base %s)\n", reg.ID, reg.RepoName, reg.Branch, reg.BaseRef)
+	}
 }
 
 func runStatus(args []string) {
@@ -92,8 +112,12 @@ func runStatus(args []string) {
 			if r.Registered {
 				mark = "*"
 			}
-			fmt.Printf("%s %-14s %-28s %-24s commits=%d (yes=%d no=%d pending=%d)\n",
-				mark, r.ID, r.RepoName, r.Branch, r.CommitCount, r.Approved, r.Rejected, r.Pending)
+			cmpSuffix := ""
+			if r.CompareRef != "" {
+				cmpSuffix = fmt.Sprintf("  vs=%s", r.CompareRef)
+			}
+			fmt.Printf("%s %-14s %-28s %-24s commits=%d (yes=%d no=%d pending=%d)%s\n",
+				mark, r.ID, r.RepoName, r.Branch, r.CommitCount, r.Approved, r.Rejected, r.Pending, cmpSuffix)
 		}
 		return
 	}
@@ -111,10 +135,146 @@ func runStatus(args []string) {
 	if err := json.Unmarshal(body, &detail); err != nil {
 		fatal(err)
 	}
-	fmt.Printf("%s (%s @ %s)\n", detail.RepoName, detail.ID, detail.Branch)
+	if detail.CompareRef != "" {
+		fmt.Printf("%s (%s @ %s, compare vs %s)\n", detail.RepoName, detail.ID, detail.Branch, detail.CompareRef)
+	} else {
+		fmt.Printf("%s (%s @ %s)\n", detail.RepoName, detail.ID, detail.Branch)
+	}
 	for i, c := range detail.Commits {
 		fmt.Printf("  %2d. [%-9s] %s %s\n", i+1, c.Decision, c.ShortSHA, c.Subject)
 	}
+}
+
+func runCompare(args []string) {
+	fs := flag.NewFlagSet("compare", flag.ExitOnError)
+	serverURL := fs.String("server", defaultServerURL(), "revued base URL")
+	reviewID := fs.String("id", "", "review id (defaults to current repo + branch)")
+	repo := fs.String("repo", ".", "git repository path (used when --id is omitted)")
+	branch := fs.String("branch", "", "branch name (defaults to HEAD when --id is omitted)")
+	var against string
+	fs.StringVar(&against, "against", "", "existing commit or ref to diff against (defaults to configured compareRef)")
+	fs.StringVar(&against, "compare", "", "alias for --against")
+	listOnly := fs.Bool("list", false, "list discovered compare targets for this review")
+	directOnly := fs.Bool("direct", false, "skip git merge-tree rebasing and compute raw two-dot diff")
+	showRangeDiff := fs.Bool("range-diff", false, "print plain git range-diff text")
+	_ = fs.Parse(args)
+
+	id := strings.TrimSpace(*reviewID)
+	if id == "" {
+		absRepo, err := resolveRepoRoot(*repo)
+		if err != nil {
+			fatal(err)
+		}
+		br := strings.TrimSpace(*branch)
+		if br == "" {
+			out, err := exec.Command("git", "-C", absRepo, "rev-parse", "--abbrev-ref", "HEAD").Output()
+			if err != nil {
+				fatal(fmt.Errorf("detect branch in %s: %w", absRepo, err))
+			}
+			br = strings.TrimSpace(string(out))
+		}
+		id = review.StableReviewID(absRepo, br)
+	}
+
+	base := strings.TrimRight(*serverURL, "/")
+
+	if *listOnly {
+		resp, err := http.Get(base + "/v1/reviews/" + url.PathEscape(id) + "/compare-targets")
+		if err != nil {
+			fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode >= 300 {
+			fatal(fmt.Errorf("server returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
+		}
+		var out review.CompareTargetsResponse
+		if err := json.Unmarshal(body, &out); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Compare targets for %s (%s @ %s)\n", out.ReviewID, out.Branch, short(out.HeadSHA))
+		if len(out.Targets) == 0 {
+			fmt.Println("  (no targets discovered — pass any commit SHA or ref to --against)")
+			return
+		}
+		for _, t := range out.Targets {
+			fmt.Printf("  [%-13s] %-10s %-32s %s\n", t.Category, t.ShortSHA, t.Label, t.Subject)
+		}
+		return
+	}
+
+	q := url.Values{}
+	if against != "" {
+		q.Set("against", against)
+	}
+	if *directOnly {
+		q.Set("direct", "true")
+	}
+	endpoint := base + "/v1/reviews/" + url.PathEscape(id) + "/compare"
+	if encoded := q.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+	resp, err := http.Get(endpoint)
+	if err != nil {
+		fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		fatal(fmt.Errorf("server returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
+	}
+	var out review.ReviewCompareResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		fatal(err)
+	}
+
+	fmt.Printf("%s @ %s (%s) vs %s (%s)\n", out.RepoName, out.Branch, out.HeadShortSHA, out.AgainstRef, out.AgainstShortSHA)
+	fmt.Printf("relation=%s  method=%s  baseMoved=%d  net=%d files (+%d/-%d)\n",
+		out.Relation, out.NetDiffMethod, out.BaseMovedCommits, out.Summary.NetFiles, out.Summary.NetAdded, out.Summary.NetDeleted)
+	if out.NetDiffNote != "" {
+		fmt.Printf("note: %s\n", out.NetDiffNote)
+	}
+	if len(out.NetDiff.Files) > 0 {
+		fmt.Println("\nNet changed files:")
+		for _, f := range out.NetDiff.Files {
+			fmt.Printf("  %-9s %-48s (+%d -%d)\n", f.Change, f.Path, f.Added, f.Deleted)
+		}
+	}
+	if len(out.Entries) > 0 {
+		fmt.Printf("\nPer-commit interdiff (reworked=%d new=%d msg_only=%d dropped=%d unchanged=%d):\n",
+			out.Summary.Reworked, out.Summary.New, out.Summary.MessageOnly, out.Summary.Dropped, out.Summary.Unchanged)
+		for i, e := range out.Entries {
+			dec := ""
+			if e.Decision != "" {
+				dec = " [" + e.Decision + "]"
+			}
+			fmt.Printf("  %2d. [%-12s]%s %s %s\n", i+1, e.Status, dec, e.Commit.ShortSHA, e.Commit.Subject)
+		}
+	}
+	if *showRangeDiff && out.RangeDiffText != "" {
+		fmt.Println("\ngit range-diff:")
+		fmt.Println(out.RangeDiffText)
+	}
+}
+
+func resolveRepoRoot(repo string) (string, error) {
+	absRepo, err := filepath.Abs(repo)
+	if err != nil {
+		return "", err
+	}
+	if out, err := exec.Command("git", "-C", absRepo, "rev-parse", "--show-toplevel").Output(); err == nil {
+		if top := strings.TrimSpace(string(out)); top != "" {
+			return filepath.Clean(top), nil
+		}
+	}
+	return filepath.Clean(absRepo), nil
+}
+
+func short(sha string) string {
+	if len(sha) > 10 {
+		return sha[:10]
+	}
+	return sha
 }
 
 func defaultServerURL() string {

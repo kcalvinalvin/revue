@@ -32,6 +32,18 @@ struct InboxView: View {
 
     private static let fontSizePresets = [10, 11, 12, 13, 15]
 
+    private static func compactRefLabel(_ ref: String) -> String {
+        let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isHex = trimmed.count >= 20 && trimmed.allSatisfy { $0.isHexDigit }
+        if isHex {
+            return String(trimmed.prefix(8))
+        }
+        if trimmed.count > 18 {
+            return String(trimmed.prefix(15)) + "..."
+        }
+        return trimmed
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -75,6 +87,16 @@ struct InboxView: View {
                                                     .background(Color.cyan.opacity(0.22))
                                                     .foregroundStyle(.cyan)
                                                     .clipShape(RoundedRectangle(cornerRadius: 4))
+                                            }
+                                            if let cmpRef = rev.compareRef, !cmpRef.isEmpty {
+                                                Text("vs \(Self.compactRefLabel(cmpRef))")
+                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.indigo.opacity(0.32))
+                                                    .foregroundStyle(.indigo)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                                    .lineLimit(1)
                                             }
                                             Text(rev.repoName)
                                                 .font(.system(.headline, design: .monospaced))

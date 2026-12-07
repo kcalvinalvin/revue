@@ -44,6 +44,8 @@ type ReviewSummary struct {
 	Pending     int    `json:"pending"`
 	Registered  bool   `json:"registered"`
 	UpdatedAt   string `json:"updatedAt"`
+	CompareRef  string `json:"compareRef,omitempty"`
+	CompareSHA  string `json:"compareSha,omitempty"`
 }
 
 // CommitWithState extends diff.Commit with its content-addressed key and current decision.
@@ -76,6 +78,8 @@ type ReviewDetail struct {
 	HeadSHA       string            `json:"headSha"`
 	Commits       []CommitWithState `json:"commits"`
 	Push          *PushInfo         `json:"push,omitempty"`
+	CompareRef    string            `json:"compareRef,omitempty"`
+	CompareSHA    string            `json:"compareSha,omitempty"`
 }
 
 // FileContent is returned by GET /v1/reviews/{id}/file (whole file at a revision, syntax highlighted).
@@ -106,8 +110,10 @@ type RegisteredReview struct {
 	RepoName  string `json:"repoName"`
 	RepoPath  string `json:"repoPath"`
 	Branch    string `json:"branch"`
-	BaseRef   string `json:"baseRef"`
-	UpdatedAt string `json:"updatedAt"`
+	BaseRef    string `json:"baseRef"`
+	UpdatedAt  string `json:"updatedAt"`
+	CompareRef string `json:"compareRef,omitempty"`
+	CompareSHA string `json:"compareSha,omitempty"`
 }
 
 // Manager manages registered reviews, local repo discovery, commit keys, decisions, and pushing.
@@ -160,6 +166,11 @@ func StableReviewID(repoPath, branch string) string {
 
 // Register adds or updates an agent branch in inbox.json (`revue send`).
 func (m *Manager) Register(ctx context.Context, repoPath, branch, baseRef string) (RegisteredReview, error) {
+	return m.RegisterWithCompare(ctx, repoPath, branch, baseRef, "")
+}
+
+// RegisterWithCompare adds or updates an agent branch in inbox.json with an optional default compare target (`revue send --against`).
+func (m *Manager) RegisterWithCompare(ctx context.Context, repoPath, branch, baseRef, compareRef string) (RegisteredReview, error) {
 	absRepo, err := filepath.Abs(repoPath)
 	if err != nil {
 		return RegisteredReview{}, err
@@ -179,20 +190,40 @@ func (m *Manager) Register(ctx context.Context, repoPath, branch, baseRef string
 		baseRef = detectBaseRef(ctx, absRepo, branch)
 	}
 	// Verify repo & commit range exist.
-	if _, err := gitOut(ctx, absRepo, "rev-parse", "--verify", branch+"^{commit}"); err != nil {
+	headSHA, err := gitOut(ctx, absRepo, "rev-parse", "--verify", branch+"^{commit}")
+	if err != nil {
 		return RegisteredReview{}, fmt.Errorf("invalid branch %q: %w", branch, err)
 	}
-	if _, err := gitOut(ctx, absRepo, "rev-parse", "--verify", baseRef+"^{commit}"); err != nil {
+	baseSHA, err := gitOut(ctx, absRepo, "rev-parse", "--verify", baseRef+"^{commit}")
+	if err != nil {
 		return RegisteredReview{}, fmt.Errorf("invalid base %q: %w", baseRef, err)
+	}
+	if mb, err := gitOut(ctx, absRepo, "merge-base", baseSHA, headSHA); err == nil && mb != "" {
+		baseSHA = mb
+	}
+
+	compareRef = strings.TrimSpace(compareRef)
+	var compareSHA string
+	if compareRef != "" {
+		if err := diff.ValidateRefName(compareRef); err != nil {
+			return RegisteredReview{}, fmt.Errorf("invalid compare ref %q: %w", compareRef, err)
+		}
+		csha, err := gitOut(ctx, absRepo, "rev-parse", "--verify", compareRef+"^{commit}")
+		if err != nil {
+			return RegisteredReview{}, fmt.Errorf("invalid compare ref %q: %w", compareRef, err)
+		}
+		compareSHA = csha
 	}
 
 	entry := RegisteredReview{
-		ID:        StableReviewID(absRepo, branch),
-		RepoName:  filepath.Base(absRepo),
-		RepoPath:  absRepo,
-		Branch:    branch,
-		BaseRef:   baseRef,
-		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		ID:         StableReviewID(absRepo, branch),
+		RepoName:   filepath.Base(absRepo),
+		RepoPath:   absRepo,
+		Branch:     branch,
+		BaseRef:    baseRef,
+		UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
+		CompareRef: compareRef,
+		CompareSHA: compareSHA,
 	}
 
 	m.mu.Lock()
@@ -212,6 +243,14 @@ func (m *Manager) Register(ctx context.Context, repoPath, branch, baseRef string
 	if err := m.saveInboxLocked(list); err != nil {
 		return RegisteredReview{}, err
 	}
+	_ = m.recordHeadLocked(absRepo, HeadHistoryRecord{
+		At:       entry.UpdatedAt,
+		ReviewID: entry.ID,
+		Branch:   branch,
+		HeadSHA:  headSHA,
+		BaseSHA:  baseSHA,
+		Event:    "register",
+	})
 	return entry, nil
 }
 
@@ -402,6 +441,17 @@ func (m *Manager) LoadReview(ctx context.Context, id string) (*ReviewDetail, err
 
 	pushInfo := m.buildPushInfo(ctx, reg, fix.HeadSHA, allApproved)
 
+	m.mu.Lock()
+	_ = m.recordHeadLocked(reg.RepoPath, HeadHistoryRecord{
+		At:       time.Now().UTC().Format(time.RFC3339),
+		ReviewID: reg.ID,
+		Branch:   reg.Branch,
+		HeadSHA:  fix.HeadSHA,
+		BaseSHA:  fix.BaseSHA,
+		Event:    "open",
+	})
+	m.mu.Unlock()
+
 	return &ReviewDetail{
 		ID:            reg.ID,
 		SchemaVersion: 2,
@@ -412,6 +462,8 @@ func (m *Manager) LoadReview(ctx context.Context, id string) (*ReviewDetail, err
 		HeadSHA:       fix.HeadSHA,
 		Commits:       commits,
 		Push:          pushInfo,
+		CompareRef:    reg.CompareRef,
+		CompareSHA:    reg.CompareSHA,
 	}, nil
 }
 
@@ -520,6 +572,14 @@ func (m *Manager) Push(ctx context.Context, id, expectedHeadSHA string) (string,
 		CommitKey: detail.HeadSHA,
 		SHA:       detail.HeadSHA,
 		Decision:  "push",
+	})
+	_ = m.recordHeadLocked(detail.RepoPath, HeadHistoryRecord{
+		At:       time.Now().UTC().Format(time.RFC3339),
+		ReviewID: id,
+		Branch:   detail.Branch,
+		HeadSHA:  detail.HeadSHA,
+		BaseSHA:  detail.BaseSHA,
+		Event:    "push",
 	})
 	m.mu.Unlock()
 	return out, nil
@@ -677,6 +737,8 @@ func (m *Manager) summarize(ctx context.Context, reg RegisteredReview, isReg boo
 		Pending:     pending,
 		Registered:  isReg,
 		UpdatedAt:   updatedAt,
+		CompareRef:  reg.CompareRef,
+		CompareSHA:  reg.CompareSHA,
 	}, nil
 }
 
