@@ -103,6 +103,7 @@ public enum ReducerEvent: Equatable, Sendable {
     case stillPressLoupe(point: Point2D)
     case loupeMove(point: Point2D)
     case loupeEnd(point: Point2D)
+    case loupeCancel
     case pinchFontSize(deltaSteps: Int)
     case setFontSize(pt: Int)
     case scrollCode(offsetY: Double)
@@ -219,6 +220,10 @@ public enum GestureReducer {
                 let g = TokenPicker.glyphRect(for: tok, in: map)
                 state.pane = .token(PickResult(primary: tok, secondary: nil, primaryGlyphRect: g))
             }
+            return .none
+
+        case .loupeCancel:
+            state.loupeToken = nil
             return .none
 
         case let .pinchFontSize(deltaSteps):

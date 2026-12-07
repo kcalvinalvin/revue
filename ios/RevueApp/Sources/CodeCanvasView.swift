@@ -1,6 +1,7 @@
 import CoreText
 import RevueCore
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 @MainActor
 protocol CodeCanvasDelegate: AnyObject {
@@ -9,8 +10,49 @@ protocol CodeCanvasDelegate: AnyObject {
     func codeCanvas(_ canvas: CodeCanvasView, didStartLoupeAt contentPoint: Point2D)
     func codeCanvas(_ canvas: CodeCanvasView, didMoveLoupeTo contentPoint: Point2D)
     func codeCanvas(_ canvas: CodeCanvasView, didEndLoupeAt contentPoint: Point2D)
+    func codeCanvasDidCancelLoupe(_ canvas: CodeCanvasView)
     func codeCanvas(_ canvas: CodeCanvasView, didPinchStep deltaSteps: Int)
     func codeCanvas(_ canvas: CodeCanvasView, didScrollTo offsetY: Double)
+}
+
+/// Tap recognizer that measures exact touch-down to touch-up duration directly on its UITouch,
+/// avoiding stale timestamps caused by UIScrollView touch-delivery delays.
+private final class TimedTapGestureRecognizer: UITapGestureRecognizer {
+    private weak var trackedTouch: UITouch?
+    private var pressStartTimestamp: TimeInterval?
+    private(set) var lastPressDurationMs: Int = 0
+
+    override func reset() {
+        super.reset()
+        trackedTouch = nil
+        pressStartTimestamp = nil
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if trackedTouch == nil, let first = touches.first {
+            trackedTouch = first
+            pressStartTimestamp = first.timestamp
+            lastPressDurationMs = 0
+        }
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let start = pressStartTimestamp,
+           let touch = (trackedTouch.flatMap { tracked in touches.first(where: { $0 === tracked }) } ?? touches.first) {
+            lastPressDurationMs = max(0, Int((touch.timestamp - start) * 1000.0))
+        } else {
+            lastPressDurationMs = 0
+        }
+        super.touchesEnded(touches, with: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        trackedTouch = nil
+        pressStartTimestamp = nil
+        lastPressDurationMs = 0
+        super.touchesCancelled(touches, with: event)
+    }
 }
 
 /// One recycled opaque CALayer drawing a single display row via Core Text.
@@ -79,7 +121,10 @@ private final class CodeRowLayer: CALayer {
         ctx.translateBy(x: 0, y: bounds.height)
         ctx.scaleBy(x: 1, y: -1)
 
-        let baselineY = max(4, (bounds.height - CTFontGetSize(font)) * 0.5 + 2)
+        let ascent = CTFontGetAscent(font)
+        let descent = CTFontGetDescent(font)
+        let glyphSpan = ascent + descent
+        let baselineY = max(descent + 1.0, (bounds.height - glyphSpan) * 0.5 + descent)
 
         // Draw line number in gutter
         if let lineNo = row.newNo ?? row.oldNo {
@@ -93,26 +138,6 @@ private final class CodeRowLayer: CALayer {
             let w = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
             ctx.textPosition = CGPoint(x: max(2, gutterWidth - w - 6), y: baselineY)
             CTLineDraw(line, ctx)
-        }
-
-        // Draw picked token highlight & sibling outlines behind text
-        if !row.tokens.isEmpty {
-            for tok in row.tokens {
-                let x = gutterWidth + CGFloat(tok.startCol) * cellWidth
-                let w = CGFloat(max(1, tok.endCol - tok.startCol)) * cellWidth
-                let rect = CGRect(x: x - 1, y: 2, width: w + 2, height: bounds.height - 4)
-                if tok.id == pickedTokenID {
-                    ctx.setFillColor(palette.pickHighlightFill.cgColor)
-                    ctx.fill(rect)
-                    ctx.setStrokeColor(palette.pickHighlightStroke.cgColor)
-                    ctx.setLineWidth(1.5)
-                    ctx.stroke(rect)
-                } else if let sib = siblingTokenText, tok.answerable && tok.text == sib {
-                    ctx.setStrokeColor(palette.siblingOutlineStroke.cgColor)
-                    ctx.setLineWidth(1.0)
-                    ctx.stroke(rect)
-                }
-            }
         }
 
         // Build attributed string with forced LTR writing direction (SPEC.md §2 painter trust)
@@ -134,14 +159,17 @@ private final class CodeRowLayer: CALayer {
             .paragraphStyle: paragraph,
         ], range: fullRange)
 
-        // Apply syntax token colors on UTF-16 ranges derived from row.text
+        // Precompute O(N) UnicodeScalar -> UTF-16 offset table matching DisplayMap's ExpandedCell columns.
+        let scalarUTF16 = CodeCanvasView.scalarUTF16Offsets(for: row.text)
+        let scalarCount = scalarUTF16.count - 1
+
+        // Apply syntax token colors on UTF-16 ranges derived from row.text.unicodeScalars
         if !row.tokens.isEmpty {
-            let chars = Array(row.text)
             for tok in row.tokens {
-                guard tok.startCol >= 0, tok.endCol <= chars.count, tok.startCol < tok.endCol else { continue }
-                let prefixUTF16 = String(chars[0..<tok.startCol]).utf16.count
-                let lenUTF16 = String(chars[tok.startCol..<tok.endCol]).utf16.count
-                let nsRange = NSRange(location: prefixUTF16, length: lenUTF16)
+                guard tok.startCol >= 0, tok.endCol <= scalarCount, tok.startCol < tok.endCol else { continue }
+                let utf16Start = scalarUTF16[tok.startCol]
+                let utf16End = scalarUTF16[tok.endCol]
+                let nsRange = NSRange(location: utf16Start, length: utf16End - utf16Start)
                 if NSMaxRange(nsRange) <= attributed.length {
                     let color = palette.color(forSpanKind: tok.spanKind, nonASCII: tok.hasNonASCII)
                     attributed.addAttribute(
@@ -154,6 +182,55 @@ private final class CodeRowLayer: CALayer {
         }
 
         let ctLine = CTLineCreateWithAttributedString(attributed)
+
+        // Draw picked token highlight & sibling outlines behind text using exact Core Text glyph bounds.
+        if !row.tokens.isEmpty && (pickedTokenID != nil || siblingTokenText != nil) {
+            let boxBottom = max(1.0, baselineY - descent - 1.5)
+            let boxTop = min(bounds.height - 1.0, baselineY + ascent + 1.5)
+            let boxHeight = max(4.0, boxTop - boxBottom)
+            let hPad: CGFloat = 1.5
+
+            for tok in row.tokens {
+                let isPicked = (tok.id == pickedTokenID)
+                let isSibling = !isPicked && (siblingTokenText != nil && tok.answerable && tok.text == siblingTokenText)
+                guard isPicked || isSibling else { continue }
+
+                let rawX: CGFloat
+                let rawW: CGFloat
+                if tok.startCol >= 0 && tok.endCol <= scalarCount && tok.startCol < tok.endCol {
+                    let x0 = CTLineGetOffsetForStringIndex(ctLine, scalarUTF16[tok.startCol], nil)
+                    let x1 = CTLineGetOffsetForStringIndex(ctLine, scalarUTF16[tok.endCol], nil)
+                    rawX = gutterWidth + min(x0, x1)
+                    rawW = max(cellWidth, abs(x1 - x0))
+                } else {
+                    rawX = gutterWidth + CGFloat(tok.startCol) * cellWidth
+                    rawW = CGFloat(max(1, tok.endCol - tok.startCol)) * cellWidth
+                }
+
+                let leftX = max(gutterWidth + 1.0, rawX - hPad)
+                let rightX = min(bounds.width - 1.0, rawX + rawW + hPad)
+                guard rightX > leftX else { continue }
+                let rect = CGRect(x: leftX, y: boxBottom, width: rightX - leftX, height: boxHeight)
+                let cornerR = min(3.0, min(rect.width, rect.height) * 0.45)
+                let boxPath = CGPath(roundedRect: rect, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
+
+                if isPicked {
+                    ctx.addPath(boxPath)
+                    ctx.setFillColor(palette.pickHighlightFill.cgColor)
+                    ctx.fillPath()
+                    ctx.addPath(boxPath)
+                    ctx.setStrokeColor(palette.pickHighlightStroke.cgColor)
+                    ctx.setLineWidth(1.5)
+                    ctx.strokePath()
+                } else {
+                    ctx.addPath(boxPath)
+                    ctx.setStrokeColor(palette.siblingOutlineStroke.cgColor)
+                    ctx.setLineWidth(1.0)
+                    ctx.strokePath()
+                }
+            }
+        }
+
         ctx.textPosition = CGPoint(x: gutterWidth, y: baselineY)
         CTLineDraw(ctLine, ctx)
 
@@ -181,9 +258,9 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     private var ctFont: CTFont = CodeCanvasView.resolveFont(name: "Iosevka Fixed", size: 15)
     private var ctGutterFont: CTFont = CodeCanvasView.resolveFont(name: "Iosevka Fixed", size: 11)
 
-    // Touch tracking for press-duration rest rule & loupe
-    private var touchDownTimestamp: CFTimeInterval = 0
-    private var touchDownPoint: CGPoint = .zero
+    // Gesture recognizers & state
+    private var tapGesture: TimedTapGestureRecognizer?
+    private var loupeGesture: UILongPressGestureRecognizer?
     private var loupeActive = false
     private var cumulativePinchScale: CGFloat = 1.0
 
@@ -203,6 +280,9 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         delegate = self
         backgroundColor = palette.background
         scrollsToTop = false // interaction.md §3: status bar tap to top is off
+        contentInsetAdjustmentBehavior = .never
+        delaysContentTouches = false
+        canCancelContentTouches = true
         alwaysBounceVertical = true
         alwaysBounceHorizontal = false
         showsHorizontalScrollIndicator = false
@@ -219,6 +299,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         layer.addSublayer(readingLineLayer)
 
         loupeView.isHidden = true
+        loupeView.isUserInteractionEnabled = false
         loupeView.textAlignment = .center
         loupeView.layer.cornerRadius = 8
         loupeView.layer.masksToBounds = true
@@ -229,15 +310,17 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         loupeView.font = UIFont.monospacedSystemFont(ofSize: 20, weight: .medium)
         addSubview(loupeView)
 
-        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        let tap = TimedTapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         tap.delegate = self
         addGestureRecognizer(tap)
+        tapGesture = tap
 
         let loupe = UILongPressGestureRecognizer(target: self, action: #selector(handleLoupe(_:)))
         loupe.minimumPressDuration = Double(tunables.loupeDelayMs) / 1000.0
         loupe.allowableMovement = 14
         loupe.delegate = self
         addGestureRecognizer(loupe)
+        loupeGesture = loupe
 
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pinch.delegate = self
@@ -253,10 +336,11 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     ) {
         let t0 = CACurrentMediaTime()
         let prevCommit = displayMap?.commitSHA
+        let prevMetrics = displayMap?.metrics
+        let prevRowCount = displayMap?.rows.count
         let prevFontSize = displayMap?.metrics.fontSizePt
         let prevFontFamily = self.tunables.fontFamily
         let prevTheme = self.tunables.theme
-        let prevCellWidth = displayMap?.metrics.cellWidthPt
         let prevGutterWidth = self.gutterWidth
 
         self.displayMap = map
@@ -265,6 +349,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         self.palette = ThemePalette.forName(tunables.theme)
         self.backgroundColor = palette.background
         self.readingLineLayer.backgroundColor = palette.readingLineColor.cgColor
+        self.loupeGesture?.minimumPressDuration = Double(max(100, tunables.loupeDelayMs)) / 1000.0
 
         let fontChanged = prevFontSize != map.metrics.fontSizePt || prevFontFamily != tunables.fontFamily
         let themeChanged = prevTheme != tunables.theme
@@ -297,7 +382,8 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         if prevCommit != map.commitSHA
             || fontChanged
             || themeChanged
-            || prevCellWidth != map.metrics.cellWidthPt
+            || prevMetrics != map.metrics
+            || prevRowCount != map.rows.count
             || prevGutterWidth != gutterWidth {
             clearAllRowLayers()
         } else if highlightChanged {
@@ -339,6 +425,16 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if let map = displayMap, bounds.width > 0 {
+            let targetHeight = max(bounds.height, CGFloat(map.totalHeightPt) + 160)
+            if abs(contentSize.width - bounds.width) > 0.5 || abs(contentSize.height - targetHeight) > 0.5 {
+                contentSize = CGSize(width: bounds.width, height: targetHeight)
+            }
+            let targetRowsFrame = CGRect(x: 0, y: 0, width: bounds.width, height: contentSize.height)
+            if rowsContainer.frame != targetRowsFrame {
+                rowsContainer.frame = targetRowsFrame
+            }
+        }
         layoutVisibleRows()
     }
 
@@ -377,8 +473,17 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             let row = map.rows[idx]
             let frame = CGRect(x: 0, y: CGFloat(map.rowTopY(idx)), width: bounds.width, height: CGFloat(row.heightPt))
             if let existing = activeLayers[idx] {
-                if existing.frame != frame {
+                if existing.frame != frame || existing.row != row {
+                    existing.contentsScale = scale
                     existing.frame = frame
+                    existing.row = row
+                    existing.gutterWidth = gutterWidth
+                    existing.cellWidth = CGFloat(map.metrics.cellWidthPt)
+                    existing.font = ctFont
+                    existing.gutterFont = ctGutterFont
+                    existing.palette = palette
+                    existing.pickedTokenID = pickedTokenID
+                    existing.siblingTokenText = siblingTokenText
                     existing.setNeedsDisplay()
                 }
                 continue
@@ -402,48 +507,107 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         CATransaction.commit()
     }
 
-    // Track touch-down time for rest-rule press duration measurement
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if let first = touches.first {
-            touchDownTimestamp = CACurrentMediaTime()
-            touchDownPoint = first.location(in: self)
+    /// Maps a point in CodeCanvasView's content space to DisplayMap's code-column cell space.
+    /// Pure ASCII rows use direct O(1) subtraction; rows with non-ASCII / wide glyphs invert Core Text's
+    /// actual layout so taps land on the exact drawn token.
+    private func codePoint(forCanvasLocation loc: CGPoint) -> Point2D {
+        let rawCodeX = max(0, Double(loc.x - gutterWidth))
+        let y = Double(loc.y)
+        guard let map = displayMap,
+              let rowIdx = map.rowIndex(atY: y),
+              rowIdx >= 0 && rowIdx < map.rows.count else {
+            return Point2D(x: rawCodeX, y: y)
         }
-        super.touchesBegan(touches, with: event)
+        let row = map.rows[rowIdx]
+        if row.text.utf8.allSatisfy({ $0 < 0x80 }) {
+            return Point2D(x: rawCodeX, y: y)
+        }
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.baseWritingDirection = .leftToRight
+        let attributed = NSAttributedString(string: row.text, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): ctFont,
+            .paragraphStyle: paragraph,
+        ])
+        let ctLine = CTLineCreateWithAttributedString(attributed)
+        let scalarUTF16 = Self.scalarUTF16Offsets(for: row.text)
+        let totalScalars = scalarUTF16.count - 1
+        let lineEndX = Double(CTLineGetOffsetForStringIndex(ctLine, scalarUTF16[totalScalars], nil))
+        if totalScalars == 0 || rawCodeX >= lineEndX {
+            return Point2D(x: Double(totalScalars) * map.metrics.cellWidthPt + (rawCodeX - lineEndX), y: y)
+        }
+
+        let utf16Idx = CTLineGetStringIndexForPosition(ctLine, CGPoint(x: CGFloat(rawCodeX), y: 0))
+        if utf16Idx >= 0 {
+            var scalarIdx = 0
+            while scalarIdx + 1 < scalarUTF16.count && scalarUTF16[scalarIdx + 1] <= utf16Idx {
+                scalarIdx += 1
+            }
+            // CTLineGetStringIndexForPosition snaps to the nearest caret boundary (so the right half
+            // of scalar k reports k + 1). Step back one scalar when rawCodeX falls inside scalar k.
+            if scalarIdx == totalScalars {
+                scalarIdx = totalScalars - 1
+            } else if scalarIdx > 0 {
+                let curX0 = Double(CTLineGetOffsetForStringIndex(ctLine, scalarUTF16[scalarIdx], nil))
+                let curX1 = Double(CTLineGetOffsetForStringIndex(ctLine, scalarUTF16[scalarIdx + 1], nil))
+                let prevX0 = Double(CTLineGetOffsetForStringIndex(ctLine, scalarUTF16[scalarIdx - 1], nil))
+                let inCur = rawCodeX >= min(curX0, curX1) && rawCodeX <= max(curX0, curX1)
+                let inPrev = rawCodeX >= min(prevX0, curX0) && rawCodeX <= max(prevX0, curX0)
+                if !inCur && inPrev {
+                    scalarIdx -= 1
+                }
+            }
+            let xStart = Double(CTLineGetOffsetForStringIndex(ctLine, scalarUTF16[scalarIdx], nil))
+            let xEnd = Double(CTLineGetOffsetForStringIndex(ctLine, scalarUTF16[scalarIdx + 1], nil))
+            let lo = min(xStart, xEnd)
+            let hi = max(xStart, xEnd)
+            let span = max(0.001, hi - lo)
+            let frac = max(0.0, min(1.0, (rawCodeX - lo) / span))
+            let mappedX = (Double(scalarIdx) + frac) * map.metrics.cellWidthPt
+            return Point2D(x: mappedX, y: y)
+        }
+
+        return Point2D(x: rawCodeX, y: y)
     }
 
     @objc private func handleTap(_ gr: UITapGestureRecognizer) {
         guard gr.state == .ended, let map = displayMap else { return }
         let loc = gr.location(in: self)
-        let pressMs = max(0, Int((CACurrentMediaTime() - touchDownTimestamp) * 1000.0))
+        let pressMs = (gr as? TimedTapGestureRecognizer)?.lastPressDurationMs ?? 0
 
         if loc.x < gutterWidth {
             if let rowIdx = map.rowIndex(atY: Double(loc.y)) {
                 let row = map.rows[rowIdx]
-                let lineNo = row.newNo ?? row.oldNo ?? 0
+                let lineNo = row.newNo ?? row.oldNo ?? row.tokens.first?.lineNo ?? 0
                 canvasDelegate?.codeCanvas(self, didTapGutterRow: rowIdx, lineNo: lineNo, pressDurationMs: pressMs)
             }
             return
         }
 
-        let codePoint = Point2D(x: Double(loc.x - gutterWidth), y: Double(loc.y))
-        canvasDelegate?.codeCanvas(self, didTapCodeAt: codePoint, pressDurationMs: pressMs)
+        let point = codePoint(forCanvasLocation: loc)
+        canvasDelegate?.codeCanvas(self, didTapCodeAt: point, pressDurationMs: pressMs)
     }
 
     @objc private func handleLoupe(_ gr: UILongPressGestureRecognizer) {
         let loc = gr.location(in: self)
-        let codePoint = Point2D(x: max(0, Double(loc.x - gutterWidth)), y: Double(loc.y))
+        let point = codePoint(forCanvasLocation: loc)
         switch gr.state {
         case .began:
             loupeActive = true
-            canvasDelegate?.codeCanvas(self, didStartLoupeAt: codePoint)
+            canvasDelegate?.codeCanvas(self, didStartLoupeAt: point)
         case .changed:
             if loupeActive {
-                canvasDelegate?.codeCanvas(self, didMoveLoupeTo: codePoint)
+                canvasDelegate?.codeCanvas(self, didMoveLoupeTo: point)
             }
-        case .ended, .cancelled, .failed:
+        case .ended:
             if loupeActive {
                 loupeActive = false
-                canvasDelegate?.codeCanvas(self, didEndLoupeAt: codePoint)
+                canvasDelegate?.codeCanvas(self, didEndLoupeAt: point)
+            }
+        case .cancelled, .failed:
+            if loupeActive {
+                loupeActive = false
+                canvasDelegate?.codeCanvasDidCancelLoupe(self)
             }
         default:
             break
@@ -485,15 +649,33 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             ?? CTFontCreateWithName("Menlo" as CFString, size, nil)
     }
 
+    nonisolated static func scalarUTF16Offsets(for text: String) -> [Int] {
+        let scalars = text.unicodeScalars
+        var offsets: [Int] = []
+        offsets.reserveCapacity(scalars.count + 1)
+        var utf16Pos = 0
+        offsets.append(0)
+        for sc in scalars {
+            utf16Pos += sc.utf16.count
+            offsets.append(utf16Pos)
+        }
+        return offsets
+    }
+
     nonisolated static func measuredCellWidth(fontName: String, size: CGFloat) -> Double {
         let font = resolveFont(name: fontName, size: size)
-        let sample = NSAttributedString(string: "0000000000", attributes: [
+        let sampleStr = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_."
+        let sample = NSAttributedString(string: sampleStr, attributes: [
             NSAttributedString.Key(kCTFontAttributeName as String): font,
         ])
         let line = CTLineCreateWithAttributedString(sample)
+        let endOffset = Double(CTLineGetOffsetForStringIndex(line, sampleStr.utf16.count, nil))
+        if endOffset > 0 {
+            return endOffset / Double(sampleStr.count)
+        }
         let width = CTLineGetTypographicBounds(line, nil, nil, nil)
         if width > 0 {
-            return width / 10.0
+            return width / Double(sampleStr.count)
         }
         return Double(size) * 0.6
     }

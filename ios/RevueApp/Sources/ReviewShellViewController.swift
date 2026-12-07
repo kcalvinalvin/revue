@@ -147,6 +147,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
         applyLayoutFrames()
         if widthChanged || displayMap == nil {
+            if widthChanged && state.pane != .closed {
+                state.pane = .closed
+                triggerLivePeekIfNeeded()
+            }
             rebuildDisplayMap()
         }
         refreshAllUI()
@@ -159,6 +163,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             serverTunables = remoteTunables
             preferences = ReaderPreferencesStore.load()
             tunables = preferences.applying(to: remoteTunables)
+            let w = Double(view.bounds.width)
+            let h = Double(view.bounds.height)
+            if w > 100 && h > 100 {
+                layoutMetrics = LayoutMetrics.compute(sceneWidth: w, sceneHeight: h, tunables: tunables)
+                applyLayoutFrames()
+            }
             applyThemeToChrome()
         }
         do {
@@ -994,6 +1004,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         codeCanvas.updateLoupe(token: nil, atContentPoint: nil)
     }
 
+    func codeCanvasDidCancelLoupe(_ canvas: CodeCanvasView) {
+        dispatch(.loupeCancel)
+        codeCanvas.updateLoupe(token: nil, atContentPoint: nil)
+    }
+
     func codeCanvas(_ canvas: CodeCanvasView, didPinchStep deltaSteps: Int) {
         dispatch(.pinchFontSize(deltaSteps: deltaSteps))
     }
@@ -1005,7 +1020,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     // MARK: - Actions
     private func nowMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000.0) }
-    private func railPressMs() -> Int { max(0, Int((CACurrentMediaTime() - railKeyDownAt) * 1000.0)) }
+    private func railPressMs() -> Int {
+        guard railKeyDownAt > 0 else { return 0 }
+        return max(0, Int((CACurrentMediaTime() - railKeyDownAt) * 1000.0))
+    }
 
     @objc private func tapInbox() { onDismissToInbox?() }
     @objc private func railKeyTouchDown() { railKeyDownAt = CACurrentMediaTime() }

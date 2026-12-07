@@ -64,9 +64,9 @@ public enum TokenPicker {
         let rowRange = map.visibleRowRange(minY: point.y - radius - map.metrics.rowHeightPt,
                                            maxY: point.y + radius + map.metrics.rowHeightPt)
 
-        var directUnderFinger: (token: RenderToken, glyph: Rect2D, exactGlyphHit: Bool)?
-        var bestAnswerable: (token: RenderToken, glyph: Rect2D, dist: Double)?
-        var bestFallbackWord: (token: RenderToken, glyph: Rect2D, dist: Double)?
+        var directUnderFinger: (token: RenderToken, glyph: Rect2D, exactGlyphHit: Bool, glyphDist: Double)?
+        var bestAnswerable: (token: RenderToken, glyph: Rect2D, dist: Double, glyphDist: Double)?
+        var bestFallbackWord: (token: RenderToken, glyph: Rect2D, dist: Double, glyphDist: Double)?
 
         for rIdx in rowRange {
             let row = map.rows[rIdx]
@@ -82,29 +82,54 @@ public enum TokenPicker {
                     continue
                 }
 
+                let gd = g.distance(to: point)
                 if inGlyph {
-                    directUnderFinger = (tok, g, true)
-                } else if inBox && directUnderFinger == nil {
-                    directUnderFinger = (tok, g, false)
+                    let shouldReplace: Bool
+                    if let curDirect = directUnderFinger, curDirect.exactGlyphHit {
+                        if tok.answerable != curDirect.token.answerable {
+                            shouldReplace = tok.answerable
+                        } else {
+                            shouldReplace = abs(point.x - g.midX) < abs(point.x - curDirect.glyph.midX)
+                        }
+                    } else {
+                        shouldReplace = true
+                    }
+                    if shouldReplace {
+                        directUnderFinger = (tok, g, true, 0)
+                    }
+                } else if inBox {
+                    if directUnderFinger == nil || (!directUnderFinger!.exactGlyphHit && gd < directUnderFinger!.glyphDist) {
+                        directUnderFinger = (tok, g, false, gd)
+                    }
                 }
 
                 let d = box.distance(to: point)
                 if tok.answerable && d <= radius {
-                    if bestAnswerable == nil || d < bestAnswerable!.dist {
-                        bestAnswerable = (tok, g, d)
+                    if bestAnswerable == nil
+                        || d < bestAnswerable!.dist
+                        || (d == bestAnswerable!.dist && gd < bestAnswerable!.glyphDist) {
+                        bestAnswerable = (tok, g, d, gd)
                     }
                 }
                 if isWordToken(tok) && d <= radius {
-                    if bestFallbackWord == nil || d < bestFallbackWord!.dist {
-                        bestFallbackWord = (tok, g, d)
+                    if bestFallbackWord == nil
+                        || d < bestFallbackWord!.dist
+                        || (d == bestFallbackWord!.dist && gd < bestFallbackWord!.glyphDist) {
+                        bestFallbackWord = (tok, g, d, gd)
                     }
                 }
             }
         }
 
-        // Exact glyph hit on an answerable name always wins cleanly with no snap needed.
-        if let direct = directUnderFinger, direct.exactGlyphHit && direct.token.answerable {
-            return PickResult(primary: direct.token, secondary: nil, primaryGlyphRect: direct.glyph)
+        // Exact glyph hit on an answerable name (or on the currently picked token to close the pane)
+        // always wins cleanly with no snap needed.
+        if let direct = directUnderFinger, direct.exactGlyphHit {
+            if let cur = currentlyPicked, cur.id == direct.token.id {
+                return PickResult(primary: direct.token, secondary: nil, primaryGlyphRect: direct.glyph)
+            }
+            if direct.token.answerable {
+                return PickResult(primary: direct.token, secondary: nil, primaryGlyphRect: direct.glyph)
+            }
         }
 
         // Near-miss name snapping: nearest answerable name within snap radius wins.
@@ -140,19 +165,21 @@ public enum TokenPicker {
         let rowRange = map.visibleRowRange(minY: point.y - cancelR - map.metrics.rowHeightPt,
                                            maxY: point.y + cancelR + map.metrics.rowHeightPt)
 
-        var best: (tok: RenderToken, dist: Double)?
+        var best: (tok: RenderToken, dist: Double, glyphDist: Double)?
         var prevDist: Double?
 
         for rIdx in rowRange {
             let row = map.rows[rIdx]
             for (tIdx, tok) in row.tokens.enumerated() {
+                let g = glyphRect(for: tok, in: map)
                 let d = hitBox(for: tIdx, in: row, map: map, tunables: tunables).distance(to: point)
+                let gd = g.distance(to: point)
                 if let prev = previous, prev.id == tok.id {
                     prevDist = d
                 }
                 if d <= cancelR {
-                    if best == nil || d < best!.dist {
-                        best = (tok, d)
+                    if best == nil || d < best!.dist || (d == best!.dist && gd < best!.glyphDist) {
+                        best = (tok, d, gd)
                     }
                 }
             }

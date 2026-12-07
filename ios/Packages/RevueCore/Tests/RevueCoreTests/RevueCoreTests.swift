@@ -338,6 +338,177 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(measured.columns, 71)
     }
 
+    func testMeasuredCellWidthMatchesRenderedLineAndRightmostTokens() {
+        let importLine = DiffLine(
+            kind: "context",
+            oldNo: 26,
+            newNo: 26,
+            text: "\tldberrors \"github.com/syndtr/goleveldb/leveldb/errors\"",
+            spans: [
+                SyntaxSpan(start: 1, end: 10, kind: "ident", answerable: true),
+                SyntaxSpan(start: 11, end: 54, kind: "string", answerable: false),
+            ]
+        )
+        let blankLine = DiffLine(kind: "context", oldNo: 27, newNo: 27, text: ")", spans: [
+            SyntaxSpan(start: 0, end: 1, kind: "punct", answerable: false),
+        ])
+        let commentLine = DiffLine(kind: "context", oldNo: 28, newNo: 28, text: "", spans: nil)
+        let callLine = DiffLine(
+            kind: "add",
+            oldNo: nil,
+            newNo: 32,
+            text: "\tdatabaseHandle, err := database.Create(dbType, dbPath, blockDataNet)",
+            spans: [
+                SyntaxSpan(start: 1, end: 15, kind: "ident", answerable: true),
+                SyntaxSpan(start: 17, end: 20, kind: "ident", answerable: true),
+                SyntaxSpan(start: 24, end: 32, kind: "ident", answerable: true),
+                SyntaxSpan(start: 33, end: 39, kind: "func", answerable: true),
+                SyntaxSpan(start: 40, end: 46, kind: "ident", answerable: true),
+                SyntaxSpan(start: 48, end: 54, kind: "ident", answerable: true),
+                SyntaxSpan(start: 56, end: 68, kind: "ident", answerable: true),
+            ]
+        )
+        let commit = Commit(
+            sha: "ffldb1", shortSha: "ffldb1", subject: "test", body: "", author: "a", authoredAt: "2026",
+            files: [DiffFile(path: "database/ffldb/whitebox_test.go", oldPath: nil, change: "modified", language: "go", notes: nil, added: 1, deleted: 0,
+                             hunks: [DiffHunk(oldStart: 26, oldCount: 3, newStart: 26, newCount: 4, section: nil, lines: [importLine, blankLine, commentLine, callLine])])]
+        )
+
+        // Menlo 15pt actual advance width (~9.03076pt) on 640pt code column yields 70 columns, not 85.
+        let menlo15Advance = 15.0 * (1233.0 / 2048.0)
+        let metrics = GridMetrics(codeWidthPt: 640, fontSizePt: 15, tabWidth: 4, narrowFont: true, measuredCellWidthPt: menlo15Advance)
+        XCTAssertEqual(metrics.columns, 70)
+
+        let map = DisplayMap.build(commit: commit, metrics: metrics)
+        let t = Tunables.default
+
+        let importRow = map.rows.first(where: { $0.newNo == 26 })!
+        let githubTok = importRow.tokens.first(where: { $0.text == "github" })!
+        let githubRect = TokenPicker.glyphRect(for: githubTok, in: map)
+        XCTAssertEqual(githubTok.startCol, 15)
+        XCTAssertEqual(githubTok.endCol, 21)
+        XCTAssertEqual(githubRect.minX, 15.0 * menlo15Advance, accuracy: 0.001)
+        XCTAssertEqual(githubRect.width, 6.0 * menlo15Advance, accuracy: 0.001)
+
+        // Tapping the rightmost token (`errors`) at its actual rendered Menlo position must hit it cleanly.
+        let errorsTok = importRow.tokens.first(where: { $0.text == "errors" })!
+        let errorsRect = TokenPicker.glyphRect(for: errorsTok, in: map)
+        let pickedErrors = TokenPicker.pick(at: Point2D(x: errorsRect.midX, y: errorsRect.midY), in: map, tunables: t)
+        XCTAssertEqual(pickedErrors?.primary.id, errorsTok.id)
+
+        // Long call line (72 visual cols > 70 cols) wraps cleanly instead of clipping, and its rightmost token is pickable.
+        let callRow = map.rows.first(where: { $0.newNo == 32 })!
+        let dbPathTok = callRow.tokens.first(where: { $0.text == "dbPath" })!
+        let dbPathRect = TokenPicker.glyphRect(for: dbPathTok, in: map)
+        let pickedDbPath = TokenPicker.pick(at: Point2D(x: dbPathRect.midX, y: dbPathRect.midY), in: map, tunables: t)
+        XCTAssertEqual(pickedDbPath?.primary.id, dbPathTok.id)
+
+        let blockPrefixTok = callRow.tokens.first(where: { $0.text.hasPrefix("blockData") })!
+        XCTAssertTrue(blockPrefixTok.answerable)
+        XCTAssertEqual(blockPrefixTok.sourceCharStart, 56)
+        let blockRect = TokenPicker.glyphRect(for: blockPrefixTok, in: map)
+        let pickedBlock = TokenPicker.pick(at: Point2D(x: blockRect.midX, y: blockRect.midY), in: map, tunables: t)
+        XCTAssertEqual(pickedBlock?.primary.id, blockPrefixTok.id)
+    }
+
+    func testOverlappingHitBoxesPreferCloserTokenAndExactGlyphRetapClosesNonAnswerable() {
+        let line = DiffLine(
+            kind: "context",
+            oldNo: 10,
+            newNo: 10,
+            text: "a b\tldberrors \"github\"",
+            spans: [
+                SyntaxSpan(start: 0, end: 1, kind: "ident", answerable: true),
+                SyntaxSpan(start: 2, end: 3, kind: "ident", answerable: true),
+                SyntaxSpan(start: 4, end: 13, kind: "ident", answerable: true),
+                SyntaxSpan(start: 14, end: 22, kind: "string", answerable: false),
+            ]
+        )
+        let commit = Commit(
+            sha: "tok1", shortSha: "tok1", subject: "test", body: "", author: "a", authoredAt: "2026",
+            files: [DiffFile(path: "a.go", oldPath: nil, change: "modified", language: "go", notes: nil, added: 1, deleted: 0,
+                             hunks: [DiffHunk(oldStart: 10, oldCount: 1, newStart: 10, newCount: 1, section: nil, lines: [line])])]
+        )
+        let t = Tunables.default
+        let layout = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: t)
+        let metrics = GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: 15, tabWidth: 4, narrowFont: false, measuredCellWidthPt: 9.0)
+        let map = DisplayMap.build(commit: commit, metrics: metrics)
+        let row = map.rows.first(where: { $0.newNo == 10 })!
+
+        let tokA = row.tokens.first(where: { $0.text == "a" })!
+        let tokB = row.tokens.first(where: { $0.text == "b" })!
+        let rectA = TokenPicker.glyphRect(for: tokA, in: map)
+        let rectB = TokenPicker.glyphRect(for: tokB, in: map)
+
+        // Point inside the 1-space gap between `a` and `b`, much closer to `b` than `a`, must pick `b`.
+        let nearB = Point2D(x: rectB.minX - 1.5, y: rectB.midY)
+        XCTAssertEqual(TokenPicker.pick(at: nearB, in: map, tunables: t)?.primary.id, tokB.id)
+        let nearA = Point2D(x: rectA.maxX + 1.5, y: rectA.midY)
+        XCTAssertEqual(TokenPicker.pick(at: nearA, in: map, tunables: t)?.primary.id, tokA.id)
+
+        // Tapping exact glyphs of an already-picked non-answerable token (`github`) within 24pt of `ldberrors`
+        // must still return `github` so GestureReducer toggles the pane closed instead of jumping to `ldberrors`.
+        let githubTok = row.tokens.first(where: { $0.text == "github" })!
+        let githubRect = TokenPicker.glyphRect(for: githubTok, in: map)
+        let leftOfGithub = Point2D(x: githubRect.minX + 2.0, y: githubRect.midY)
+        let retap = TokenPicker.pick(at: leftOfGithub, in: map, tunables: t, currentlyPicked: githubTok)
+        XCTAssertEqual(retap?.primary.id, githubTok.id)
+
+        var state = ReviewState(commitCount: 1, tunables: t)
+        state.pane = .token(PickResult(primary: githubTok, secondary: nil, primaryGlyphRect: githubRect))
+        _ = GestureReducer.reduce(state: &state, event: .tapCode(point: leftOfGithub, pressDurationMs: 60), map: map, layout: layout, tunables: t)
+        XCTAssertEqual(state.pane, .closed)
+    }
+
+    func testLoupeCancelClearsLoupeWithoutPickingAndRestRuleEnforced() {
+        let line = DiffLine(
+            kind: "add",
+            oldNo: nil,
+            newNo: 1,
+            text: "\tdbPath := t.TempDir()",
+            spans: [
+                SyntaxSpan(start: 1, end: 7, kind: "ident", answerable: true),
+                SyntaxSpan(start: 11, end: 12, kind: "ident", answerable: true),
+                SyntaxSpan(start: 13, end: 20, kind: "func", answerable: true),
+            ]
+        )
+        let commit = Commit(
+            sha: "loupe1", shortSha: "loupe1", subject: "test", body: "", author: "a", authoredAt: "2026",
+            files: [DiffFile(path: "a.go", oldPath: nil, change: "modified", language: "go", notes: nil, added: 1, deleted: 0,
+                             hunks: [DiffHunk(oldStart: 1, oldCount: 0, newStart: 1, newCount: 1, section: nil, lines: [line])])]
+        )
+        let t = Tunables.default
+        let layout = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: t)
+        let metrics = GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: 15, tabWidth: 4, narrowFont: false, measuredCellWidthPt: 9.0)
+        let map = DisplayMap.build(commit: commit, metrics: metrics)
+        let row = map.rows.first(where: { $0.newNo == 1 })!
+        let tempDir = row.tokens.first(where: { $0.text == "TempDir" })!
+        let rect = TokenPicker.glyphRect(for: tempDir, in: map)
+        let center = Point2D(x: rect.midX, y: rect.midY)
+
+        var state = ReviewState(commitCount: 1, tunables: t)
+
+        // Starting loupe sets loupeToken, cancelling clears it without opening pane.
+        _ = GestureReducer.reduce(state: &state, event: .stillPressLoupe(point: center), map: map, layout: layout, tunables: t)
+        XCTAssertEqual(state.loupeToken?.id, tempDir.id)
+        XCTAssertEqual(state.pane, .closed)
+
+        _ = GestureReducer.reduce(state: &state, event: .loupeCancel, map: map, layout: layout, tunables: t)
+        XCTAssertNil(state.loupeToken)
+        XCTAssertEqual(state.pane, .closed)
+
+        // Resting touch (> restThresholdMs) is ignored; normal quick tap (60ms) picks cleanly.
+        _ = GestureReducer.reduce(state: &state, event: .tapCode(point: center, pressDurationMs: t.restThresholdMs + 100), map: map, layout: layout, tunables: t)
+        XCTAssertEqual(state.pane, .closed)
+
+        _ = GestureReducer.reduce(state: &state, event: .tapCode(point: center, pressDurationMs: 60), map: map, layout: layout, tunables: t)
+        if case let .token(pick) = state.pane {
+            XCTAssertEqual(pick.primary.id, tempDir.id)
+        } else {
+            XCTFail("Expected quick tap to pick TempDir")
+        }
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -349,5 +520,8 @@ final class RevueCoreTests: XCTestCase {
         ("testWholeFileDisplayMapAndLineLookup", testWholeFileDisplayMapAndLineLookup),
         ("testReaderPreferencesOverrideAndLegacyServerBounds", testReaderPreferencesOverrideAndLegacyServerBounds),
         ("testSetFontSizeAndReadingLineAnchorPreservation", testSetFontSizeAndReadingLineAnchorPreservation),
+        ("testMeasuredCellWidthMatchesRenderedLineAndRightmostTokens", testMeasuredCellWidthMatchesRenderedLineAndRightmostTokens),
+        ("testOverlappingHitBoxesPreferCloserTokenAndExactGlyphRetapClosesNonAnswerable", testOverlappingHitBoxesPreferCloserTokenAndExactGlyphRetapClosesNonAnswerable),
+        ("testLoupeCancelClearsLoupeWithoutPickingAndRestRuleEnforced", testLoupeCancelClearsLoupeWithoutPickingAndRestRuleEnforced),
     ]
 }
