@@ -108,6 +108,7 @@ public enum ReducerEvent: Equatable, Sendable {
     case setFontSize(pt: Int)
     case scrollCode(offsetY: Double)
     case tapDecisionButton(decision: CommitDecision, nowMs: Int64)
+    case tapReturnToCode
     case tapUndoDecision
     case tapPushStart(point: Point2D, nowMs: Int64)
     case tapPushConfirm(point: Point2D, nowMs: Int64)
@@ -323,6 +324,11 @@ public enum GestureReducer {
                 state.screen = .code
             }
             return .decisionRecorded(commitIndex: decidedIdx, decision: decision)
+
+        case .tapReturnToCode:
+            guard state.screen != .code else { return .none }
+            state.screen = .code
+            return .none
 
         case .tapUndoDecision:
             guard let idx = state.lastDecidedCommit else { return .none }

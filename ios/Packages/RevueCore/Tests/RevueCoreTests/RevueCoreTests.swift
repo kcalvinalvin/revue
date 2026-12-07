@@ -581,6 +581,46 @@ final class RevueCoreTests: XCTestCase {
         }
     }
 
+    func testReturnToCodeDismissesDecisionAndPushCardsWithoutRestDelay() throws {
+        let fixture = try loadBTCDFixture()
+        let t = Tunables.default
+        let layout = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: t)
+        let metrics = GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: t.fontSizePt, tabWidth: t.tabWidth)
+        let map = DisplayMap.build(commit: fixture.commits[0], metrics: metrics)
+
+        var state = ReviewState(commitCount: fixture.commits.count, tunables: t)
+        let bottomScroll = max(0, map.totalHeightPt - layout.codeRect.height)
+        state.scrollY = bottomScroll
+
+        // Reach decision card via rail Next button
+        _ = GestureReducer.reduce(state: &state, event: .tapRailKey(.next, pressDurationMs: 80, nowMs: 1000), map: map, layout: layout, tunables: t)
+        XCTAssertEqual(state.screen, .decisionCard(armedAtMs: 1400))
+
+        // Resting press on rail Back (> restThresholdMs) is ignored, keeping the decision card open
+        let ignored = GestureReducer.reduce(state: &state, event: .tapRailKey(.back, pressDurationMs: t.restThresholdMs + 100, nowMs: 3000), map: map, layout: layout, tunables: t)
+        XCTAssertEqual(ignored, .none)
+        XCTAssertEqual(state.screen, .decisionCard(armedAtMs: 1400))
+
+        // Dedicated "Return to Code" action dismisses decision card immediately, preserving commit & scroll position
+        let eff = GestureReducer.reduce(state: &state, event: .tapReturnToCode, map: map, layout: layout, tunables: t)
+        XCTAssertEqual(eff, .none)
+        XCTAssertEqual(state.screen, .code)
+        XCTAssertEqual(state.commitIndex, 0)
+        XCTAssertEqual(state.scrollY, bottomScroll, accuracy: 0.01)
+        XCTAssertTrue(state.decisions.isEmpty)
+
+        // Calling tapReturnToCode while already on code screen does not close an open pane
+        state.pane = .line(rowIndex: 2, lineNo: 10)
+        _ = GestureReducer.reduce(state: &state, event: .tapReturnToCode, map: map, layout: layout, tunables: t)
+        XCTAssertEqual(state.screen, .code)
+        XCTAssertEqual(state.pane, .line(rowIndex: 2, lineNo: 10))
+
+        // Also returns from pushCard cleanly
+        state.screen = .pushCard(pushPressedAtMs: nil, pushButtonPoint: nil)
+        _ = GestureReducer.reduce(state: &state, event: .tapReturnToCode, map: map, layout: layout, tunables: t)
+        XCTAssertEqual(state.screen, .code)
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -596,5 +636,6 @@ final class RevueCoreTests: XCTestCase {
         ("testMeasuredCellWidthMatchesRenderedLineAndRightmostTokens", testMeasuredCellWidthMatchesRenderedLineAndRightmostTokens),
         ("testOverlappingHitBoxesPreferCloserTokenAndExactGlyphRetapClosesNonAnswerable", testOverlappingHitBoxesPreferCloserTokenAndExactGlyphRetapClosesNonAnswerable),
         ("testLoupeCancelClearsLoupeWithoutPickingAndRestRuleEnforced", testLoupeCancelClearsLoupeWithoutPickingAndRestRuleEnforced),
+        ("testReturnToCodeDismissesDecisionAndPushCardsWithoutRestDelay", testReturnToCodeDismissesDecisionAndPushCardsWithoutRestDelay),
     ]
 }

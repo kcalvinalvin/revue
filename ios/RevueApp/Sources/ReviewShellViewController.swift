@@ -120,7 +120,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     private let edgeAuditBanner = UILabel()
     private var edgeTouchLog: [String] = []
 
-    private var railKeyDownAt: CFTimeInterval = 0
+    private var railKeyDownAt: [ObjectIdentifier: CFTimeInterval] = [:]
 
     init(target: SelectedReviewTarget = .bundledBTCD, serverURL: String? = nil, onDismissToInbox: (() -> Void)? = nil) {
         let loadedPreferences = ReaderPreferencesStore.load()
@@ -298,11 +298,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         railView.accessibilityIdentifier = "revue.rail"
         view.addSubview(railView)
 
-        configureRailButton(mapButton, title: "Map", id: "revue.rail.map", action: #selector(tapMap))
-        configureRailButton(homeButton, title: "Home", id: "revue.rail.home", action: #selector(tapHome))
-        configureRailButton(prevButton, title: "Prev", id: "revue.rail.prev", action: #selector(tapPrev))
-        configureRailButton(backButton, title: "Back", id: "revue.rail.back", action: #selector(tapBack))
-        configureRailButton(nextButton, title: "Next", id: "revue.rail.next", action: #selector(tapNext))
+        configureRailButton(mapButton, title: "Map", id: "revue.rail.map", action: #selector(tapMap(_:)))
+        configureRailButton(homeButton, title: "Home", id: "revue.rail.home", action: #selector(tapHome(_:)))
+        configureRailButton(prevButton, title: "Prev", id: "revue.rail.prev", action: #selector(tapPrev(_:)))
+        configureRailButton(backButton, title: "Back", id: "revue.rail.back", action: #selector(tapBack(_:)))
+        configureRailButton(nextButton, title: "Next", id: "revue.rail.next", action: #selector(tapNext(_:)))
         nextButton.backgroundColor = pal.typeColor.withAlphaComponent(0.22)
 
         restPadView.text = "rest"
@@ -381,7 +381,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         btn.backgroundColor = pal.railButtonBackground
         btn.layer.cornerRadius = 10
         btn.accessibilityIdentifier = id
-        btn.addTarget(self, action: #selector(railKeyTouchDown), for: .touchDown)
+        btn.addTarget(self, action: #selector(railKeyTouchDown(_:)), for: .touchDown)
+        btn.addTarget(self, action: #selector(railKeyTouchCancel(_:)), for: [.touchUpOutside, .touchCancel])
         btn.addTarget(self, action: action, for: .touchUpInside)
         railView.addSubview(btn)
     }
@@ -422,7 +423,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         backToCodeButton.setTitle("Return to Code", for: .normal)
         backToCodeButton.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .medium)
         backToCodeButton.tintColor = pal.typeColor
-        backToCodeButton.addTarget(self, action: #selector(tapBack), for: .touchUpInside)
+        backToCodeButton.accessibilityIdentifier = "revue.decision.returnToCode"
+        backToCodeButton.addTarget(self, action: #selector(tapReturnToCode), for: .touchUpInside)
         decisionCard.addSubview(backToCodeButton)
     }
 
@@ -827,8 +829,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         case .closed:
             if !diveStack.isEmpty {
                 slots = [
-                    ("Diff", "revue.strip.returnDiff", #selector(tapHome)),
-                    ("Back", "revue.strip.back", #selector(tapBack)),
+                    ("Diff", "revue.strip.returnDiff", #selector(tapHome(_:))),
+                    ("Back", "revue.strip.back", #selector(tapBack(_:))),
                     ("Theme", "revue.strip.theme", #selector(tapToggleTheme)),
                 ]
             } else if let cmp = activeComparison {
@@ -881,7 +883,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                     ("Next Ref", "revue.strip.nextRef", #selector(tapNextRef)),
                     ("Go Site", "revue.strip.goRef", #selector(tapGoCurrentRef)),
                     ("Def", "revue.strip.backToDef", #selector(tapShowDefInPane)),
-                    ("Close", "revue.strip.close", #selector(tapBack)),
+                    ("Close", "revue.strip.close", #selector(tapBack(_:))),
                 ]
             } else {
                 if currentPeek?.definition?.inRepo == true {
@@ -895,14 +897,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 if let alt = pick.secondary {
                     slots.append(("or: \(alt.text)", "revue.strip.orChip", #selector(tapOrChip)))
                 }
-                slots.append(("Close", "revue.strip.close", #selector(tapBack)))
+                slots.append(("Close", "revue.strip.close", #selector(tapBack(_:))))
             }
         case .line:
             if let commit = activeDisplayCommit(), !commit.files.isEmpty, !activeCommitSHA().isEmpty {
                 slots.append(("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile)))
             }
             slots.append(("Copy", "revue.strip.copy", #selector(tapCopy)))
-            slots.append(("Close", "revue.strip.close", #selector(tapBack)))
+            slots.append(("Close", "revue.strip.close", #selector(tapBack(_:))))
         }
 
         let pal = ThemePalette.forName(tunables.theme)
@@ -1040,7 +1042,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
         // Special handling for Back / Home / Next while inside a `Go` dive stack or Compare Mode
         if case let .tapRailKey(key, pressMs, _) = event, pressMs <= tunables.restThresholdMs {
-            if key == .back && state.pane == .closed && !diveStack.isEmpty {
+            if key == .back && state.screen == .code && state.pane == .closed && !diveStack.isEmpty {
                 let popped = diveStack.removeLast()
                 rebuildDisplayMap()
                 let restoreY = diveStack.isEmpty ? savedDiffScrollY : popped.savedScrollY
@@ -1247,18 +1249,22 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     // MARK: - Actions
     private func nowMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000.0) }
-    private func railPressMs() -> Int {
-        guard railKeyDownAt > 0 else { return 0 }
-        return max(0, Int((CACurrentMediaTime() - railKeyDownAt) * 1000.0))
+    private func consumeRailPressMs(for sender: UIButton) -> Int {
+        guard let downAt = railKeyDownAt.removeValue(forKey: ObjectIdentifier(sender)) else {
+            return 0
+        }
+        return max(0, Int((CACurrentMediaTime() - downAt) * 1000.0))
     }
 
     @objc private func tapInbox() { onDismissToInbox?() }
-    @objc private func railKeyTouchDown() { railKeyDownAt = CACurrentMediaTime() }
-    @objc private func tapMap() { dispatch(.tapRailKey(.map, pressDurationMs: railPressMs(), nowMs: nowMs())) }
-    @objc private func tapHome() { dispatch(.tapRailKey(.home, pressDurationMs: railPressMs(), nowMs: nowMs())) }
-    @objc private func tapPrev() { dispatch(.tapRailKey(.prev, pressDurationMs: railPressMs(), nowMs: nowMs())) }
-    @objc private func tapBack() { dispatch(.tapRailKey(.back, pressDurationMs: railPressMs(), nowMs: nowMs())) }
-    @objc private func tapNext() { dispatch(.tapRailKey(.next, pressDurationMs: railPressMs(), nowMs: nowMs())) }
+    @objc private func railKeyTouchDown(_ sender: UIButton) { railKeyDownAt[ObjectIdentifier(sender)] = CACurrentMediaTime() }
+    @objc private func railKeyTouchCancel(_ sender: UIButton) { railKeyDownAt.removeValue(forKey: ObjectIdentifier(sender)) }
+    @objc private func tapMap(_ sender: UIButton) { dispatch(.tapRailKey(.map, pressDurationMs: consumeRailPressMs(for: sender), nowMs: nowMs())) }
+    @objc private func tapHome(_ sender: UIButton) { dispatch(.tapRailKey(.home, pressDurationMs: consumeRailPressMs(for: sender), nowMs: nowMs())) }
+    @objc private func tapPrev(_ sender: UIButton) { dispatch(.tapRailKey(.prev, pressDurationMs: consumeRailPressMs(for: sender), nowMs: nowMs())) }
+    @objc private func tapBack(_ sender: UIButton) { dispatch(.tapRailKey(.back, pressDurationMs: consumeRailPressMs(for: sender), nowMs: nowMs())) }
+    @objc private func tapNext(_ sender: UIButton) { dispatch(.tapRailKey(.next, pressDurationMs: consumeRailPressMs(for: sender), nowMs: nowMs())) }
+    @objc private func tapReturnToCode() { dispatch(.tapReturnToCode) }
     @objc private func tapOrChip() { dispatch(.tapOrChip) }
     @objc private func tapUndo() { dispatch(.tapUndoDecision) }
     @objc private func tapDecisionYes() { dispatch(.tapDecisionButton(decision: .yes, nowMs: nowMs())) }
@@ -1599,6 +1605,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         decisionCard.backgroundColor = pal.background
         decisionTitleLabel.textColor = pal.textPrimary
         decisionStatsLabel.textColor = pal.textMuted
+        backToCodeButton.tintColor = pal.typeColor
         pushCard.backgroundColor = pal.background
         pushTitleLabel.textColor = pal.textPrimary
         for btn in [mapButton, homeButton, prevButton, backButton] {
