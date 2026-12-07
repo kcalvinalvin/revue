@@ -24,6 +24,16 @@ public struct Commit: Codable, Equatable, Sendable {
     public let author: String
     public let authoredAt: String
     public let files: [DiffFile]
+
+    public init(sha: String, shortSha: String, subject: String, body: String, author: String, authoredAt: String, files: [DiffFile]) {
+        self.sha = sha
+        self.shortSha = shortSha
+        self.subject = subject
+        self.body = body
+        self.author = author
+        self.authoredAt = authoredAt
+        self.files = files
+    }
 }
 
 public struct DiffFile: Codable, Equatable, Sendable {
@@ -35,6 +45,17 @@ public struct DiffFile: Codable, Equatable, Sendable {
     public let added: Int
     public let deleted: Int
     public let hunks: [DiffHunk]
+
+    public init(path: String, oldPath: String?, change: String, language: String, notes: [String]?, added: Int, deleted: Int, hunks: [DiffHunk]) {
+        self.path = path
+        self.oldPath = oldPath
+        self.change = change
+        self.language = language
+        self.notes = notes
+        self.added = added
+        self.deleted = deleted
+        self.hunks = hunks
+    }
 }
 
 public struct DiffHunk: Codable, Equatable, Sendable {
@@ -44,6 +65,15 @@ public struct DiffHunk: Codable, Equatable, Sendable {
     public let newCount: Int
     public let section: String?
     public let lines: [DiffLine]
+
+    public init(oldStart: Int, oldCount: Int, newStart: Int, newCount: Int, section: String?, lines: [DiffLine]) {
+        self.oldStart = oldStart
+        self.oldCount = oldCount
+        self.newStart = newStart
+        self.newCount = newCount
+        self.section = section
+        self.lines = lines
+    }
 }
 
 public struct DiffLine: Codable, Equatable, Sendable {
@@ -52,6 +82,14 @@ public struct DiffLine: Codable, Equatable, Sendable {
     public let newNo: Int?
     public let text: String
     public let spans: [SyntaxSpan]?
+
+    public init(kind: String, oldNo: Int?, newNo: Int?, text: String, spans: [SyntaxSpan]?) {
+        self.kind = kind
+        self.oldNo = oldNo
+        self.newNo = newNo
+        self.text = text
+        self.spans = spans
+    }
 }
 
 public struct SyntaxSpan: Codable, Equatable, Sendable {
@@ -59,6 +97,13 @@ public struct SyntaxSpan: Codable, Equatable, Sendable {
     public let end: Int
     public let kind: String
     public let answerable: Bool?
+
+    public init(start: Int, end: Int, kind: String, answerable: Bool?) {
+        self.start = start
+        self.end = end
+        self.kind = kind
+        self.answerable = answerable
+    }
 
     public var isAnswerable: Bool { answerable ?? false }
 }
@@ -139,6 +184,13 @@ public struct FileContent: Codable, Equatable, Sendable {
     public let sha: String
     public let language: String
     public let lines: [DiffLine]
+
+    public init(path: String, sha: String, language: String, lines: [DiffLine]) {
+        self.path = path
+        self.sha = sha
+        self.language = language
+        self.lines = lines
+    }
 }
 
 public struct DefinitionTarget: Codable, Equatable, Sendable {
@@ -149,6 +201,16 @@ public struct DefinitionTarget: Codable, Equatable, Sendable {
     public let character: Int
     public let snippetStartLine: Int
     public let snippetLines: [String]?
+
+    public init(path: String, absolutePath: String?, inRepo: Bool, line: Int, character: Int, snippetStartLine: Int, snippetLines: [String]?) {
+        self.path = path
+        self.absolutePath = absolutePath
+        self.inRepo = inRepo
+        self.line = line
+        self.character = character
+        self.snippetStartLine = snippetStartLine
+        self.snippetLines = snippetLines
+    }
 }
 
 public struct PeekResponse: Codable, Equatable, Sendable {
@@ -158,6 +220,15 @@ public struct PeekResponse: Codable, Equatable, Sendable {
     public let hover: String?
     public let definition: DefinitionTarget?
     public let latencyMs: Int64
+
+    public init(found: Bool, source: String, language: String, hover: String?, definition: DefinitionTarget?, latencyMs: Int64) {
+        self.found = found
+        self.source = source
+        self.language = language
+        self.hover = hover
+        self.definition = definition
+        self.latencyMs = latencyMs
+    }
 }
 
 public struct ReferenceSite: Codable, Equatable, Sendable {
@@ -167,6 +238,15 @@ public struct ReferenceSite: Codable, Equatable, Sendable {
     public let character: Int
     public let snippetStartLine: Int
     public let snippetLines: [String]?
+
+    public init(path: String, inChange: Bool, line: Int, character: Int, snippetStartLine: Int, snippetLines: [String]?) {
+        self.path = path
+        self.inChange = inChange
+        self.line = line
+        self.character = character
+        self.snippetStartLine = snippetStartLine
+        self.snippetLines = snippetLines
+    }
 }
 
 public struct ReferencesResponse: Codable, Equatable, Sendable {
@@ -174,6 +254,13 @@ public struct ReferencesResponse: Codable, Equatable, Sendable {
     public let count: Int
     public let sites: [ReferenceSite]?
     public let latencyMs: Int64
+
+    public init(source: String, count: Int, sites: [ReferenceSite]?, latencyMs: Int64) {
+        self.source = source
+        self.count = count
+        self.sites = sites
+        self.latencyMs = latencyMs
+    }
 }
 
 public enum RailSide: String, Codable, Equatable, Sendable {
