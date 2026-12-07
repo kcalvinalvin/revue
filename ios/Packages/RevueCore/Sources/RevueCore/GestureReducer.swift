@@ -104,6 +104,7 @@ public enum ReducerEvent: Equatable, Sendable {
     case loupeMove(point: Point2D)
     case loupeEnd(point: Point2D)
     case pinchFontSize(deltaSteps: Int)
+    case setFontSize(pt: Int)
     case scrollCode(offsetY: Double)
     case tapDecisionButton(decision: CommitDecision, nowMs: Int64)
     case tapUndoDecision
@@ -225,6 +226,16 @@ public enum GestureReducer {
             let next = max(tunables.minFontSizePt, min(tunables.maxFontSizePt, state.fontSizePt + deltaSteps))
             if next != state.fontSizePt {
                 state.fontSizePt = next
+                state.pane = .closed
+                return .fontSizeChanged(next)
+            }
+            return .none
+
+        case let .setFontSize(pt):
+            let next = max(tunables.minFontSizePt, min(tunables.maxFontSizePt, pt))
+            if next != state.fontSizePt {
+                state.fontSizePt = next
+                state.pane = .closed
                 return .fontSizeChanged(next)
             }
             return .none

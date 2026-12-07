@@ -245,6 +245,99 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertTrue(row25.tokens.contains(where: { $0.text == "Fn25" && $0.answerable }))
     }
 
+    func testReaderPreferencesOverrideAndLegacyServerBounds() throws {
+        // Default preferences inherit base/server font size
+        var server = Tunables.default
+        server.fontSizePt = 14
+        server.minFontSizePt = 12
+        server.maxFontSizePt = 20
+
+        let inherited = ReaderPreferences.default.applying(to: server)
+        XCTAssertEqual(inherited.fontSizePt, 14)
+        XCTAssertEqual(inherited.minFontSizePt, ReaderPreferences.supportedMinFontSizePt)
+        XCTAssertEqual(inherited.maxFontSizePt, ReaderPreferences.supportedMaxFontSizePt)
+
+        // Saved default wins over server tunables and is not clamped up by legacy 12pt server min
+        let prefs = ReaderPreferences(defaultFontSizePt: 10, autoSaveFontSize: true)
+        let merged = prefs.applying(to: server)
+        XCTAssertEqual(merged.fontSizePt, 10)
+        XCTAssertEqual(merged.minFontSizePt, 8)
+        XCTAssertEqual(merged.maxFontSizePt, 24)
+
+        // Out-of-range values clamp cleanly
+        let clampedLow = ReaderPreferences(defaultFontSizePt: 2, autoSaveFontSize: false)
+        XCTAssertEqual(clampedLow.defaultFontSizePt, ReaderPreferences.supportedMinFontSizePt)
+        let clampedHigh = ReaderPreferences(defaultFontSizePt: 99, autoSaveFontSize: false)
+        XCTAssertEqual(clampedHigh.defaultFontSizePt, ReaderPreferences.supportedMaxFontSizePt)
+
+        // Codable round-trip
+        let data = try JSONEncoder().encode(prefs)
+        let decoded = try JSONDecoder().decode(ReaderPreferences.self, from: data)
+        XCTAssertEqual(decoded, prefs)
+    }
+
+    func testSetFontSizeAndReadingLineAnchorPreservation() throws {
+        let fixture = try loadBTCDFixture()
+        let prefs = ReaderPreferences(defaultFontSizePt: 11, autoSaveFontSize: true)
+        let t = prefs.applying(to: .default)
+        let layout = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: t)
+        let map11 = DisplayMap.build(
+            commit: fixture.commits[0],
+            metrics: GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: t.fontSizePt, tabWidth: t.tabWidth)
+        )
+
+        var state = ReviewState(commitCount: fixture.commits.count, tunables: t)
+        XCTAssertEqual(state.fontSizePt, 11)
+
+        // Open a line pane, then change font size -> closes stale pane and emits fontSizeChanged
+        state.pane = .line(rowIndex: 2, lineNo: 10)
+        let eff = GestureReducer.reduce(state: &state, event: .setFontSize(pt: 9), map: map11, layout: layout, tunables: t)
+        XCTAssertEqual(eff, .fontSizeChanged(9))
+        XCTAssertEqual(state.fontSizePt, 9)
+        XCTAssertEqual(state.pane, .closed)
+
+        // Repeated same size is a no-op
+        let noop = GestureReducer.reduce(state: &state, event: .setFontSize(pt: 9), map: map11, layout: layout, tunables: t)
+        XCTAssertEqual(noop, .none)
+
+        // Clamped below minFontSizePt
+        let lowEff = GestureReducer.reduce(state: &state, event: .setFontSize(pt: 1), map: map11, layout: layout, tunables: t)
+        XCTAssertEqual(lowEff, .fontSizeChanged(8))
+        XCTAssertEqual(state.fontSizePt, 8)
+
+        // Reading-line anchor keeps logical code line pinned when resizing from 15pt to 10pt
+        let map15 = DisplayMap.build(
+            commit: fixture.commits[0],
+            metrics: GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: 15, tabWidth: t.tabWidth)
+        )
+        let map10 = DisplayMap.build(
+            commit: fixture.commits[0],
+            metrics: GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: 10, tabWidth: t.tabWidth)
+        )
+        // Top stays at 0
+        let topAnchor = try XCTUnwrap(map15.readingLineAnchor(scrollY: 0, readingLineY: layout.readingLineY))
+        XCTAssertEqual(map10.scrollY(forAnchor: topAnchor, readingLineY: layout.readingLineY, viewportHeight: layout.codeRect.height), 0, accuracy: 0.01)
+
+        // Mid-diff code line stays anchored near readingLineY
+        if let midRow = map15.rows.dropFirst(map15.rows.count / 2).first(where: {
+            if case .code = $0.kind { return !$0.isWrappedContinuation }
+            return false
+        }) {
+            let startScrollY = max(2.0, map15.rowTopY(midRow.index) - layout.readingLineY)
+            let anchor = try XCTUnwrap(map15.readingLineAnchor(scrollY: startScrollY, readingLineY: layout.readingLineY))
+            let newScrollY = map10.scrollY(forAnchor: anchor, readingLineY: layout.readingLineY, viewportHeight: layout.codeRect.height)
+            let landedIdx = try XCTUnwrap(map10.rowIndex(atY: newScrollY + layout.readingLineY))
+            if newScrollY > 0 && newScrollY < max(0, map10.totalHeightPt - layout.codeRect.height) - 1 {
+                XCTAssertEqual(map10.rows[landedIdx].kind, anchor.kind)
+            }
+        }
+
+        // Measured cell width override updates columns accurately
+        let measured = GridMetrics(codeWidthPt: 640, fontSizePt: 15, tabWidth: 4, narrowFont: true, measuredCellWidthPt: 9.0)
+        XCTAssertEqual(measured.cellWidthPt, 9.0, accuracy: 0.001)
+        XCTAssertEqual(measured.columns, 71)
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -254,5 +347,7 @@ final class RevueCoreTests: XCTestCase {
         ("testDecisionArmingDelayAndTwoTapPushConfirm", testDecisionArmingDelayAndTwoTapPushConfirm),
         ("testPickSpeedBenchmarkOnBTCDFixture", testPickSpeedBenchmarkOnBTCDFixture),
         ("testWholeFileDisplayMapAndLineLookup", testWholeFileDisplayMapAndLineLookup),
+        ("testReaderPreferencesOverrideAndLegacyServerBounds", testReaderPreferencesOverrideAndLegacyServerBounds),
+        ("testSetFontSizeAndReadingLineAnchorPreservation", testSetFontSizeAndReadingLineAnchorPreservation),
     ]
 }

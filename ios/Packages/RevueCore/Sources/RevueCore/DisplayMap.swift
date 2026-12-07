@@ -70,11 +70,21 @@ public struct GridMetrics: Equatable, Sendable {
     public let fontSizePt: Double
     public let tabWidth: Int
 
-    public init(codeWidthPt: Double, fontSizePt: Int, tabWidth: Int, narrowFont: Bool = true) {
+    public init(
+        codeWidthPt: Double,
+        fontSizePt: Int,
+        tabWidth: Int,
+        narrowFont: Bool = true,
+        measuredCellWidthPt: Double? = nil
+    ) {
         self.fontSizePt = Double(fontSizePt)
-        // Iosevka Fixed is half an em wide; standard monospace is ~0.6 em.
-        let ratio = narrowFont ? 0.5 : 0.6
-        self.cellWidthPt = max(1.0, (Double(fontSizePt) * ratio * 2.0).rounded() / 2.0)
+        if let measured = measuredCellWidthPt, measured > 0 {
+            self.cellWidthPt = max(1.0, measured)
+        } else {
+            // Iosevka Fixed is half an em wide; standard monospace is ~0.6 em.
+            let ratio = narrowFont ? 0.5 : 0.6
+            self.cellWidthPt = max(1.0, (Double(fontSizePt) * ratio * 2.0).rounded() / 2.0)
+        }
         self.rowHeightPt = (Double(fontSizePt) * 1.46).rounded()
         self.columns = max(20, Int(floor(codeWidthPt / self.cellWidthPt)))
         self.tabWidth = max(1, tabWidth)
@@ -281,6 +291,82 @@ public struct DisplayMap: Sendable {
             }
         }
         return nil
+    }
+
+    /// Captures the logical line sitting at the reading line so a font-size relayout keeps it pinned.
+    public func readingLineAnchor(scrollY: Double, readingLineY: Double) -> ReadingLineAnchor? {
+        guard !rows.isEmpty else { return nil }
+        if scrollY <= 1.0 {
+            return ReadingLineAnchor(kind: rows[0].kind, commitBodyOccurrence: 0, atTop: true, fallbackProgress: 0)
+        }
+        let probeY = max(0, scrollY + readingLineY)
+        guard let idx = rowIndex(atY: probeY) else { return nil }
+        let row = rows[idx]
+        let bodyOccurrence: Int
+        if row.kind == .commitBody {
+            bodyOccurrence = rows[0..<idx].reduce(into: 0) { count, item in
+                if item.kind == .commitBody { count += 1 }
+            }
+        } else {
+            bodyOccurrence = 0
+        }
+        let progress = totalHeightPt > 0 ? max(0, min(1, probeY / totalHeightPt)) : 0
+        return ReadingLineAnchor(
+            kind: row.kind,
+            commitBodyOccurrence: bodyOccurrence,
+            atTop: false,
+            fallbackProgress: progress
+        )
+    }
+
+    /// Restores the scroll offset that places a previously captured reading-line anchor back at `readingLineY`.
+    public func scrollY(forAnchor anchor: ReadingLineAnchor, readingLineY: Double, viewportHeight: Double) -> Double {
+        guard !rows.isEmpty else { return 0 }
+        let maxScroll = max(0, totalHeightPt - viewportHeight)
+        if anchor.atTop {
+            return 0
+        }
+
+        let matchedIndex: Int?
+        if anchor.kind == .commitBody {
+            var seen = 0
+            var found: Int?
+            var lastBody: Int?
+            for row in rows where row.kind == .commitBody {
+                lastBody = row.index
+                if seen == anchor.commitBodyOccurrence {
+                    found = row.index
+                    break
+                }
+                seen += 1
+            }
+            matchedIndex = found ?? lastBody
+        } else {
+            matchedIndex = rows.firstIndex(where: { $0.kind == anchor.kind })
+        }
+
+        let targetAnchorY: Double
+        if let idx = matchedIndex {
+            targetAnchorY = rowTopY(idx)
+        } else {
+            targetAnchorY = anchor.fallbackProgress * totalHeightPt
+        }
+        return max(0, min(maxScroll, targetAnchorY - readingLineY))
+    }
+}
+
+/// Identifies the logical row sitting at the reading line across DisplayMap rebuilds.
+public struct ReadingLineAnchor: Equatable, Sendable {
+    public let kind: RowKind
+    public let commitBodyOccurrence: Int
+    public let atTop: Bool
+    public let fallbackProgress: Double
+
+    public init(kind: RowKind, commitBodyOccurrence: Int = 0, atTop: Bool = false, fallbackProgress: Double = 0) {
+        self.kind = kind
+        self.commitBodyOccurrence = commitBodyOccurrence
+        self.atTop = atTop
+        self.fallbackProgress = fallbackProgress
     }
 }
 

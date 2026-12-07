@@ -11,6 +11,8 @@ import UIKit
 struct Stage1DiagnosticsView: View {
     let fixture: ReviewFixture?
     let tunables: Tunables
+    let activeFontSizePt: Int
+    let savedDefaultFontSizePt: Int?
     let sceneBounds: CGRect
     let safeAreaInsets: UIEdgeInsets
     let displayScale: CGFloat
@@ -34,7 +36,8 @@ struct Stage1DiagnosticsView: View {
                     Text(String(format: "Bounds: %.0f × %.0f pt @ %.0fx", sceneBounds.width, sceneBounds.height, displayScale))
                     Text(String(format: "Safe area: top=%.0f bottom=%.0f left=%.0f right=%.0f",
                                 safeAreaInsets.top, safeAreaInsets.bottom, safeAreaInsets.left, safeAreaInsets.right))
-                    Text("Rail side: \(tunables.railSide.rawValue) • Font: \(tunables.fontFamily) \(tunables.fontSizePt)pt")
+                    let savedNote = savedDefaultFontSizePt.map { " (saved default: \($0)pt)" } ?? " (server default)"
+                    Text("Rail side: \(tunables.railSide.rawValue) • Font: \(tunables.fontFamily) \(activeFontSizePt)pt\(savedNote)")
                 }
 
                 Section("A5a — On-Device Pick Speed (5,000 picks on btcd)") {
@@ -102,7 +105,14 @@ struct Stage1DiagnosticsView: View {
 
         isRunning = true
         let layout = LayoutMetrics.compute(sceneWidth: Double(sceneBounds.width), sceneHeight: Double(sceneBounds.height), tunables: tunables)
-        let metrics = GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: tunables.fontSizePt, tabWidth: tunables.tabWidth)
+        let measured = CodeCanvasView.measuredCellWidth(fontName: tunables.fontFamily, size: CGFloat(activeFontSizePt))
+        let metrics = GridMetrics(
+            codeWidthPt: layout.codeRect.width,
+            fontSizePt: activeFontSizePt,
+            tabWidth: tunables.tabWidth,
+            narrowFont: tunables.fontFamily.lowercased().contains("iosevka"),
+            measuredCellWidthPt: measured
+        )
         let map = DisplayMap.build(commit: largest, metrics: metrics)
 
         let totalH = max(1.0, map.totalHeightPt)
@@ -136,7 +146,8 @@ struct Stage1DiagnosticsView: View {
             let (data, _) = try await URLSession.shared.data(from: url)
             let decoded = try JSONDecoder().decode(Tunables.self, from: data)
             onApplyTunables(decoded)
-            a3Result = "Applied tunables v\(decoded.version) (rail=\(decoded.railSide.rawValue), font=\(decoded.fontSizePt)pt)"
+            let effectivePt = savedDefaultFontSizePt ?? decoded.fontSizePt
+            a3Result = "Applied tunables v\(decoded.version) (rail=\(decoded.railSide.rawValue), server font=\(decoded.fontSizePt)pt, active=\(effectivePt)pt)"
         } catch {
             a3Result = "Tunables error: \(error.localizedDescription)"
         }

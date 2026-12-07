@@ -25,10 +25,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     private var liveReviewID: String?
     private var liveDetail: ReviewDetail?
     private var fixture: ReviewFixture?
-    private var tunables: Tunables = .default
-    private var state: ReviewState = ReviewState(commitCount: 1)
+    private var preferences: ReaderPreferences
+    private var serverTunables: Tunables = .default
+    private var tunables: Tunables
+    private var state: ReviewState
     private var displayMap: DisplayMap?
-    private var layoutMetrics: LayoutMetrics = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: .default)
+    private var layoutMetrics: LayoutMetrics
 
     // Stage 2 navigation & live LSP state
     private var diveStack: [DiveFrame] = []
@@ -44,6 +46,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     private let topBar = UIView()
     private let inboxButton = UIButton(type: .system)
     private let scopeLabel = UILabel()
+    private let textSizeButton = UIButton(type: .system)
     private let diagButton = UIButton(type: .system)
 
     private let railView = UIView()
@@ -87,16 +90,28 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     private var railKeyDownAt: CFTimeInterval = 0
 
     init(target: SelectedReviewTarget = .bundledBTCD, serverURL: String? = nil, onDismissToInbox: (() -> Void)? = nil) {
+        let loadedPreferences = ReaderPreferencesStore.load()
+        let initialTunables = loadedPreferences.applying(to: .default)
         self.target = target
         self.api = RevueAPIClient(baseURLString: serverURL)
         self.onDismissToInbox = onDismissToInbox
+        self.preferences = loadedPreferences
+        self.tunables = initialTunables
+        self.state = ReviewState(commitCount: 1, tunables: initialTunables)
+        self.layoutMetrics = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: initialTunables)
         super.init(nibName: nil, bundle: nil)
     }
 
     required init?(coder: NSCoder) {
+        let loadedPreferences = ReaderPreferencesStore.load()
+        let initialTunables = loadedPreferences.applying(to: .default)
         self.target = .bundledBTCD
         self.api = RevueAPIClient()
         self.onDismissToInbox = nil
+        self.preferences = loadedPreferences
+        self.tunables = initialTunables
+        self.state = ReviewState(commitCount: 1, tunables: initialTunables)
+        self.layoutMetrics = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: initialTunables)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -139,9 +154,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     private func loadLiveReview(id: String) async {
         defer { loadingOverlay.stopAnimating() }
-        // Also pull live tunables if reachable
+        // Also pull live tunables if reachable, preserving saved local text size preferences
         if let remoteTunables = try? await api.fetchTunables() {
-            tunables = remoteTunables
+            serverTunables = remoteTunables
+            preferences = ReaderPreferencesStore.load()
+            tunables = preferences.applying(to: remoteTunables)
             applyThemeToChrome()
         }
         do {
@@ -209,6 +226,13 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         scopeLabel.lineBreakMode = .byTruncatingMiddle
         scopeLabel.accessibilityIdentifier = "revue.scopeLabel"
         topBar.addSubview(scopeLabel)
+
+        textSizeButton.setTitle("\(state.fontSizePt)pt", for: .normal)
+        textSizeButton.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
+        textSizeButton.tintColor = pal.textMuted
+        textSizeButton.accessibilityIdentifier = "revue.textSizeButton"
+        textSizeButton.addTarget(self, action: #selector(openTextSizePopover), for: .touchUpInside)
+        topBar.addSubview(textSizeButton)
 
         diagButton.setTitle("Lab", for: .normal)
         diagButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
@@ -398,10 +422,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         let mainW = CGFloat(m.sceneWidth - m.railRect.width - tunables.edgeInsetPt)
         topBar.frame = CGRect(x: mainX, y: 0, width: mainW, height: topChromeH)
         let inboxW: CGFloat = (onDismissToInbox != nil) ? 56 : 0
-        let diagW: CGFloat = 52
+        let diagW: CGFloat = 46
+        let textSizeW: CGFloat = 60
         inboxButton.frame = CGRect(x: 6, y: CGFloat(m.statusHeight), width: inboxW, height: CGFloat(m.scopeHeight))
         inboxButton.isHidden = (onDismissToInbox == nil)
-        scopeLabel.frame = CGRect(x: inboxW + 10, y: CGFloat(m.statusHeight), width: max(80, mainW - inboxW - diagW - 18), height: CGFloat(m.scopeHeight))
+        scopeLabel.frame = CGRect(x: inboxW + 10, y: CGFloat(m.statusHeight), width: max(80, mainW - inboxW - textSizeW - diagW - 22), height: CGFloat(m.scopeHeight))
+        textSizeButton.frame = CGRect(x: mainW - diagW - textSizeW - 10, y: CGFloat(m.statusHeight), width: textSizeW, height: CGFloat(m.scopeHeight))
         diagButton.frame = CGRect(x: mainW - diagW - 6, y: CGFloat(m.statusHeight), width: diagW, height: CGFloat(m.scopeHeight))
 
         codeCanvas.frame = CGRect(
@@ -459,11 +485,16 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     private func currentMetrics() -> GridMetrics {
         let narrow = tunables.fontFamily.lowercased().contains("iosevka")
+        let measured = CodeCanvasView.measuredCellWidth(
+            fontName: tunables.fontFamily,
+            size: CGFloat(state.fontSizePt)
+        )
         return GridMetrics(
             codeWidthPt: layoutMetrics.codeRect.width,
             fontSizePt: state.fontSizePt,
             tabWidth: tunables.tabWidth,
-            narrowFont: narrow
+            narrowFont: narrow,
+            measuredCellWidthPt: measured
         )
     }
 
@@ -494,6 +525,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             }
             scopeLabel.text = "commit \(state.commitIndex + 1)/\(fixture.commits.count)\(decisionMark) • \(commit.shortSha) • \(commit.subject)"
         }
+        updateTextSizeButtonAppearance()
 
         // Next button label
         let maxScroll = max(0, map.totalHeightPt - layoutMetrics.codeRect.height)
@@ -808,6 +840,13 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         guard let map = displayMap else { return }
         let prevCommit = state.commitIndex
         let prevPane = state.pane
+        let oldScrollY = Double(codeCanvas.contentOffset.y)
+        let isPinchEvent: Bool
+        if case .pinchFontSize = event {
+            isPinchEvent = true
+        } else {
+            isPinchEvent = false
+        }
 
         // Special handling for Back / Home while inside a `Go` dive stack
         if case let .tapRailKey(key, pressMs, _) = event, pressMs <= tunables.restThresholdMs {
@@ -863,8 +902,30 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             break
         case let .scrollToY(y):
             codeCanvas.setContentOffset(CGPoint(x: 0, y: CGFloat(y)), animated: false)
-        case .fontSizeChanged:
+        case let .fontSizeChanged(newSize):
+            let anchor = map.readingLineAnchor(scrollY: oldScrollY, readingLineY: layoutMetrics.readingLineY)
             rebuildDisplayMap()
+            let restoredY: Double?
+            if let newMap = displayMap, let anchor {
+                let y = newMap.scrollY(
+                    forAnchor: anchor,
+                    readingLineY: layoutMetrics.readingLineY,
+                    viewportHeight: layoutMetrics.codeRect.height
+                )
+                state.scrollY = y
+                restoredY = y
+            } else {
+                restoredY = nil
+            }
+            if isPinchEvent && preferences.autoSaveFontSize {
+                saveDefaultFontSizePreference(newSize)
+            }
+            refreshAllUI()
+            if let restoredY {
+                codeCanvas.setContentOffset(CGPoint(x: 0, y: CGFloat(restoredY)), animated: false)
+                codeCanvas.updateReadingLine(y: CGFloat(layoutMetrics.readingLineY))
+            }
+            return
         case let .decisionRecorded(idx, dec):
             persistDecision(commitIndex: idx, decision: dec.rawValue)
         case let .decisionUndone(idx):
@@ -1103,6 +1164,63 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             btn.setTitleColor(pal.textPrimary, for: .normal)
         }
         nextButton.setTitleColor(pal.textPrimary, for: .normal)
+        updateTextSizeButtonAppearance()
+    }
+
+    private func updateTextSizeButtonAppearance() {
+        let pal = ThemePalette.forName(tunables.theme)
+        let effectiveDefault = preferences.effectiveFontSize(for: serverTunables)
+        let isUnsaved = (state.fontSizePt != effectiveDefault)
+        textSizeButton.setTitle(isUnsaved ? "\(state.fontSizePt)pt*" : "\(state.fontSizePt)pt", for: .normal)
+        textSizeButton.tintColor = isUnsaved ? pal.typeColor : pal.textMuted
+    }
+
+    private func saveDefaultFontSizePreference(_ savedPt: Int?) {
+        preferences.defaultFontSizePt = savedPt.map {
+            ReaderPreferences.clampFontSize($0, min: tunables.minFontSizePt, max: tunables.maxFontSizePt)
+        }
+        ReaderPreferencesStore.save(preferences)
+        var updated = tunables
+        updated.fontSizePt = serverTunables.fontSizePt
+        tunables = preferences.applying(to: updated)
+    }
+
+    @objc private func openTextSizePopover() {
+        let popoverView = TextSizePopoverView(
+            currentFontSizePt: state.fontSizePt,
+            savedDefaultFontSizePt: preferences.defaultFontSizePt,
+            autoSaveFontSize: preferences.autoSaveFontSize,
+            columnsEstimate: displayMap?.metrics.columns ?? currentMetrics().columns,
+            minFontSizePt: tunables.minFontSizePt,
+            maxFontSizePt: tunables.maxFontSizePt,
+            serverDefaultFontSizePt: serverTunables.fontSizePt,
+            onPreviewFontSize: { [weak self] targetPt in
+                guard let self else { return 0 }
+                self.dispatch(.setFontSize(pt: targetPt))
+                return self.displayMap?.metrics.columns ?? self.currentMetrics().columns
+            },
+            onSaveDefaultFontSize: { [weak self] savedPt in
+                guard let self else { return }
+                self.saveDefaultFontSizePreference(savedPt)
+                self.refreshAllUI()
+            },
+            onSetAutoSave: { [weak self] enabled in
+                guard let self else { return }
+                self.preferences.autoSaveFontSize = enabled
+                ReaderPreferencesStore.save(self.preferences)
+                self.refreshAllUI()
+            }
+        )
+        let host = UIHostingController(rootView: popoverView)
+        host.overrideUserInterfaceStyle = (tunables.theme.lowercased() == "light") ? .light : .dark
+        host.modalPresentationStyle = .popover
+        host.preferredContentSize = CGSize(width: 330, height: 390)
+        if let pop = host.popoverPresentationController {
+            pop.sourceView = textSizeButton
+            pop.sourceRect = textSizeButton.bounds
+            pop.permittedArrowDirections = .up
+        }
+        present(host, animated: true)
     }
 
     private func openCommitPicker() {
@@ -1131,6 +1249,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         let diag = Stage1DiagnosticsView(
             fixture: fixture,
             tunables: tunables,
+            activeFontSizePt: state.fontSizePt,
+            savedDefaultFontSizePt: preferences.defaultFontSizePt,
             sceneBounds: view.bounds,
             safeAreaInsets: view.safeAreaInsets,
             displayScale: traitCollection.displayScale,
@@ -1138,8 +1258,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             edgeTouchLog: edgeTouchLog,
             onApplyTunables: { [weak self] updated in
                 guard let self else { return }
-                self.tunables = updated
-                self.state.fontSizePt = updated.fontSizePt
+                self.serverTunables = updated
+                let effective = self.preferences.applying(to: updated)
+                self.tunables = effective
+                self.state.fontSizePt = effective.fontSizePt
                 self.applyThemeToChrome()
                 self.view.setNeedsLayout()
                 self.rebuildDisplayMap()

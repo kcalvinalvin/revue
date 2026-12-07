@@ -254,6 +254,10 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         let t0 = CACurrentMediaTime()
         let prevCommit = displayMap?.commitSHA
         let prevFontSize = displayMap?.metrics.fontSizePt
+        let prevFontFamily = self.tunables.fontFamily
+        let prevTheme = self.tunables.theme
+        let prevCellWidth = displayMap?.metrics.cellWidthPt
+        let prevGutterWidth = self.gutterWidth
 
         self.displayMap = map
         self.tunables = tunables
@@ -262,9 +266,17 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         self.backgroundColor = palette.background
         self.readingLineLayer.backgroundColor = palette.readingLineColor.cgColor
 
-        if prevFontSize != map.metrics.fontSizePt {
-            self.ctFont = Self.resolveFont(name: tunables.fontFamily, size: CGFloat(map.metrics.fontSizePt))
-            self.ctGutterFont = Self.resolveFont(name: tunables.fontFamily, size: max(10, CGFloat(map.metrics.fontSizePt) - 4))
+        let fontChanged = prevFontSize != map.metrics.fontSizePt || prevFontFamily != tunables.fontFamily
+        let themeChanged = prevTheme != tunables.theme
+        if fontChanged {
+            let codeSize = CGFloat(map.metrics.fontSizePt)
+            self.ctFont = Self.resolveFont(name: tunables.fontFamily, size: codeSize)
+            self.ctGutterFont = Self.resolveFont(name: tunables.fontFamily, size: Self.gutterFontSize(forCodeSize: codeSize))
+        }
+        if themeChanged {
+            loupeView.layer.borderColor = palette.pickHighlightStroke.cgColor
+            loupeView.backgroundColor = palette.paneBackground
+            loupeView.textColor = palette.textPrimary
         }
 
         let newPickedID = pickedToken?.id
@@ -282,7 +294,11 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         readingLineLayer.frame = CGRect(x: gutterWidth, y: contentOffset.y + readingLineY, width: max(0, bounds.width - gutterWidth), height: 1.5)
         CATransaction.commit()
 
-        if prevCommit != map.commitSHA || prevFontSize != map.metrics.fontSizePt {
+        if prevCommit != map.commitSHA
+            || fontChanged
+            || themeChanged
+            || prevCellWidth != map.metrics.cellWidthPt
+            || prevGutterWidth != gutterWidth {
             clearAllRowLayers()
         } else if highlightChanged {
             for (_, layer) in activeLayers {
@@ -453,7 +469,11 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         }
     }
 
-    private nonisolated static func resolveFont(name: String, size: CGFloat) -> CTFont {
+    nonisolated static func gutterFontSize(forCodeSize codeSize: CGFloat) -> CGFloat {
+        max(7, min(14, min(codeSize - 1, (codeSize * 0.73).rounded())))
+    }
+
+    nonisolated static func resolveFont(name: String, size: CGFloat) -> CTFont {
         let desc = CTFontDescriptorCreateWithNameAndSize(name as CFString, size)
         let candidate = CTFontCreateWithFontDescriptor(desc, size, nil)
         let family = CTFontCopyFamilyName(candidate) as String
@@ -463,5 +483,18 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         }
         return CTFontCreateUIFontForLanguage(.userFixedPitch, size, nil)
             ?? CTFontCreateWithName("Menlo" as CFString, size, nil)
+    }
+
+    nonisolated static func measuredCellWidth(fontName: String, size: CGFloat) -> Double {
+        let font = resolveFont(name: fontName, size: size)
+        let sample = NSAttributedString(string: "0000000000", attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+        ])
+        let line = CTLineCreateWithAttributedString(sample)
+        let width = CTLineGetTypographicBounds(line, nil, nil, nil)
+        if width > 0 {
+            return width / 10.0
+        }
+        return Double(size) * 0.6
     }
 }

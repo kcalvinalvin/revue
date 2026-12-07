@@ -1,5 +1,7 @@
+import CoreText
 import RevueCore
 import SwiftUI
+import UIKit
 
 enum SelectedReviewTarget: Identifiable, Sendable {
     case live(ReviewSummary)
@@ -19,7 +21,16 @@ struct InboxView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var activeTarget: SelectedReviewTarget?
-    @State private var showServerConfig = false
+    @State private var showSettings = false
+
+    @State private var draftServerURL: String = ""
+    @State private var draftFontSizePt: Int = Tunables.default.fontSizePt
+    @State private var draftSliderValue: Double = Double(Tunables.default.fontSizePt)
+    @State private var draftHasExplicitFontSize: Bool = false
+    @State private var draftAutoSaveFontSize: Bool = true
+    @State private var savedDefaultFontSizePt: Int? = ReaderPreferencesStore.load().defaultFontSizePt
+
+    private static let fontSizePresets = [10, 11, 12, 13, 15]
 
     var body: some View {
         NavigationStack {
@@ -120,7 +131,14 @@ struct InboxView: View {
             .navigationTitle("Revue")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Server") { showServerConfig = true }
+                    Button {
+                        loadSettingsDraft()
+                        showSettings = true
+                    } label: {
+                        Label(settingsToolbarLabel, systemImage: "gearshape")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .accessibilityIdentifier("revue.inbox.settingsButton")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -134,29 +152,117 @@ struct InboxView: View {
                 await refreshInbox()
             }
             .task {
+                savedDefaultFontSizePt = ReaderPreferencesStore.load().defaultFontSizePt
                 await refreshInbox()
             }
-            .sheet(isPresented: $showServerConfig) {
+            .sheet(isPresented: $showSettings) {
                 NavigationStack {
                     Form {
+                        Section {
+                            Stepper {
+                                HStack {
+                                    Text("Code Text Size")
+                                    Spacer()
+                                    Text("\(draftFontSizePt) pt")
+                                        .font(.system(.body, design: .monospaced).weight(.semibold))
+                                        .foregroundStyle(.cyan)
+                                    if !draftHasExplicitFontSize {
+                                        Text("(default)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            } onIncrement: {
+                                if draftFontSizePt < ReaderPreferences.supportedMaxFontSizePt {
+                                    setDraftFontSize(draftFontSizePt + 1, explicit: true)
+                                }
+                            } onDecrement: {
+                                if draftFontSizePt > ReaderPreferences.supportedMinFontSizePt {
+                                    setDraftFontSize(draftFontSizePt - 1, explicit: true)
+                                }
+                            }
+                            .accessibilityIdentifier("revue.settings.fontSizeStepper")
+
+                            Slider(
+                                value: $draftSliderValue,
+                                in: Double(ReaderPreferences.supportedMinFontSizePt)...Double(ReaderPreferences.supportedMaxFontSizePt),
+                                step: 1
+                            )
+                            .onChange(of: draftSliderValue) { _, newValue in
+                                let rounded = Int(newValue.rounded())
+                                if rounded != draftFontSizePt {
+                                    draftFontSizePt = rounded
+                                    draftHasExplicitFontSize = true
+                                }
+                            }
+                            .accessibilityIdentifier("revue.settings.fontSizeSlider")
+
+                            HStack(spacing: 8) {
+                                ForEach(Self.fontSizePresets, id: \.self) { sizePt in
+                                    if draftFontSizePt == sizePt {
+                                        Button("\(sizePt)pt") {
+                                            setDraftFontSize(sizePt, explicit: true)
+                                        }
+                                        .font(.system(.footnote, design: .monospaced).weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.cyan)
+                                    } else {
+                                        Button("\(sizePt)pt") {
+                                            setDraftFontSize(sizePt, explicit: true)
+                                        }
+                                        .font(.system(.footnote, design: .monospaced))
+                                        .frame(maxWidth: .infinity)
+                                        .buttonStyle(.bordered)
+                                    }
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("func checkBlockHeader(header *wire.BlockHeader) error {")
+                                Text("    if header.Timestamp.After(maxAllowedTime) {")
+                                Text("        return ruleError(ErrTimeTooNew, \"future\")")
+                            }
+                            .font(Font(CodeCanvasView.resolveFont(name: Tunables.default.fontFamily, size: CGFloat(draftFontSizePt))))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(Color(uiColor: ThemePalette.molokai.background))
+                            .foregroundStyle(Color(uiColor: ThemePalette.molokai.textPrimary))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                            Toggle("Auto-save pinch-to-zoom as default", isOn: $draftAutoSaveFontSize)
+                                .accessibilityIdentifier("revue.settings.autoSaveToggle")
+
+                            if draftHasExplicitFontSize {
+                                Button("Reset to Server Default (\(Tunables.default.fontSizePt) pt)", role: .destructive) {
+                                    setDraftFontSize(Tunables.default.fontSizePt, explicit: false)
+                                }
+                                .accessibilityIdentifier("revue.settings.resetFontSize")
+                            }
+                        } header: {
+                            Text("Default Text Size")
+                        } footer: {
+                            Text("Used whenever you open a review. When auto-save is on, pinching to resize inside a diff updates your saved default automatically.")
+                        }
+
                         Section("revued Tailscale Endpoint") {
-                            TextField("https://nixos.capybara-banana.ts.net:9443", text: $serverURL)
+                            TextField("https://nixos.capybara-banana.ts.net:9443", text: $draftServerURL)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .font(.system(.body, design: .monospaced))
                         }
                     }
-                    .navigationTitle("Server Settings")
+                    .navigationTitle("Settings")
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("Save") {
-                                UserDefaults.standard.set(serverURL, forKey: RevueAPIClient.serverURLDefaultsKey)
-                                showServerConfig = false
-                                Task { await refreshInbox() }
+                                saveSettingsDraft()
                             }
+                            .accessibilityIdentifier("revue.settings.saveButton")
                         }
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel") { showServerConfig = false }
+                            Button("Cancel") { showSettings = false }
                         }
                     }
                 }
@@ -164,12 +270,59 @@ struct InboxView: View {
             .fullScreenCover(item: $activeTarget) { target in
                 ReviewReaderCover(target: target, serverURL: serverURL) {
                     activeTarget = nil
+                    savedDefaultFontSizePt = ReaderPreferencesStore.load().defaultFontSizePt
                     Task { await refreshInbox() }
                 }
                 .ignoresSafeArea()
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var settingsToolbarLabel: String {
+        if let saved = savedDefaultFontSizePt {
+            return "Settings (\(saved)pt)"
+        }
+        return "Settings"
+    }
+
+    private func setDraftFontSize(_ sizePt: Int, explicit: Bool) {
+        let clamped = ReaderPreferences.clampFontSize(sizePt)
+        draftFontSizePt = clamped
+        draftSliderValue = Double(clamped)
+        draftHasExplicitFontSize = explicit
+    }
+
+    private func loadSettingsDraft() {
+        draftServerURL = serverURL
+        let prefs = ReaderPreferencesStore.load()
+        savedDefaultFontSizePt = prefs.defaultFontSizePt
+        let initialPt = prefs.defaultFontSizePt ?? Tunables.default.fontSizePt
+        draftFontSizePt = initialPt
+        draftSliderValue = Double(initialPt)
+        draftHasExplicitFontSize = (prefs.defaultFontSizePt != nil)
+        draftAutoSaveFontSize = prefs.autoSaveFontSize
+    }
+
+    private func saveSettingsDraft() {
+        let trimmedURL = draftServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serverChanged = (!trimmedURL.isEmpty && trimmedURL != serverURL)
+        if !trimmedURL.isEmpty {
+            serverURL = trimmedURL
+            UserDefaults.standard.set(serverURL, forKey: RevueAPIClient.serverURLDefaultsKey)
+        }
+
+        let updatedPreferences = ReaderPreferences(
+            defaultFontSizePt: draftHasExplicitFontSize ? draftFontSizePt : nil,
+            autoSaveFontSize: draftAutoSaveFontSize
+        )
+        ReaderPreferencesStore.save(updatedPreferences)
+        savedDefaultFontSizePt = updatedPreferences.defaultFontSizePt
+        showSettings = false
+
+        if serverChanged {
+            Task { await refreshInbox() }
+        }
     }
 
     private var serverHostLabel: String {
