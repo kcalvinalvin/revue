@@ -427,7 +427,6 @@ public enum GestureReducer {
             let next = max(tunables.minFontSizePt, min(tunables.maxFontSizePt, state.fontSizePt + deltaSteps))
             if next != state.fontSizePt {
                 state.fontSizePt = next
-                state.pane = .closed
                 return .fontSizeChanged(next)
             }
             return .none
@@ -436,7 +435,6 @@ public enum GestureReducer {
             let next = max(tunables.minFontSizePt, min(tunables.maxFontSizePt, pt))
             if next != state.fontSizePt {
                 state.fontSizePt = next
-                state.pane = .closed
                 return .fontSizeChanged(next)
             }
             return .none

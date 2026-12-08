@@ -290,12 +290,12 @@ final class RevueCoreTests: XCTestCase {
         var state = ReviewState(commitCount: fixture.commits.count, tunables: t)
         XCTAssertEqual(state.fontSizePt, 11)
 
-        // Open a line pane, then change font size -> closes stale pane and emits fontSizeChanged
+        // Open a line pane, then change font size -> keeps pane open for live re-anchoring and emits fontSizeChanged
         state.pane = .line(rowIndex: 2, lineNo: 10)
         let eff = GestureReducer.reduce(state: &state, event: .setFontSize(pt: 9), map: map11, layout: layout, tunables: t)
         XCTAssertEqual(eff, .fontSizeChanged(9))
         XCTAssertEqual(state.fontSizePt, 9)
-        XCTAssertEqual(state.pane, .closed)
+        XCTAssertEqual(state.pane, .line(rowIndex: 2, lineNo: 10))
 
         // Repeated same size is a no-op
         let noop = GestureReducer.reduce(state: &state, event: .setFontSize(pt: 9), map: map11, layout: layout, tunables: t)
@@ -2131,6 +2131,235 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertTrue(wrapped.contains("Signed-off-by: Calvin Kim <calvin@kcalvinalvin.info>"))
     }
 
+    func testPeekTypographyScalingAndPaneReanchorAcrossFontSizes() throws {
+        // 1. PeekTypographyMetrics honors full 8..24 pt range (no legacy 13..16 pt clamp) and scales monotonically.
+        var prev: PeekTypographyMetrics? = nil
+        for pt in ReaderPreferences.supportedMinFontSizePt...ReaderPreferences.supportedMaxFontSizePt {
+            let m = PeekTypographyMetrics(fontSizePt: pt)
+            XCTAssertEqual(m.bodyFontSizePt, Double(pt), accuracy: 0.001)
+            XCTAssertGreaterThanOrEqual(m.headerRowHeightPt, m.headerTitleFontSizePt)
+            XCTAssertGreaterThanOrEqual(m.sourceRowHeightPt, m.sourceFontSizePt)
+            if let p = prev {
+                XCTAssertGreaterThanOrEqual(m.bodyFontSizePt, p.bodyFontSizePt)
+                XCTAssertGreaterThanOrEqual(m.headerTitleFontSizePt, p.headerTitleFontSizePt)
+                XCTAssertGreaterThanOrEqual(m.headerMetaFontSizePt, p.headerMetaFontSizePt)
+                XCTAssertGreaterThanOrEqual(m.referencePathFontSizePt, p.referencePathFontSizePt)
+                XCTAssertGreaterThanOrEqual(m.referencePrefixFontSizePt, p.referencePrefixFontSizePt)
+                XCTAssertGreaterThanOrEqual(m.sourceFontSizePt, p.sourceFontSizePt)
+                XCTAssertGreaterThanOrEqual(m.headerRowHeightPt, p.headerRowHeightPt)
+                XCTAssertGreaterThanOrEqual(m.sourceRowHeightPt, p.sourceRowHeightPt)
+            }
+            prev = m
+        }
+        let m10 = PeekTypographyMetrics(fontSizePt: 10)
+        XCTAssertEqual(m10.bodyFontSizePt, 10.0, accuracy: 0.001)
+        XCTAssertLessThan(m10.headerTitleFontSizePt, 15.0)
+        let m22 = PeekTypographyMetrics(fontSizePt: 22)
+        XCTAssertEqual(m22.bodyFontSizePt, 22.0, accuracy: 0.001)
+        XCTAssertGreaterThan(m22.headerTitleFontSizePt, 22.0)
+        XCTAssertEqual(PeekTypographyMetrics(fontSizePt: 2).bodyFontSizePt, Double(ReaderPreferences.supportedMinFontSizePt))
+        XCTAssertEqual(PeekTypographyMetrics(fontSizePt: 40).bodyFontSizePt, Double(ReaderPreferences.supportedMaxFontSizePt))
+
+        // 2. GestureReducer preserves an open token definition pane across both pinch and explicit font-size changes.
+        let fixture = try loadBTCDFixture()
+        let t = ReaderPreferences(defaultFontSizePt: 10, autoSaveFontSize: true).applying(to: .default)
+        let layout = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: t)
+        let map10 = DisplayMap.build(
+            commit: fixture.commits[0],
+            metrics: GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: 10, tabWidth: t.tabWidth)
+        )
+        let map20 = DisplayMap.build(
+            commit: fixture.commits[0],
+            metrics: GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: 20, tabWidth: t.tabWidth)
+        )
+
+        // Pick an answerable token deep enough in the diff that wrapping shifts row indices between 10pt and 20pt.
+        let targetRow10 = try XCTUnwrap(map10.rows.dropFirst(map10.rows.count / 3).first(where: { row in
+            if case .code = row.kind {
+                return row.tokens.contains(where: \.answerable)
+            }
+            return false
+        }))
+        let primary10 = try XCTUnwrap(targetRow10.tokens.first(where: \.answerable))
+        let secondary10 = targetRow10.tokens.first(where: { $0.id != primary10.id })
+        let initialPane: PaneState = .token(PickResult(
+            primary: primary10,
+            secondary: secondary10,
+            primaryGlyphRect: TokenPicker.glyphRect(for: primary10, in: map10)
+        ))
+
+        var state = ReviewState(commitCount: fixture.commits.count, tunables: t)
+        state.pane = initialPane
+        let pinchEff = GestureReducer.reduce(state: &state, event: .pinchFontSize(deltaSteps: 1), map: map10, layout: layout, tunables: t)
+        XCTAssertEqual(pinchEff, .fontSizeChanged(11))
+        XCTAssertEqual(state.fontSizePt, 11)
+        XCTAssertEqual(state.pane, initialPane)
+
+        let setEff = GestureReducer.reduce(state: &state, event: .setFontSize(pt: 20), map: map10, layout: layout, tunables: t)
+        XCTAssertEqual(setEff, .fontSizeChanged(20))
+        XCTAssertEqual(state.fontSizePt, 20)
+        XCTAssertEqual(state.pane, initialPane)
+
+        // 3. DisplayMap.reanchorPane resolves the token to its new rowIndex, id, and glyphRect in map20.
+        let reanchored20 = DisplayMap.reanchorPane(initialPane, from: map10, to: map20)
+        guard case let .token(pick20) = reanchored20 else {
+            XCTFail("Expected token pane to remain open after re-anchoring to 20pt")
+            return
+        }
+        XCTAssertEqual(pick20.primary.fileIndex, primary10.fileIndex)
+        XCTAssertEqual(pick20.primary.lineNo, primary10.lineNo)
+        XCTAssertEqual(pick20.primary.sourceCharStart, primary10.sourceCharStart)
+        XCTAssertEqual(pick20.primary.text, primary10.text)
+        XCTAssertEqual(pick20.primaryGlyphRect, TokenPicker.glyphRect(for: pick20.primary, in: map20))
+        XCTAssertEqual(map20.rows[pick20.primary.rowIndex].kind, targetRow10.kind)
+        if let sec10 = secondary10 {
+            XCTAssertEqual(pick20.secondary?.sourceCharStart, sec10.sourceCharStart)
+        }
+
+        // 4. scrollYPreservingPane keeps an on-screen picked row at the same screen Y across relayout.
+        let desiredScreenY = 340.0
+        let oldScrollY = max(0, map10.rowTopY(primary10.rowIndex) - desiredScreenY)
+        let actualOldScreenY = map10.rowTopY(primary10.rowIndex) - oldScrollY
+        let newScrollY = try XCTUnwrap(DisplayMap.scrollYPreservingPane(
+            oldPane: initialPane,
+            newPane: reanchored20,
+            oldMap: map10,
+            newMap: map20,
+            oldScrollY: oldScrollY,
+            viewportHeight: layout.codeRect.height
+        ))
+        let newMaxScroll = max(0, map20.totalHeightPt - layout.codeRect.height)
+        if newScrollY > 0 && newScrollY < newMaxScroll {
+            let newScreenY = map20.rowTopY(pick20.primary.rowIndex) - newScrollY
+            XCTAssertEqual(newScreenY, actualOldScreenY, accuracy: 0.01)
+        }
+
+        // Off-screen open pane returns nil so callers fall back to readingLineAnchor.
+        let offScreenScroll = map10.rowTopY(primary10.rowIndex) + 600.0
+        XCTAssertNil(DisplayMap.scrollYPreservingPane(
+            oldPane: initialPane,
+            newPane: reanchored20,
+            oldMap: map10,
+            newMap: map20,
+            oldScrollY: offScreenScroll,
+            viewportHeight: layout.codeRect.height
+        ))
+
+        // 5. Commit message and code line panes also re-anchor across wrapping changes.
+        let longLine = "func veryLongFunctionNameToVerifyTokenSplittingAcrossWrappedRows(argumentAlpha int, argumentBeta int) error {"
+        let syntheticCommit = Commit(
+            sha: "abc1234",
+            shortSha: "abc1234",
+            subject: "subject line",
+            body: "first body paragraph line that wraps when text gets much larger on narrow screens\nsecond body line",
+            author: "tester",
+            authoredAt: "2026-12-08",
+            files: [
+                DiffFile(
+                    path: "pkg/long.go",
+                    oldPath: nil,
+                    change: "modified",
+                    language: "go",
+                    notes: nil,
+                    added: 1,
+                    deleted: 0,
+                    hunks: [
+                        DiffHunk(oldStart: 1, oldCount: 0, newStart: 1, newCount: 1, section: nil, lines: [
+                            DiffLine(kind: "add", oldNo: nil, newNo: 1, text: longLine, spans: [
+                                SyntaxSpan(start: 0, end: 4, kind: "keyword", answerable: false),
+                                SyntaxSpan(start: 5, end: 64, kind: "func", answerable: true),
+                            ])
+                        ])
+                    ]
+                )
+            ]
+        )
+        let wideMap = DisplayMap.build(commit: syntheticCommit, metrics: GridMetrics(codeWidthPt: 700, fontSizePt: 10, tabWidth: 4))
+        let narrowMap = DisplayMap.build(commit: syntheticCommit, metrics: GridMetrics(codeWidthPt: 260, fontSizePt: 22, tabWidth: 4))
+
+        let wideFnRow = try XCTUnwrap(wideMap.rows.first(where: { $0.newNo == 1 }))
+        let wideFnTok = try XCTUnwrap(wideFnRow.tokens.first(where: \.answerable))
+        let wideTokPane: PaneState = .token(PickResult(
+            primary: wideFnTok,
+            secondary: nil,
+            primaryGlyphRect: TokenPicker.glyphRect(for: wideFnTok, in: wideMap)
+        ))
+        let splitReanchored = DisplayMap.reanchorPane(wideTokPane, from: wideMap, to: narrowMap)
+        guard case let .token(splitPick) = splitReanchored else {
+            XCTFail("Expected split wrapped identifier to stay anchored")
+            return
+        }
+        XCTAssertEqual(splitPick.primary.sourceCharStart, wideFnTok.sourceCharStart)
+        XCTAssertEqual(narrowMap.rows[splitPick.primary.rowIndex].kind, wideFnRow.kind)
+
+        let bodyLineRow = try XCTUnwrap(wideMap.rows.first(where: { $0.commitMessageLine == 4 }))
+        let reanchoredMsg = DisplayMap.reanchorPane(.line(rowIndex: bodyLineRow.index, lineNo: 4), from: wideMap, to: narrowMap)
+        guard case let .line(newMsgRowIdx, newMsgLineNo) = reanchoredMsg else {
+            XCTFail("Expected commit message line pane to stay anchored")
+            return
+        }
+        XCTAssertEqual(newMsgLineNo, 4)
+        XCTAssertEqual(narrowMap.rows[newMsgRowIdx].commitMessageLine, 4)
+        XCTAssertFalse(narrowMap.rows[newMsgRowIdx].isWrappedContinuation)
+
+        // 6. Deleted vs added lines sharing the same line number and column stay distinct across re-anchoring.
+        let replacedCommit = Commit(
+            sha: "def5678",
+            shortSha: "def5678",
+            subject: "replace call",
+            body: "",
+            author: "tester",
+            authoredAt: "2026-12-08",
+            files: [
+                DiffFile(
+                    path: "pkg/call.go",
+                    oldPath: nil,
+                    change: "modified",
+                    language: "go",
+                    notes: nil,
+                    added: 1,
+                    deleted: 1,
+                    hunks: [
+                        DiffHunk(oldStart: 42, oldCount: 1, newStart: 42, newCount: 1, section: nil, lines: [
+                            DiffLine(kind: "del", oldNo: 42, newNo: nil, text: "return oldFunc(val)", spans: [
+                                SyntaxSpan(start: 0, end: 6, kind: "keyword", answerable: false),
+                                SyntaxSpan(start: 7, end: 14, kind: "func", answerable: true),
+                            ]),
+                            DiffLine(kind: "add", oldNo: nil, newNo: 42, text: "return newFunc(val)", spans: [
+                                SyntaxSpan(start: 0, end: 6, kind: "keyword", answerable: false),
+                                SyntaxSpan(start: 7, end: 14, kind: "func", answerable: true),
+                            ]),
+                        ])
+                    ]
+                )
+            ]
+        )
+        let repSmall = DisplayMap.build(commit: replacedCommit, metrics: GridMetrics(codeWidthPt: 600, fontSizePt: 10, tabWidth: 4))
+        let repLarge = DisplayMap.build(commit: replacedCommit, metrics: GridMetrics(codeWidthPt: 260, fontSizePt: 22, tabWidth: 4))
+        let delRow = try XCTUnwrap(repSmall.rows.first(where: { $0.oldNo == 42 }))
+        let addRow = try XCTUnwrap(repSmall.rows.first(where: { $0.newNo == 42 }))
+        let delTok = try XCTUnwrap(delRow.tokens.first(where: { $0.text == "oldFunc" }))
+        let addTok = try XCTUnwrap(addRow.tokens.first(where: { $0.text == "newFunc" }))
+
+        let delReanchored = DisplayMap.reanchorPane(
+            .token(PickResult(primary: delTok, secondary: nil, primaryGlyphRect: TokenPicker.glyphRect(for: delTok, in: repSmall))),
+            from: repSmall,
+            to: repLarge
+        )
+        let addReanchored = DisplayMap.reanchorPane(
+            .token(PickResult(primary: addTok, secondary: nil, primaryGlyphRect: TokenPicker.glyphRect(for: addTok, in: repSmall))),
+            from: repSmall,
+            to: repLarge
+        )
+        guard case let .token(delPick) = delReanchored, case let .token(addPick) = addReanchored else {
+            XCTFail("Expected both del and add tokens at line 42 to re-anchor")
+            return
+        }
+        XCTAssertEqual(delPick.primary.text, "oldFunc")
+        XCTAssertEqual(addPick.primary.text, "newFunc")
+        XCTAssertNotEqual(repLarge.rows[delPick.primary.rowIndex].kind, repLarge.rows[addPick.primary.rowIndex].kind)
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -2160,5 +2389,6 @@ final class RevueCoreTests: XCTestCase {
         ("testFullWidthDockLayoutAndOptionalRailWithSubBar", testFullWidthDockLayoutAndOptionalRailWithSubBar),
         ("testExtendedReaderPreferencesAndDirectDecisionToggle", testExtendedReaderPreferencesAndDirectDecisionToggle),
         ("testCommitMessageTapSelectionAnchorIdentifiersMarkersAndWrapping", testCommitMessageTapSelectionAnchorIdentifiersMarkersAndWrapping),
+        ("testPeekTypographyScalingAndPaneReanchorAcrossFontSizes", testPeekTypographyScalingAndPaneReanchorAcrossFontSizes),
     ]
 }

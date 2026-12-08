@@ -10,19 +10,20 @@ enum PeekAttributedBuilder {
         document: PeekDocument,
         palette: ThemePalette,
         fontFamily: String,
-        fontSize: CGFloat
+        typography: PeekTypographyMetrics
     ) -> NSAttributedString {
-        let regularFont = resolveMonospaceFont(family: fontFamily, size: fontSize, bold: false)
-        let boldFont = resolveMonospaceFont(family: fontFamily, size: fontSize, bold: true)
+        let bodySize = CGFloat(typography.bodyFontSizePt)
+        let regularFont = resolveMonospaceFont(family: fontFamily, size: bodySize, bold: false)
+        let boldFont = resolveMonospaceFont(family: fontFamily, size: bodySize, bold: true)
 
         let proseParagraph = NSMutableParagraphStyle()
         proseParagraph.baseWritingDirection = .leftToRight
-        proseParagraph.lineSpacing = 2.5
+        proseParagraph.lineSpacing = CGFloat(typography.proseLineSpacingPt)
         proseParagraph.lineBreakMode = .byWordWrapping
 
         let codeParagraph = NSMutableParagraphStyle()
         codeParagraph.baseWritingDirection = .leftToRight
-        codeParagraph.lineSpacing = 2.0
+        codeParagraph.lineSpacing = CGFloat(typography.codeLineSpacingPt)
         codeParagraph.lineBreakMode = .byCharWrapping
 
         let result = NSMutableAttributedString()
@@ -108,10 +109,11 @@ enum PeekAttributedBuilder {
     static func tokenHeaderTitle(
         token: RenderToken,
         palette: ThemePalette,
-        fontFamily: String
+        fontFamily: String,
+        typography: PeekTypographyMetrics
     ) -> NSAttributedString {
-        let nameFont = resolveMonospaceFont(family: fontFamily, size: 17, bold: true)
-        let kindFont = resolveMonospaceFont(family: fontFamily, size: 13, bold: false)
+        let nameFont = resolveMonospaceFont(family: fontFamily, size: CGFloat(typography.headerTitleFontSizePt), bold: true)
+        let kindFont = resolveMonospaceFont(family: fontFamily, size: CGFloat(typography.headerMetaFontSizePt), bold: false)
         let nameColor = palette.color(forSpanKind: token.spanKind, nonASCII: token.hasNonASCII)
 
         let out = NSMutableAttributedString(string: token.text, attributes: [
@@ -131,10 +133,11 @@ enum PeekAttributedBuilder {
         path: String,
         line: Int,
         palette: ThemePalette,
-        fontFamily: String
+        fontFamily: String,
+        typography: PeekTypographyMetrics
     ) -> NSAttributedString {
-        let prefixFont = resolveMonospaceFont(family: fontFamily, size: 14, bold: false)
-        let pathFont = resolveMonospaceFont(family: fontFamily, size: 16, bold: true)
+        let prefixFont = resolveMonospaceFont(family: fontFamily, size: CGFloat(typography.referencePrefixFontSizePt), bold: false)
+        let pathFont = resolveMonospaceFont(family: fontFamily, size: CGFloat(typography.referencePathFontSizePt), bold: true)
 
         let out = NSMutableAttributedString(string: "refs \(index + 1)/\(total) • ", attributes: [
             .font: prefixFont,
@@ -150,13 +153,21 @@ enum PeekAttributedBuilder {
     static func plainHeaderTitle(
         _ title: String,
         palette: ThemePalette,
-        fontFamily: String
+        fontFamily: String,
+        typography: PeekTypographyMetrics
     ) -> NSAttributedString {
-        let font = resolveMonospaceFont(family: fontFamily, size: 17, bold: true)
+        let font = resolveMonospaceFont(family: fontFamily, size: CGFloat(typography.headerTitleFontSizePt), bold: true)
         return NSAttributedString(string: title, attributes: [
             .font: font,
             .foregroundColor: palette.textPrimary,
         ])
+    }
+
+    static func sourceFont(
+        fontFamily: String,
+        typography: PeekTypographyMetrics
+    ) -> UIFont {
+        resolveMonospaceFont(family: fontFamily, size: CGFloat(typography.sourceFontSizePt), bold: false)
     }
 
     private static func resolveMonospaceFont(family: String, size: CGFloat, bold: Bool) -> UIFont {

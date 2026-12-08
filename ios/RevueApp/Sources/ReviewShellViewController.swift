@@ -162,12 +162,20 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     // Self-contained Peek card (actions live directly in the card footer)
     private let peekPane = UIView()
     private let peekHeadButton = UIButton(type: .system)
+    private let peekTextSizeBox = UIView()
+    private let peekTextSizeDecreaseButton = UIButton(type: .system)
+    private let peekTextSizeSep1 = UIView()
+    private let peekTextSizeValueButton = UIButton(type: .system)
+    private let peekTextSizeSep2 = UIView()
+    private let peekTextSizeIncreaseButton = UIButton(type: .system)
     private let peekCloseButton = UIButton(type: .system)
     private let peekSourceLabel = UILabel()
     private let peekBodyText = UITextView()
     private let peekActionDivider = UIView()
     private let peekActionScroll = UIScrollView()
     private let peekActionStack = UIStackView()
+    private var peekPinchGesture: UIPinchGestureRecognizer?
+    private var cumulativePeekPinchScale: CGFloat = 1.0
 
     // Slide-over Navigator drawer (Commits + Files)
     private let navigatorBackdrop = UIView()
@@ -287,23 +295,31 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         )
     }
 
-    private func syncLayoutMetricsIfNeeded() {
+    @discardableResult
+    private func syncLayoutMetricsIfNeeded() -> Double? {
         let w = Double(view.bounds.width)
         let h = Double(view.bounds.height)
-        guard w > 100 && h > 100 else { return }
+        guard w > 100 && h > 100 else { return nil }
         let updated = computeCurrentLayoutMetrics(width: w, height: h)
         if updated != layoutMetrics {
             let widthChanged = abs(updated.codeRect.width - layoutMetrics.codeRect.width) > 0.5
             layoutMetrics = updated
             applyLayoutFrames()
             if widthChanged {
-                if state.pane != .closed {
-                    state.pane = .closed
-                    triggerLivePeekIfNeeded()
-                }
+                let priorMap = displayMap
+                let priorPane = state.pane
+                let oldScrollY = Double(codeCanvas.contentOffset.y)
                 rebuildDisplayMap()
+                if let oldMap = priorMap {
+                    return reanchorAfterDisplayMapRebuild(
+                        oldMap: oldMap,
+                        oldPane: priorPane,
+                        oldScrollY: oldScrollY
+                    )
+                }
             }
         }
+        return nil
     }
 
     override func viewDidLoad() {
@@ -338,14 +354,21 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         layoutMetrics = newLayout
 
         applyLayoutFrames()
+        var restoredScrollY: Double? = nil
         if widthChanged || displayMap == nil {
-            if widthChanged && state.pane != .closed {
-                state.pane = .closed
-                triggerLivePeekIfNeeded()
-            }
+            let priorMap = displayMap
+            let priorPane = state.pane
+            let oldScrollY = Double(codeCanvas.contentOffset.y)
             rebuildDisplayMap()
+            if widthChanged, let oldMap = priorMap {
+                restoredScrollY = reanchorAfterDisplayMapRebuild(
+                    oldMap: oldMap,
+                    oldPane: priorPane,
+                    oldScrollY: oldScrollY
+                )
+            }
         }
-        refreshAllUI()
+        refreshAllUI(targetScrollY: restoredScrollY)
     }
 
     private func loadLiveReview(id: String) async {
@@ -644,6 +667,45 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         peekHeadButton.addTarget(self, action: #selector(tapGoDive), for: .touchUpInside)
         peekPane.addSubview(peekHeadButton)
 
+        peekTextSizeBox.backgroundColor = pal.railButtonBackground
+        peekTextSizeBox.layer.cornerRadius = 8
+        peekTextSizeBox.layer.borderWidth = 0.5
+        peekTextSizeBox.layer.borderColor = pal.border.withAlphaComponent(0.45).cgColor
+        peekTextSizeBox.accessibilityIdentifier = "revue.peek.textSizeBox"
+        peekPane.addSubview(peekTextSizeBox)
+
+        peekTextSizeDecreaseButton.setTitle("A−", for: .normal)
+        peekTextSizeDecreaseButton.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+        peekTextSizeDecreaseButton.setTitleColor(pal.textPrimary, for: .normal)
+        peekTextSizeDecreaseButton.accessibilityIdentifier = "revue.peek.textSize.decrease"
+        peekTextSizeDecreaseButton.accessibilityLabel = "Decrease Text Size"
+        peekTextSizeDecreaseButton.addTarget(self, action: #selector(tapPeekTextSizeDecrease), for: .touchUpInside)
+        peekTextSizeBox.addSubview(peekTextSizeDecreaseButton)
+
+        peekTextSizeSep1.backgroundColor = pal.border.withAlphaComponent(0.45)
+        peekTextSizeSep1.isUserInteractionEnabled = false
+        peekTextSizeBox.addSubview(peekTextSizeSep1)
+
+        peekTextSizeValueButton.setTitle("\(state.fontSizePt)pt", for: .normal)
+        peekTextSizeValueButton.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+        peekTextSizeValueButton.setTitleColor(pal.textMuted, for: .normal)
+        peekTextSizeValueButton.accessibilityIdentifier = "revue.peek.textSize.value"
+        peekTextSizeValueButton.accessibilityLabel = "Text Size \(state.fontSizePt) points"
+        peekTextSizeValueButton.addTarget(self, action: #selector(tapPeekTextSizePopover), for: .touchUpInside)
+        peekTextSizeBox.addSubview(peekTextSizeValueButton)
+
+        peekTextSizeSep2.backgroundColor = pal.border.withAlphaComponent(0.45)
+        peekTextSizeSep2.isUserInteractionEnabled = false
+        peekTextSizeBox.addSubview(peekTextSizeSep2)
+
+        peekTextSizeIncreaseButton.setTitle("A+", for: .normal)
+        peekTextSizeIncreaseButton.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+        peekTextSizeIncreaseButton.setTitleColor(pal.textPrimary, for: .normal)
+        peekTextSizeIncreaseButton.accessibilityIdentifier = "revue.peek.textSize.increase"
+        peekTextSizeIncreaseButton.accessibilityLabel = "Increase Text Size"
+        peekTextSizeIncreaseButton.addTarget(self, action: #selector(tapPeekTextSizeIncrease), for: .touchUpInside)
+        peekTextSizeBox.addSubview(peekTextSizeIncreaseButton)
+
         peekCloseButton.setImage(
             UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)),
             for: .normal
@@ -655,7 +717,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         peekCloseButton.addTarget(self, action: #selector(tapClosePeek), for: .touchUpInside)
         peekPane.addSubview(peekCloseButton)
 
-        peekSourceLabel.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        let initialPeekTypo = currentPeekTypography()
+        peekSourceLabel.font = PeekAttributedBuilder.sourceFont(fontFamily: tunables.fontFamily, typography: initialPeekTypo)
         peekSourceLabel.textColor = pal.typeColor
         peekSourceLabel.lineBreakMode = .byTruncatingMiddle
         peekPane.addSubview(peekSourceLabel)
@@ -663,11 +726,17 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         peekBodyText.backgroundColor = .clear
         peekBodyText.isEditable = false
         peekBodyText.isSelectable = false
-        peekBodyText.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        peekBodyText.font = UIFont.monospacedSystemFont(ofSize: CGFloat(initialPeekTypo.bodyFontSizePt), weight: .regular)
         peekBodyText.textColor = pal.textPrimary
         peekBodyText.textContainerInset = UIEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
         peekBodyText.textContainer.lineFragmentPadding = 0
+        peekBodyText.panGestureRecognizer.maximumNumberOfTouches = 1
         peekPane.addSubview(peekBodyText)
+
+        let peekPinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePeekPinch(_:)))
+        peekPinch.delegate = self
+        peekPane.addGestureRecognizer(peekPinch)
+        peekPinchGesture = peekPinch
 
         peekActionDivider.backgroundColor = pal.border.withAlphaComponent(0.55)
         peekPane.addSubview(peekActionDivider)
@@ -675,6 +744,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         peekActionScroll.showsHorizontalScrollIndicator = false
         peekActionScroll.alwaysBounceHorizontal = false
         peekActionScroll.backgroundColor = .clear
+        peekActionScroll.panGestureRecognizer.maximumNumberOfTouches = 1
         peekPane.addSubview(peekActionScroll)
 
         peekActionStack.axis = .horizontal
@@ -1408,7 +1478,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     private func refreshAllUI(targetScrollY: Double? = nil) {
-        syncLayoutMetricsIfNeeded()
+        let syncedScrollY = syncLayoutMetricsIfNeeded()
+        let effectiveScrollY = targetScrollY ?? syncedScrollY
         guard let fixture, let map = displayMap else { return }
         let pal = ThemePalette.forName(tunables.theme)
         let fallbackCommit = fixture.commits[min(state.commitIndex, fixture.commits.count - 1)]
@@ -1518,7 +1589,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             selectedRowIndex: selectedRowIndex,
             stickyHeadersEnabled: diveStack.isEmpty && tunables.readingLineMode != .top,
             showReadingLine: preferences.showReadingGuide || preferences.showThumbRail,
-            targetScrollOffsetY: targetScrollY.map { CGFloat($0) }
+            targetScrollOffsetY: effectiveScrollY.map { CGFloat($0) }
         )
 
         switch state.screen {
@@ -1644,6 +1715,61 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
     }
 
+    private func currentPeekTypography() -> PeekTypographyMetrics {
+        PeekTypographyMetrics(
+            fontSizePt: state.fontSizePt,
+            min: tunables.minFontSizePt,
+            max: tunables.maxFontSizePt
+        )
+    }
+
+    private func logicalTokenKey(for tok: RenderToken, in map: DisplayMap) -> String {
+        let rowKindTag: String
+        if tok.rowIndex >= 0 && tok.rowIndex < map.rows.count {
+            rowKindTag = String(describing: map.rows[tok.rowIndex].kind)
+        } else {
+            rowKindTag = "f\(tok.fileIndex):l\(tok.lineNo)"
+        }
+        return "\(rowKindTag):\(tok.sourceCharStart)"
+    }
+
+    private func reanchorAfterDisplayMapRebuild(
+        oldMap: DisplayMap,
+        oldPane: PaneState,
+        oldScrollY: Double
+    ) -> Double? {
+        guard let newMap = displayMap else { return nil }
+        let anchor = oldMap.readingLineAnchor(scrollY: oldScrollY, readingLineY: layoutMetrics.readingLineY)
+        if oldPane != .closed {
+            let reanchored = DisplayMap.reanchorPane(oldPane, from: oldMap, to: newMap)
+            state.pane = reanchored
+            if reanchored == .closed {
+                triggerLivePeekIfNeeded()
+            }
+        }
+        if let paneScrollY = DisplayMap.scrollYPreservingPane(
+            oldPane: oldPane,
+            newPane: state.pane,
+            oldMap: oldMap,
+            newMap: newMap,
+            oldScrollY: oldScrollY,
+            viewportHeight: layoutMetrics.codeRect.height
+        ) {
+            state.scrollY = paneScrollY
+            return paneScrollY
+        }
+        if let anchor {
+            let y = newMap.scrollY(
+                forAnchor: anchor,
+                readingLineY: layoutMetrics.readingLineY,
+                viewportHeight: layoutMetrics.codeRect.height
+            )
+            state.scrollY = y
+            return y
+        }
+        return nil
+    }
+
     private func setPeekHeader(_ attributedTitle: NSAttributedString) {
         peekHeadButton.setAttributedTitle(attributedTitle, for: .normal)
         peekHeadButton.accessibilityLabel = attributedTitle.string
@@ -1651,8 +1777,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private func setPeekBody(_ document: PeekDocument, contentKey: String) {
         let pal = ThemePalette.forName(tunables.theme)
-        let peekFontSize = max(13.0, min(16.0, CGFloat(state.fontSizePt)))
-        let renderSig = "\(contentKey)|\(tunables.theme)|\(tunables.fontFamily)|\(Int(peekFontSize))|\(tunables.tabWidth)"
+        let typo = currentPeekTypography()
+        let renderSig = "\(contentKey)|\(tunables.theme)|\(tunables.fontFamily)|\(Int(typo.bodyFontSizePt))|\(tunables.tabWidth)"
         guard renderSig != lastPeekRenderSignature else { return }
 
         let contentChanged = (contentKey != lastPeekContentKey)
@@ -1661,7 +1787,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             document: document,
             palette: pal,
             fontFamily: tunables.fontFamily,
-            fontSize: peekFontSize
+            typography: typo
         )
         lastPeekRenderSignature = renderSig
         if contentChanged {
@@ -1670,6 +1796,31 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         } else {
             peekBodyText.setContentOffset(priorOffset, animated: false)
         }
+    }
+
+    private func updatePeekTextSizeControls() {
+        let pal = ThemePalette.forName(tunables.theme)
+        let canDecrease = state.fontSizePt > tunables.minFontSizePt
+        let canIncrease = state.fontSizePt < tunables.maxFontSizePt
+        let effectiveDefault = preferences.effectiveFontSize(for: serverTunables)
+        let isUnsaved = (state.fontSizePt != effectiveDefault)
+
+        peekTextSizeBox.backgroundColor = pal.railButtonBackground
+        peekTextSizeBox.layer.borderColor = pal.border.withAlphaComponent(0.45).cgColor
+        peekTextSizeSep1.backgroundColor = pal.border.withAlphaComponent(0.45)
+        peekTextSizeSep2.backgroundColor = pal.border.withAlphaComponent(0.45)
+
+        peekTextSizeDecreaseButton.isEnabled = canDecrease
+        peekTextSizeDecreaseButton.alpha = canDecrease ? 1.0 : 0.35
+        peekTextSizeDecreaseButton.setTitleColor(pal.textPrimary, for: .normal)
+
+        peekTextSizeValueButton.setTitle("\(state.fontSizePt)pt", for: .normal)
+        peekTextSizeValueButton.setTitleColor(isUnsaved ? pal.typeColor : pal.textMuted, for: .normal)
+        peekTextSizeValueButton.accessibilityLabel = "Text Size \(state.fontSizePt) points"
+
+        peekTextSizeIncreaseButton.isEnabled = canIncrease
+        peekTextSizeIncreaseButton.alpha = canIncrease ? 1.0 : 0.35
+        peekTextSizeIncreaseButton.setTitleColor(pal.textPrimary, for: .normal)
     }
 
     private func updatePeekPane() {
@@ -1681,6 +1832,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         let commit = activeDisplayCommit()
         let pal = ThemePalette.forName(tunables.theme)
+        let typo = currentPeekTypography()
+        peekSourceLabel.font = PeekAttributedBuilder.sourceFont(fontFamily: tunables.fontFamily, typography: typo)
 
         switch state.pane {
         case .closed:
@@ -1691,6 +1844,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         case let .token(pick):
             peekPane.isHidden = false
             let tok = pick.primary
+            let tokKey = logicalTokenKey(for: tok, in: map)
             let filePath = commit.map { activeFilePath(for: tok, in: $0) } ?? (diveStack.last?.filePath ?? "")
 
             if showingRefsInPane, let refs = currentRefs, let sites = refs.sites, !sites.isEmpty {
@@ -1703,7 +1857,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     path: site.path,
                     line: site.line,
                     palette: pal,
-                    fontFamily: tunables.fontFamily
+                    fontFamily: tunables.fontFamily,
+                    typography: typo
                 ))
                 let goHint = !site.path.hasPrefix("/") ? " • tap header to Go" : ""
                 peekSourceLabel.text = "\(refs.source) • \(tag) • \(refs.latencyMs) ms\(goHint)"
@@ -1712,40 +1867,42 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     language: currentPeek?.language ?? "",
                     tabWidth: tunables.tabWidth
                 )
-                setPeekBody(doc, contentKey: "ref:\(tok.id):\(idx):\(site.path):\(site.line)")
+                setPeekBody(doc, contentKey: "ref:\(tokKey):\(idx):\(site.path):\(site.line)")
             } else {
                 setPeekHeader(PeekAttributedBuilder.tokenHeaderTitle(
                     token: tok,
                     palette: pal,
-                    fontFamily: tunables.fontFamily
+                    fontFamily: tunables.fontFamily,
+                    typography: typo
                 ))
                 if isLoadingPeek {
                     peekSourceLabel.text = "Asking live LSP • \(filePath):\(tok.lineNo)..."
-                    setPeekBody(PeekDocument.plain("", style: .muted), contentKey: "loading:\(tok.id)")
+                    setPeekBody(PeekDocument.plain("", style: .muted), contentKey: "loading:\(tokKey)")
                 } else if let peek = currentPeek, peek.found {
                     let goHint = (peek.definition?.inRepo == true) ? " • tap header to Go" : ""
                     peekSourceLabel.text = "\(peek.source) • \(peek.latencyMs) ms\(goHint)"
                     let doc = PeekDocument.build(peek: peek, tabWidth: tunables.tabWidth)
                     let defKey = peek.definition.map { "\($0.path):\($0.line)" } ?? ""
-                    setPeekBody(doc, contentKey: "peek:\(tok.id):\(peek.source):\(defKey)")
+                    setPeekBody(doc, contentKey: "peek:\(tokKey):\(peek.source):\(defKey)")
                 } else if liveReviewID != nil && tok.answerable {
                     let src = currentPeek?.source ?? "no answer"
                     peekSourceLabel.text = "\(src) • \(filePath):\(tok.lineNo)"
                     setPeekBody(
                         PeekDocument.plain("No definition or hover returned at this position.", style: .muted),
-                        contentKey: "empty:\(tok.id):\(src)"
+                        contentKey: "empty:\(tokKey):\(src)"
                     )
                 } else if tok.answerable {
                     peekSourceLabel.text = "Bundled fixture • \(filePath):\(tok.lineNo) (open live branch for gopls/rust-analyzer)"
                     setPeekBody(
                         PeekDocument.plain("Token: \(tok.text)\nPick->paint: \(String(format: "%.2f ms", codeCanvas.lastPickToPaintMs))", style: .muted),
-                        contentKey: "fixture:\(tok.id)"
+                        contentKey: "fixture:\(tokKey)"
                     )
                 } else {
                     peekSourceLabel.text = "text only • \(filePath):\(tok.lineNo)"
-                    setPeekBody(PeekDocument.plain("Use Copy or Fix below.", style: .muted), contentKey: "copy:\(tok.id)")
+                    setPeekBody(PeekDocument.plain("Use Copy or Fix below.", style: .muted), contentKey: "copy:\(tokKey)")
                 }
             }
+            updatePeekTextSizeControls()
             rebuildPeekActionBar()
             positionPeekPane(avoidingContentY: pick.primaryGlyphRect.minY, rowHeight: map.metrics.rowHeightPt)
 
@@ -1764,7 +1921,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 setPeekHeader(PeekAttributedBuilder.plainHeaderTitle(
                     headerText,
                     palette: pal,
-                    fontFamily: tunables.fontFamily
+                    fontFamily: tunables.fontFamily,
+                    typography: typo
                 ))
                 if !existingNotes.isEmpty {
                     peekSourceLabel.text = "Commit message • \(existingNotes.count) queued note\(existingNotes.count == 1 ? "" : "s")"
@@ -1777,7 +1935,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 setPeekHeader(PeekAttributedBuilder.plainHeaderTitle(
                     "Line \(lineNo)",
                     palette: pal,
-                    fontFamily: tunables.fontFamily
+                    fontFamily: tunables.fontFamily,
+                    typography: typo
                 ))
                 if existingNotes.isEmpty {
                     peekSourceLabel.text = liveReviewID != nil ? "Selected line • tap Fix to edit with agent" : "Selected line"
@@ -1815,8 +1974,16 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 }
             }
             let noteSig = existingNotes.map { "\($0.id):\($0.status)" }.joined(separator: ",")
-            let kindTag = isCommitMessageRow ? "msg" : "line"
-            setPeekBody(PeekDocument(lines: docLines), contentKey: "\(kindTag):\(rowIndex):\(lineNo):\(noteSig)")
+            let rowIdentity: String
+            if isCommitMessageRow {
+                rowIdentity = "msg:\(selectedRow?.commitMessageLine ?? lineNo)"
+            } else if let kind = selectedRow?.kind {
+                rowIdentity = "line:\(kind):\(lineNo)"
+            } else {
+                rowIdentity = "line:\(rowIndex):\(lineNo)"
+            }
+            setPeekBody(PeekDocument(lines: docLines), contentKey: "\(rowIdentity):\(noteSig)")
+            updatePeekTextSizeControls()
             rebuildPeekActionBar()
             positionPeekPane(avoidingContentY: map.rowTopY(rowIndex), rowHeight: map.metrics.rowHeightPt)
         }
@@ -1915,10 +2082,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     private func positionPeekPane(avoidingContentY contentY: Double, rowHeight: Double) {
+        let typo = currentPeekTypography()
         let localY = CGFloat(contentY) - codeCanvas.contentOffset.y
         let footerH: CGFloat = 44
-        let paneH: CGFloat = min(312, max(190, codeCanvas.bounds.height * 0.45))
-        let safeMargin = CGFloat(rowHeight * 2.2)
+        let paneH: CGFloat = min(332, max(190, codeCanvas.bounds.height * 0.45))
+        let safeMargin = CGFloat(rowHeight) + 14.0
         let paneX = codeCanvas.frame.minX + 12
         let paneW = codeCanvas.frame.width - 24
 
@@ -1935,13 +2103,52 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
         let hairline = 1.0 / max(1.0, traitCollection.displayScale)
         peekPane.frame = CGRect(x: paneX, y: paneY, width: paneW, height: paneH)
-        let closeSize: CGFloat = 28
-        peekCloseButton.frame = CGRect(x: paneW - closeSize - 10, y: 10, width: closeSize, height: closeSize)
-        peekHeadButton.frame = CGRect(x: 12, y: 10, width: max(60, paneW - closeSize - 28), height: 26)
-        peekSourceLabel.frame = CGRect(x: 12, y: 36, width: max(60, paneW - 24), height: 18)
+
+        let topPad: CGFloat = 10
+        let compactHeader = paneW < 420
+        let controlH: CGFloat = compactHeader ? 28 : 30
+        let headerH = max(controlH, CGFloat(typo.headerRowHeightPt))
+        let controlY = topPad + (headerH - controlH) * 0.5
+
+        let closeSize: CGFloat = controlH
+        let closeX = paneW - closeSize - 10
+        peekCloseButton.frame = CGRect(x: closeX, y: controlY, width: closeSize, height: closeSize)
+        peekCloseButton.layer.cornerRadius = closeSize * 0.5
+
+        let showValueLabel = paneW >= 360
+        let stepBtnW: CGFloat = compactHeader ? 30 : 34
+        let valueBtnW: CGFloat = showValueLabel ? (compactHeader ? 36 : 42) : 0
+        let boxW = stepBtnW * 2 + valueBtnW
+        let boxX = closeX - 8 - boxW
+        peekTextSizeBox.frame = CGRect(x: boxX, y: controlY, width: boxW, height: controlH)
+
+        let sepH: CGFloat = 14
+        let sepY = (controlH - sepH) * 0.5
+        peekTextSizeDecreaseButton.frame = CGRect(x: 0, y: 0, width: stepBtnW, height: controlH)
+        peekTextSizeSep1.frame = CGRect(x: stepBtnW, y: sepY, width: hairline, height: sepH)
+        if showValueLabel {
+            peekTextSizeValueButton.isHidden = false
+            peekTextSizeSep2.isHidden = false
+            peekTextSizeValueButton.frame = CGRect(x: stepBtnW, y: 0, width: valueBtnW, height: controlH)
+            peekTextSizeSep2.frame = CGRect(x: stepBtnW + valueBtnW, y: sepY, width: hairline, height: sepH)
+            peekTextSizeIncreaseButton.frame = CGRect(x: stepBtnW + valueBtnW, y: 0, width: stepBtnW, height: controlH)
+        } else {
+            peekTextSizeValueButton.isHidden = true
+            peekTextSizeSep2.isHidden = true
+            peekTextSizeIncreaseButton.frame = CGRect(x: stepBtnW, y: 0, width: stepBtnW, height: controlH)
+        }
+
+        peekHeadButton.frame = CGRect(x: 12, y: topPad, width: max(60, boxX - 20), height: headerH)
+
+        let sourceY = topPad + headerH + 2
+        let sourceH = CGFloat(typo.sourceRowHeightPt)
+        peekSourceLabel.frame = CGRect(x: 12, y: sourceY, width: max(60, paneW - 24), height: sourceH)
 
         let dividerY = paneH - footerH
-        peekBodyText.frame = CGRect(x: 12, y: 56, width: max(60, paneW - 24), height: max(40, dividerY - 60))
+        let bodyY = sourceY + sourceH + 2
+        peekBodyText.frame = CGRect(x: 12, y: bodyY, width: max(60, paneW - 24), height: max(40, dividerY - bodyY - 4))
+        clampPeekBodyScrollOffsetIfNeeded()
+
         peekActionDivider.frame = CGRect(x: 0, y: dividerY, width: paneW, height: hairline)
         peekActionScroll.frame = CGRect(x: 0, y: dividerY + hairline, width: paneW, height: footerH - hairline)
 
@@ -1950,6 +2157,19 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let contentW = max(paneW - 20, stackSize.width)
         peekActionStack.frame = CGRect(x: 10, y: 0, width: stackSize.width, height: peekActionScroll.bounds.height)
         peekActionScroll.contentSize = CGSize(width: contentW + 20, height: peekActionScroll.bounds.height)
+    }
+
+    private func clampPeekBodyScrollOffsetIfNeeded() {
+        let width = peekBodyText.bounds.width
+        let height = peekBodyText.bounds.height
+        guard width > 1 && height > 1 else { return }
+        let fitted = peekBodyText.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        let maxOffsetY = max(0, fitted.height - height)
+        let currentY = peekBodyText.contentOffset.y
+        let clampedY = max(0, min(maxOffsetY, currentY))
+        if abs(clampedY - currentY) > 0.5 {
+            peekBodyText.setContentOffset(CGPoint(x: 0, y: clampedY), animated: false)
+        }
     }
 
     private func updateBottomToolbar() {
@@ -2171,24 +2391,48 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         let lineNo = pick.primary.lineNo
         let charCol = pick.primary.sourceCharStart
-        let expectedTokID = pick.primary.id
+        let expectedFileIndex = pick.primary.fileIndex
+        let expectedRowKind: RowKind? = displayMap.flatMap { map in
+            (pick.primary.rowIndex >= 0 && pick.primary.rowIndex < map.rows.count)
+                ? map.rows[pick.primary.rowIndex].kind
+                : nil
+        }
+        let expectedDiveDepth = diveStack.count
 
         isLoadingPeek = true
         peekTask = Task { [weak self] in
             guard let self else { return }
+            let matchesCurrentPick: @MainActor () -> Bool = {
+                guard case let .token(cur) = self.state.pane,
+                      cur.primary.fileIndex == expectedFileIndex,
+                      cur.primary.lineNo == lineNo,
+                      cur.primary.sourceCharStart == charCol,
+                      self.diveStack.count == expectedDiveDepth,
+                      self.activeCommitSHA() == sha else {
+                    return false
+                }
+                if let expectedRowKind,
+                   let map = self.displayMap,
+                   cur.primary.rowIndex >= 0 && cur.primary.rowIndex < map.rows.count {
+                    return map.rows[cur.primary.rowIndex].kind == expectedRowKind
+                }
+                return true
+            }
             do {
                 let res = try await self.api.askPeek(reviewId: reviewID, sha: sha, path: filePath, line: lineNo, character: charCol)
                 guard !Task.isCancelled else { return }
-                if case let .token(cur) = self.state.pane, cur.primary.id == expectedTokID {
+                if matchesCurrentPick() {
                     self.isLoadingPeek = false
                     self.currentPeek = res
                     self.refreshAllUI()
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                self.isLoadingPeek = false
-                self.currentPeek = PeekResponse(found: false, source: "LSP error: \(error.localizedDescription)", language: "", hover: nil, definition: nil, latencyMs: 0)
-                self.refreshAllUI()
+                if matchesCurrentPick() {
+                    self.isLoadingPeek = false
+                    self.currentPeek = PeekResponse(found: false, source: "LSP error: \(error.localizedDescription)", language: "", hover: nil, definition: nil, latencyMs: 0)
+                    self.refreshAllUI()
+                }
             }
         }
     }
@@ -2319,20 +2563,13 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         case let .scrollToY(y):
             codeCanvas.setContentOffset(CGPoint(x: 0, y: CGFloat(y)), animated: false)
         case let .fontSizeChanged(newSize):
-            let anchor = map.readingLineAnchor(scrollY: oldScrollY, readingLineY: layoutMetrics.readingLineY)
+            let oldPane = state.pane
             rebuildDisplayMap()
-            let restoredY: Double?
-            if let newMap = displayMap, let anchor {
-                let y = newMap.scrollY(
-                    forAnchor: anchor,
-                    readingLineY: layoutMetrics.readingLineY,
-                    viewportHeight: layoutMetrics.codeRect.height
-                )
-                state.scrollY = y
-                restoredY = y
-            } else {
-                restoredY = nil
-            }
+            let restoredY = reanchorAfterDisplayMapRebuild(
+                oldMap: map,
+                oldPane: oldPane,
+                oldScrollY: oldScrollY
+            )
             if isPinchEvent && preferences.autoSaveFontSize {
                 saveDefaultFontSizePreference(newSize)
             }
@@ -2520,6 +2757,60 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         refreshAllUI()
     }
 
+    @objc private func tapPeekTextSizeDecrease() {
+        adjustFontSizeFromPeek(delta: -1)
+    }
+
+    @objc private func tapPeekTextSizeIncrease() {
+        adjustFontSizeFromPeek(delta: 1)
+    }
+
+    private func adjustFontSizeFromPeek(delta: Int) {
+        let target = ReaderPreferences.clampFontSize(
+            state.fontSizePt + delta,
+            min: tunables.minFontSizePt,
+            max: tunables.maxFontSizePt
+        )
+        guard target != state.fontSizePt else { return }
+        dispatch(.setFontSize(pt: target))
+        if preferences.autoSaveFontSize {
+            saveDefaultFontSizePreference(state.fontSizePt)
+            updateTextSizeButtonAppearance()
+            updatePeekTextSizeControls()
+        }
+    }
+
+    @objc private func tapPeekTextSizePopover() {
+        presentTextSizePopover(from: peekTextSizeValueButton, permittedArrowDirections: [.up, .down])
+    }
+
+    @objc private func handlePeekPinch(_ gr: UIPinchGestureRecognizer) {
+        switch gr.state {
+        case .began:
+            cumulativePeekPinchScale = 1.0
+            for pan in [peekBodyText.panGestureRecognizer, peekActionScroll.panGestureRecognizer] {
+                if pan.state == .began || pan.state == .changed {
+                    pan.isEnabled = false
+                    pan.isEnabled = true
+                }
+            }
+        case .changed:
+            cumulativePeekPinchScale *= gr.scale
+            gr.scale = 1.0
+            if cumulativePeekPinchScale >= 1.15 {
+                cumulativePeekPinchScale = 1.0
+                dispatch(.pinchFontSize(deltaSteps: 1))
+            } else if cumulativePeekPinchScale <= 0.87 {
+                cumulativePeekPinchScale = 1.0
+                dispatch(.pinchFontSize(deltaSteps: -1))
+            }
+        case .ended, .cancelled, .failed:
+            cumulativePeekPinchScale = 1.0
+        default:
+            break
+        }
+    }
+
     @objc private func tapToggleNavigator() {
         if isNavigatorOpen {
             dismissNavigator(animated: true)
@@ -2552,7 +2843,27 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         if gestureRecognizer === leftEdgePanGesture {
             return !preferences.showThumbRail && !isNavigatorOpen && !edgeAuditEnabled && state.screen == .code
         }
+        if gestureRecognizer === peekPinchGesture {
+            return !peekPane.isHidden && state.screen == .code
+        }
         return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        let peekPans: [UIGestureRecognizer] = [
+            peekBodyText.panGestureRecognizer,
+            peekActionScroll.panGestureRecognizer,
+        ]
+        if gestureRecognizer === peekPinchGesture && peekPans.contains(where: { $0 === otherGestureRecognizer }) {
+            return true
+        }
+        if otherGestureRecognizer === peekPinchGesture && peekPans.contains(where: { $0 === gestureRecognizer }) {
+            return true
+        }
+        return false
     }
 
     @objc private func handleLeftEdgeSwipe(_ gr: UIScreenEdgePanGestureRecognizer) {
@@ -3043,6 +3354,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         peekCloseButton.backgroundColor = pal.railButtonBackground
         peekSourceLabel.textColor = pal.typeColor
         peekActionDivider.backgroundColor = pal.border.withAlphaComponent(0.55)
+        updatePeekTextSizeControls()
         if state.pane == .closed {
             peekBodyText.textColor = pal.textPrimary
         }
@@ -3107,6 +3419,13 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     @objc private func openTextSizePopover() {
+        presentTextSizePopover(from: textSizeButton, permittedArrowDirections: .up)
+    }
+
+    private func presentTextSizePopover(
+        from sourceView: UIView,
+        permittedArrowDirections: UIPopoverArrowDirection
+    ) {
         let map = displayMap
         let collapsibleCount = (diveStack.isEmpty && state.screen == .code) ? (map?.collapsibleFileIndices.count ?? 0) : 0
         let collapsedCount = (diveStack.isEmpty && state.screen == .code && map != nil)
@@ -3172,9 +3491,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 guard let self else { return 0 }
                 self.preferences.showThumbRail = enabled
                 ReaderPreferencesStore.save(self.preferences)
-                self.syncLayoutMetricsIfNeeded()
+                let restoredY = self.syncLayoutMetricsIfNeeded()
                 self.view.setNeedsLayout()
-                self.refreshAllUI()
+                self.refreshAllUI(targetScrollY: restoredY)
                 return self.displayMap?.metrics.columns ?? self.currentMetrics().columns
             },
             onSetRailSide: { [weak self] side in
@@ -3207,9 +3526,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         host.modalPresentationStyle = .popover
         host.preferredContentSize = CGSize(width: 340, height: 560)
         if let pop = host.popoverPresentationController {
-            pop.sourceView = textSizeButton
-            pop.sourceRect = textSizeButton.bounds
-            pop.permittedArrowDirections = .up
+            pop.sourceView = sourceView
+            pop.sourceRect = sourceView.bounds
+            pop.permittedArrowDirections = permittedArrowDirections
         }
         present(host, animated: true)
     }
@@ -3760,6 +4079,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             edgeTouchLog: edgeTouchLog,
             onApplyTunables: { [weak self] updated in
                 guard let self else { return }
+                let oldMap = self.displayMap
+                let oldPane = self.state.pane
+                let oldScrollY = Double(self.codeCanvas.contentOffset.y)
                 self.serverTunables = updated
                 let effective = self.preferences.applying(to: updated)
                 self.tunables = effective
@@ -3767,7 +4089,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 self.applyThemeToChrome()
                 self.view.setNeedsLayout()
                 self.rebuildDisplayMap()
-                self.refreshAllUI()
+                let restoredY = oldMap.flatMap {
+                    self.reanchorAfterDisplayMapRebuild(oldMap: $0, oldPane: oldPane, oldScrollY: oldScrollY)
+                }
+                self.refreshAllUI(targetScrollY: restoredY)
             },
             onToggleEdgeAudit: { [weak self] enabled in
                 guard let self else { return }

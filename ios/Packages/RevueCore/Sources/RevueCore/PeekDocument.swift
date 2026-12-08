@@ -1,5 +1,38 @@
 import Foundation
 
+/// Scaled typography and header-row metrics for the peek/definitions pane across the full
+/// supported reader text size range (`8...24 pt`), matching the active code text size.
+public struct PeekTypographyMetrics: Equatable, Sendable {
+    public let bodyFontSizePt: Double
+    public let headerTitleFontSizePt: Double
+    public let headerMetaFontSizePt: Double
+    public let referencePathFontSizePt: Double
+    public let referencePrefixFontSizePt: Double
+    public let sourceFontSizePt: Double
+    public let proseLineSpacingPt: Double
+    public let codeLineSpacingPt: Double
+    public let headerRowHeightPt: Double
+    public let sourceRowHeightPt: Double
+
+    public init(
+        fontSizePt: Int,
+        min minPt: Int = ReaderPreferences.supportedMinFontSizePt,
+        max maxPt: Int = ReaderPreferences.supportedMaxFontSizePt
+    ) {
+        let body = Double(ReaderPreferences.clampFontSize(fontSizePt, min: minPt, max: maxPt))
+        self.bodyFontSizePt = body
+        self.headerTitleFontSizePt = Swift.min(28.0, Swift.max(10.0, (body * 1.15).rounded()))
+        self.headerMetaFontSizePt = Swift.min(20.0, Swift.max(8.0, (body * 0.87).rounded()))
+        self.referencePathFontSizePt = Swift.min(26.0, Swift.max(9.5, (body * 1.07).rounded()))
+        self.referencePrefixFontSizePt = Swift.min(22.0, Swift.max(8.5, (body * 0.93).rounded()))
+        self.sourceFontSizePt = Swift.min(17.0, Swift.max(8.0, (body * 0.78).rounded()))
+        self.proseLineSpacingPt = Swift.max(1.5, ((body * 0.17) * 2.0).rounded() / 2.0)
+        self.codeLineSpacingPt = Swift.max(1.0, ((body * 0.13) * 2.0).rounded() / 2.0)
+        self.headerRowHeightPt = Swift.max(24.0, ceil(self.headerTitleFontSizePt * 1.5))
+        self.sourceRowHeightPt = Swift.max(15.0, ceil(self.sourceFontSizePt * 1.5))
+    }
+}
+
 public enum PeekRunStyle: Equatable, Sendable {
     case plain
     case muted

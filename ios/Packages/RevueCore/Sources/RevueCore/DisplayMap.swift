@@ -1002,6 +1002,153 @@ public struct DisplayMap: Sendable {
         }
         return max(0, min(maxScroll, targetAnchorY - readingLineY))
     }
+
+    /// Returns the display row index anchored by an open `PaneState`, or `nil` when closed.
+    public static func paneRowIndex(_ pane: PaneState) -> Int? {
+        switch pane {
+        case .closed:
+            return nil
+        case let .token(pick):
+            return pick.primary.rowIndex
+        case let .line(rowIndex, _):
+            return rowIndex
+        }
+    }
+
+    /// Re-anchors an open `PaneState` after a `DisplayMap` rebuild (such as a text size or
+    /// viewport width change) so the peek/definitions pane stays open on the same token or
+    /// logical line with updated row indices and glyph rects.
+    public static func reanchorPane(
+        _ pane: PaneState,
+        from oldMap: DisplayMap,
+        to newMap: DisplayMap
+    ) -> PaneState {
+        switch pane {
+        case .closed:
+            return .closed
+
+        case let .line(oldRowIndex, lineNo):
+            guard oldRowIndex >= 0 && oldRowIndex < oldMap.rows.count else {
+                return .closed
+            }
+            let oldRow = oldMap.rows[oldRowIndex]
+            if let msgLine = oldRow.commitMessageLine {
+                if let exact = newMap.rows.first(where: {
+                    !$0.isWrappedContinuation && $0.commitMessageLine == msgLine && $0.kind == oldRow.kind
+                }) {
+                    return .line(rowIndex: exact.index, lineNo: lineNo)
+                }
+                if let fallback = newMap.rows.first(where: { $0.commitMessageLine == msgLine }) {
+                    return .line(rowIndex: fallback.index, lineNo: lineNo)
+                }
+                return .closed
+            }
+            if let exact = newMap.rows.first(where: { !$0.isWrappedContinuation && $0.kind == oldRow.kind }) {
+                return .line(rowIndex: exact.index, lineNo: lineNo)
+            }
+            if let fallback = newMap.rows.first(where: { $0.kind == oldRow.kind }) {
+                return .line(rowIndex: fallback.index, lineNo: lineNo)
+            }
+            return .closed
+
+        case let .token(pick):
+            guard let newPrimary = matchToken(pick.primary, from: oldMap, to: newMap) else {
+                return .closed
+            }
+            let newSecondary = pick.secondary
+                .flatMap { matchToken($0, from: oldMap, to: newMap) }
+                .flatMap { $0.id == newPrimary.id ? nil : $0 }
+            let newRect = TokenPicker.glyphRect(for: newPrimary, in: newMap)
+            return .token(PickResult(
+                primary: newPrimary,
+                secondary: newSecondary,
+                primaryGlyphRect: newRect
+            ))
+        }
+    }
+
+    /// Computes a scroll offset after a layout rebuild that pins an on-screen open pane's
+    /// target row at its prior screen Y so the definitions/peek pane stays steady while resizing.
+    /// Returns `nil` when `oldPane` is closed, cannot be matched, or was scrolled off-screen.
+    public static func scrollYPreservingPane(
+        oldPane: PaneState,
+        newPane: PaneState,
+        oldMap: DisplayMap,
+        newMap: DisplayMap,
+        oldScrollY: Double,
+        viewportHeight: Double
+    ) -> Double? {
+        guard let oldRowIdx = paneRowIndex(oldPane),
+              let newRowIdx = paneRowIndex(newPane),
+              oldRowIdx >= 0 && oldRowIdx < oldMap.rows.count,
+              newRowIdx >= 0 && newRowIdx < newMap.rows.count else {
+            return nil
+        }
+        let oldScreenY = oldMap.rowTopY(oldRowIdx) - oldScrollY
+        let oldRowH = oldMap.rows[oldRowIdx].heightPt
+        guard oldScreenY >= -oldRowH && oldScreenY <= viewportHeight else {
+            return nil
+        }
+        let newTopY = newMap.rowTopY(newRowIdx)
+        let maxScroll = max(0, newMap.totalHeightPt - viewportHeight)
+        return max(0, min(maxScroll, newTopY - oldScreenY))
+    }
+
+    private static func matchToken(
+        _ oldToken: RenderToken,
+        from oldMap: DisplayMap,
+        to newMap: DisplayMap
+    ) -> RenderToken? {
+        let candidateRows: [DisplayRow]
+        if oldToken.rowIndex >= 0 && oldToken.rowIndex < oldMap.rows.count {
+            let oldKind = oldMap.rows[oldToken.rowIndex].kind
+            let sameKind = newMap.rows.filter { $0.kind == oldKind }
+            if !sameKind.isEmpty {
+                candidateRows = sameKind
+            } else {
+                candidateRows = newMap.rows.filter { row in
+                    row.tokens.contains(where: { $0.fileIndex == oldToken.fileIndex && $0.lineNo == oldToken.lineNo })
+                }
+            }
+        } else {
+            candidateRows = newMap.rows.filter { row in
+                row.tokens.contains(where: { $0.fileIndex == oldToken.fileIndex && $0.lineNo == oldToken.lineNo })
+            }
+        }
+
+        let candidates = candidateRows.flatMap(\.tokens)
+        guard !candidates.isEmpty else { return nil }
+
+        if let exact = candidates.first(where: {
+            $0.sourceCharStart == oldToken.sourceCharStart
+                && $0.sourceCharEnd == oldToken.sourceCharEnd
+                && $0.text == oldToken.text
+        }) {
+            return exact
+        }
+
+        if let sameStart = candidates.first(where: { $0.sourceCharStart == oldToken.sourceCharStart }) {
+            return sameStart
+        }
+
+        var bestOverlapToken: RenderToken?
+        var bestOverlapLen = 0
+        for tok in candidates {
+            let lo = max(tok.sourceCharStart, oldToken.sourceCharStart)
+            let hi = min(tok.sourceCharEnd, oldToken.sourceCharEnd)
+            let overlap = hi - lo
+            if overlap > bestOverlapLen
+                || (overlap > 0 && overlap == bestOverlapLen && tok.answerable && bestOverlapToken?.answerable == false) {
+                bestOverlapLen = overlap
+                bestOverlapToken = tok
+            }
+        }
+        if let bestOverlapToken {
+            return bestOverlapToken
+        }
+
+        return candidates.first(where: { $0.text == oldToken.text })
+    }
 }
 
 /// Identifies the logical row sitting at the reading line across DisplayMap rebuilds.
