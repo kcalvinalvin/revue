@@ -95,7 +95,42 @@ func TestReviewRegisterDecideRebaseAndReadFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFileAtCommit: %v", err)
 	}
-	if fc.Language != "go" || len(fc.Lines) != 4 {
-		t.Fatalf("unexpected file content: lang=%s lines=%d", fc.Language, len(fc.Lines))
+	if fc.Language != "go" || len(fc.Lines) != 4 || fc.TotalLines != 4 || fc.StartLine != 1 || fc.EndLine != 4 {
+		t.Fatalf("unexpected file content: lang=%s lines=%d total=%d start=%d end=%d", fc.Language, len(fc.Lines), fc.TotalLines, fc.StartLine, fc.EndLine)
+	}
+
+	// Read a 1-based inclusive line slice for diff hunk context expansion
+	sliceFC, err := mgr.ReadFileRangeAtCommit(ctx, reg.ID, sha1, "math.go", 2, 3)
+	if err != nil {
+		t.Fatalf("ReadFileRangeAtCommit(2,3): %v", err)
+	}
+	if sliceFC.TotalLines != 4 || sliceFC.StartLine != 2 || sliceFC.EndLine != 3 || len(sliceFC.Lines) != 2 {
+		t.Fatalf("unexpected sliced file content: %+v", sliceFC)
+	}
+	if sliceFC.Lines[0].NewNo != 2 || sliceFC.Lines[1].NewNo != 3 {
+		t.Fatalf("expected line numbers 2..3, got %d..%d", sliceFC.Lines[0].NewNo, sliceFC.Lines[1].NewNo)
+	}
+
+	// End past EOF clamps cleanly
+	clampedFC, err := mgr.ReadFileRangeAtCommit(ctx, reg.ID, sha1, "math.go", 3, 99)
+	if err != nil {
+		t.Fatalf("ReadFileRangeAtCommit(3,99): %v", err)
+	}
+	if clampedFC.TotalLines != 4 || clampedFC.StartLine != 3 || clampedFC.EndLine != 4 || len(clampedFC.Lines) != 2 {
+		t.Fatalf("unexpected clamped file content: %+v", clampedFC)
+	}
+
+	// Start past EOF returns empty slice with exact TotalLines (no error)
+	eofFC, err := mgr.ReadFileRangeAtCommit(ctx, reg.ID, sha1, "math.go", 10, 20)
+	if err != nil {
+		t.Fatalf("ReadFileRangeAtCommit(10,20): %v", err)
+	}
+	if eofFC.TotalLines != 4 || len(eofFC.Lines) != 0 {
+		t.Fatalf("expected empty EOF response with TotalLines=4, got %+v", eofFC)
+	}
+
+	// Inverted range fails cleanly
+	if _, err := mgr.ReadFileRangeAtCommit(ctx, reg.ID, sha1, "math.go", 4, 2); err == nil {
+		t.Fatalf("expected error for end < start")
 	}
 }

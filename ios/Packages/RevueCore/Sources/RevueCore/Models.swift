@@ -502,12 +502,37 @@ public struct FileContent: Codable, Equatable, Sendable {
     public let sha: String
     public let language: String
     public let lines: [DiffLine]
+    public let totalLines: Int?
+    public let startLine: Int?
+    public let endLine: Int?
 
-    public init(path: String, sha: String, language: String, lines: [DiffLine]) {
+    public init(
+        path: String,
+        sha: String,
+        language: String,
+        lines: [DiffLine],
+        totalLines: Int? = nil,
+        startLine: Int? = nil,
+        endLine: Int? = nil
+    ) {
         self.path = path
         self.sha = sha
         self.language = language
         self.lines = lines
+        self.totalLines = totalLines
+        self.startLine = startLine
+        self.endLine = endLine
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.path = try c.decode(String.self, forKey: .path)
+        self.sha = try c.decode(String.self, forKey: .sha)
+        self.language = try c.decodeIfPresent(String.self, forKey: .language) ?? ""
+        self.lines = try c.decodeIfPresent([DiffLine].self, forKey: .lines) ?? []
+        self.totalLines = try c.decodeIfPresent(Int.self, forKey: .totalLines)
+        self.startLine = try c.decodeIfPresent(Int.self, forKey: .startLine)
+        self.endLine = try c.decodeIfPresent(Int.self, forKey: .endLine)
     }
 }
 

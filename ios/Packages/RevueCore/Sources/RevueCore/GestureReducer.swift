@@ -99,6 +99,7 @@ public enum ReducerEvent: Equatable, Sendable {
     case tapCode(point: Point2D, pressDurationMs: Int)
     case tapGutter(rowIndex: Int, lineNo: Int, pressDurationMs: Int)
     case tapFileHeader(fileIndex: Int, pressDurationMs: Int)
+    case tapHunkContext(target: ContextGapTarget, pressDurationMs: Int)
     case setAllFilesCollapsed(collapsed: Bool)
     case tapOrChip
     case tapRailKey(RailKey, pressDurationMs: Int, nowMs: Int64)
@@ -122,6 +123,7 @@ public enum ReducerEffect: Equatable, Sendable {
     case scrollToY(Double)
     case fontSizeChanged(Int)
     case fileCollapseChanged(anchorFileIndex: Int?, collapsed: Bool)
+    case expandHunkContext(target: ContextGapTarget)
     case decisionRecorded(commitIndex: Int, decision: CommitDecision)
     case decisionUndone(commitIndex: Int)
     case pushConfirmed
@@ -209,16 +211,25 @@ public enum GestureReducer {
             if pressDurationMs > tunables.restThresholdMs {
                 return .none
             }
-            if let rowIdx = map.exactRowIndex(atY: point.y),
-               case let .fileHeader(fileIndex) = map.rows[rowIdx].kind {
-                if map.rows[rowIdx].disclosure != .none {
-                    let nowCollapsed = state.toggleFileCollapsed(fileIndex, inScope: map.commitSHA)
+            if let rowIdx = map.exactRowIndex(atY: point.y) {
+                if case let .fileHeader(fileIndex) = map.rows[rowIdx].kind {
+                    if map.rows[rowIdx].disclosure != .none {
+                        let nowCollapsed = state.toggleFileCollapsed(fileIndex, inScope: map.commitSHA)
+                        state.pane = .closed
+                        state.loupeToken = nil
+                        return .fileCollapseChanged(anchorFileIndex: fileIndex, collapsed: nowCollapsed)
+                    }
+                    state.pane = .closed
+                    return .none
+                }
+                if case .hunkHeader = map.rows[rowIdx].kind {
                     state.pane = .closed
                     state.loupeToken = nil
-                    return .fileCollapseChanged(anchorFileIndex: fileIndex, collapsed: nowCollapsed)
+                    if let control = map.rows[rowIdx].contextControl, !control.isLoading {
+                        return .expandHunkContext(target: control.target)
+                    }
+                    return .none
                 }
-                state.pane = .closed
-                return .none
             }
             let current: RenderToken?
             if case let .token(existing) = state.pane {
@@ -240,16 +251,28 @@ public enum GestureReducer {
 
         case let .tapGutter(rowIndex, lineNo, pressDurationMs):
             guard state.screen == .code else { return .none }
-            if rowIndex >= 0 && rowIndex < map.rows.count,
-               case let .fileHeader(fileIndex) = map.rows[rowIndex].kind,
-               map.rows[rowIndex].disclosure != .none {
-                if pressDurationMs > tunables.restThresholdMs {
+            if rowIndex >= 0 && rowIndex < map.rows.count {
+                if case let .fileHeader(fileIndex) = map.rows[rowIndex].kind,
+                   map.rows[rowIndex].disclosure != .none {
+                    if pressDurationMs > tunables.restThresholdMs {
+                        return .none
+                    }
+                    let nowCollapsed = state.toggleFileCollapsed(fileIndex, inScope: map.commitSHA)
+                    state.pane = .closed
+                    state.loupeToken = nil
+                    return .fileCollapseChanged(anchorFileIndex: fileIndex, collapsed: nowCollapsed)
+                }
+                if case .hunkHeader = map.rows[rowIndex].kind {
+                    if pressDurationMs > tunables.restThresholdMs {
+                        return .none
+                    }
+                    state.pane = .closed
+                    state.loupeToken = nil
+                    if let control = map.rows[rowIndex].contextControl, !control.isLoading {
+                        return .expandHunkContext(target: control.target)
+                    }
                     return .none
                 }
-                let nowCollapsed = state.toggleFileCollapsed(fileIndex, inScope: map.commitSHA)
-                state.pane = .closed
-                state.loupeToken = nil
-                return .fileCollapseChanged(anchorFileIndex: fileIndex, collapsed: nowCollapsed)
             }
             if pressDurationMs > tunables.gutterMaxPressMs {
                 return .none
@@ -269,6 +292,20 @@ public enum GestureReducer {
             state.pane = .closed
             state.loupeToken = nil
             return .fileCollapseChanged(anchorFileIndex: fileIndex, collapsed: nowCollapsed)
+
+        case let .tapHunkContext(target, pressDurationMs):
+            guard state.screen == .code else { return .none }
+            if pressDurationMs > tunables.restThresholdMs {
+                return .none
+            }
+            guard let row = map.hunkHeaderRow(for: target),
+                  let control = row.contextControl,
+                  !control.isLoading else {
+                return .none
+            }
+            state.pane = .closed
+            state.loupeToken = nil
+            return .expandHunkContext(target: target)
 
         case let .setAllFilesCollapsed(collapsed):
             guard state.screen == .code, !map.collapsibleFileIndices.isEmpty else { return .none }

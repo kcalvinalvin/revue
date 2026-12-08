@@ -97,6 +97,7 @@ public struct DisplayRow: Equatable, Sendable {
     public let tokens: [RenderToken]
     public let hasEscapedInvisible: Bool
     public let disclosure: RowDisclosure
+    public let contextControl: HunkContextControl?
 
     public init(
         index: Int,
@@ -108,7 +109,8 @@ public struct DisplayRow: Equatable, Sendable {
         heightPt: Double,
         tokens: [RenderToken],
         hasEscapedInvisible: Bool,
-        disclosure: RowDisclosure = .none
+        disclosure: RowDisclosure = .none,
+        contextControl: HunkContextControl? = nil
     ) {
         self.index = index
         self.kind = kind
@@ -120,6 +122,7 @@ public struct DisplayRow: Equatable, Sendable {
         self.tokens = tokens
         self.hasEscapedInvisible = hasEscapedInvisible
         self.disclosure = disclosure
+        self.contextControl = contextControl
     }
 }
 
@@ -168,10 +171,30 @@ public struct DisplayMap: Sendable {
     public var totalHeightPt: Double { prefixY.last ?? 0 }
 
     public static func build(
-        commit: Commit,
+        expanded: ExpandedCommitResult,
         metrics: GridMetrics,
         cacheKey: String? = nil,
         collapsedFiles: Set<Int> = []
+    ) -> DisplayMap {
+        build(
+            commit: expanded.commit,
+            metrics: metrics,
+            cacheKey: cacheKey,
+            collapsedFiles: collapsedFiles,
+            hunkLeadingControlsByFile: expanded.hunkLeadingControlsByFile,
+            trailingControlsByFile: expanded.trailingControlsByFile,
+            trailingHeaderTextByFile: expanded.trailingHeaderTextByFile
+        )
+    }
+
+    public static func build(
+        commit: Commit,
+        metrics: GridMetrics,
+        cacheKey: String? = nil,
+        collapsedFiles: Set<Int> = [],
+        hunkLeadingControlsByFile: [[HunkContextControl?]]? = nil,
+        trailingControlsByFile: [HunkContextControl?]? = nil,
+        trailingHeaderTextByFile: [String?]? = nil
     ) -> DisplayMap {
         var rows: [DisplayRow] = []
         var prefixY: [Double] = [0]
@@ -188,7 +211,8 @@ public struct DisplayMap: Sendable {
             heightPt: Double? = nil,
             tokens: [RenderToken] = [],
             escapedInvisible: Bool = false,
-            disclosure: RowDisclosure = .none
+            disclosure: RowDisclosure = .none,
+            contextControl: HunkContextControl? = nil
         ) {
             let h = heightPt ?? metrics.rowHeightPt
             let idx = rows.count
@@ -202,7 +226,8 @@ public struct DisplayMap: Sendable {
                 heightPt: h,
                 tokens: tokens,
                 hasEscapedInvisible: escapedInvisible,
-                disclosure: disclosure
+                disclosure: disclosure,
+                contextControl: contextControl
             ))
             prefixY.append((prefixY.last ?? 0) + h)
         }
@@ -258,13 +283,23 @@ public struct DisplayMap: Sendable {
             )
 
             if !isCollapsed {
+                let expandableHunkHeight = max(28.0, metrics.rowHeightPt * 1.35)
+                let plainHunkHeight = metrics.rowHeightPt * 1.25
+                let fileLeadingControls: [HunkContextControl?]? = (hunkLeadingControlsByFile != nil && fi < hunkLeadingControlsByFile!.count)
+                    ? hunkLeadingControlsByFile![fi]
+                    : nil
+
                 for (hi, hunk) in file.hunks.enumerated() {
                     let sectionText = hunk.section.map { $0.isEmpty ? "" : "  \($0)" } ?? ""
                     let hunkTitle = "@@ -\(hunk.oldStart),\(hunk.oldCount) +\(hunk.newStart),\(hunk.newCount) @@\(sectionText)"
+                    let leadingControl: HunkContextControl? = (fileLeadingControls != nil && hi < fileLeadingControls!.count)
+                        ? fileLeadingControls![hi]
+                        : nil
                     appendRow(
                         kind: .hunkHeader(fileIndex: fi, hunkIndex: hi),
                         text: hunkTitle,
-                        heightPt: metrics.rowHeightPt * 1.25
+                        heightPt: (leadingControl != nil) ? expandableHunkHeight : plainHunkHeight,
+                        contextControl: leadingControl
                     )
 
                     for (li, line) in hunk.lines.enumerated() {
@@ -288,6 +323,23 @@ public struct DisplayMap: Sendable {
                             )
                         }
                     }
+                }
+
+                if let trailingControls = trailingControlsByFile,
+                   fi < trailingControls.count,
+                   let trailingCtrl = trailingControls[fi] {
+                    let trailingText: String
+                    if let texts = trailingHeaderTextByFile, fi < texts.count, let t = texts[fi], !t.isEmpty {
+                        trailingText = t
+                    } else {
+                        trailingText = "@@ ... @@  more context below"
+                    }
+                    appendRow(
+                        kind: .hunkHeader(fileIndex: fi, hunkIndex: file.hunks.count),
+                        text: trailingText,
+                        heightPt: expandableHunkHeight,
+                        contextControl: trailingCtrl
+                    )
                 }
             }
 
@@ -780,6 +832,88 @@ public struct DisplayMap: Sendable {
             }
         }
         return nil
+    }
+
+    /// Finds the display row index of the expandable hunk/context row matching `target`.
+    public func hunkHeaderRowIndex(for target: ContextGapTarget) -> Int? {
+        rows.firstIndex(where: { $0.contextControl?.target == target })
+    }
+
+    /// Returns the expandable hunk/context DisplayRow matching `target`.
+    public func hunkHeaderRow(for target: ContextGapTarget) -> DisplayRow? {
+        guard let idx = hunkHeaderRowIndex(for: target) else { return nil }
+        return rows[idx]
+    }
+
+    /// Finds the first non-wrapped `.code` row in `fileIndex` matching 1-based `newNo`.
+    public func rowIndex(inFile fileIndex: Int, forNewLineNo targetLine: Int) -> Int? {
+        for r in rows {
+            guard !r.isWrappedContinuation else { continue }
+            if case let .code(fi, _, _, _) = r.kind, fi == fileIndex, r.newNo == targetLine {
+                return r.index
+            }
+        }
+        return nil
+    }
+
+    /// Computes a smooth, predictable scroll offset after expanding diff hunk context:
+    /// - `.up` (leading gap): keeps the `@@` row pinned under the user's finger (nudging up only if near viewport bottom)
+    ///   so newly revealed context lines unfold cleanly directly below the tapped bar.
+    /// - `.both` (inter-hunk gap): pins the `@@` row at its exact screen Y so upper lines expand upward and lower lines
+    ///   expand downward around the user's finger; if the hunks merge cleanly, anchors to the first newly bridged line.
+    /// - `.down` (trailing gap): keeps the last line above the bar steady (nudging gently if near viewport bottom)
+    ///   so newly revealed lines appear immediately below.
+    public static func scrollYAfterContextExpansion(
+        oldMap: DisplayMap,
+        newMap: DisplayMap,
+        oldScrollY: Double,
+        viewportHeight: Double,
+        target: ContextGapTarget,
+        direction: ContextGapDirection,
+        anchorNewLineNo: Int?
+    ) -> Double {
+        let maxScroll = max(0, newMap.totalHeightPt - viewportHeight)
+        guard let oldRowIdx = oldMap.hunkHeaderRowIndex(for: target) else {
+            return max(0, min(maxScroll, oldScrollY))
+        }
+        let oldTopY = oldMap.rowTopY(oldRowIdx)
+        let oldScreenY = oldTopY - oldScrollY
+
+        switch direction {
+        case .up:
+            let desiredScreenY = min(oldScreenY, viewportHeight * 0.55)
+            if let newRowIdx = newMap.hunkHeaderRowIndex(for: target) {
+                let newTopY = newMap.rowTopY(newRowIdx)
+                return max(0, min(maxScroll, newTopY - desiredScreenY))
+            }
+            if let hunk0Idx = newMap.rows.firstIndex(where: { $0.kind == .hunkHeader(fileIndex: target.fileIndex, hunkIndex: 0) }) {
+                let newTopY = newMap.rowTopY(hunk0Idx)
+                return max(0, min(maxScroll, newTopY - desiredScreenY))
+            }
+            return max(0, min(maxScroll, oldScrollY))
+
+        case .both:
+            if let newRowIdx = newMap.hunkHeaderRowIndex(for: target) {
+                let newTopY = newMap.rowTopY(newRowIdx)
+                return max(0, min(maxScroll, newTopY - oldScreenY))
+            }
+            if let anchorLine = anchorNewLineNo,
+               let newLineRowIdx = newMap.rowIndex(inFile: target.fileIndex, forNewLineNo: anchorLine) {
+                let newTopY = newMap.rowTopY(newLineRowIdx)
+                let desiredScreenY = min(oldScreenY, viewportHeight * 0.55)
+                return max(0, min(maxScroll, newTopY - desiredScreenY))
+            }
+            return max(0, min(maxScroll, oldScrollY))
+
+        case .down:
+            if let anchorLine = anchorNewLineNo,
+               let newLineRowIdx = newMap.rowIndex(inFile: target.fileIndex, forNewLineNo: anchorLine) {
+                let newTopY = newMap.rowTopY(newLineRowIdx)
+                let desiredScreenY = min(oldScreenY, viewportHeight * 0.65)
+                return max(0, min(maxScroll, newTopY - desiredScreenY))
+            }
+            return max(0, min(maxScroll, oldScrollY))
+        }
     }
 
     /// Captures the logical line sitting at the reading line so a font-size relayout keeps it pinned.

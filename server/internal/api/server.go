@@ -291,7 +291,28 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing path query param", http.StatusBadRequest)
 		return
 	}
-	fc, err := s.cfg.Reviews.ReadFileAtCommit(r.Context(), id, sha, path)
+	var startLine, endLine int
+	if rawStart := strings.TrimSpace(r.URL.Query().Get("start")); rawStart != "" {
+		n, err := strconv.Atoi(rawStart)
+		if err != nil || n < 1 {
+			http.Error(w, "invalid start query param: must be >= 1", http.StatusBadRequest)
+			return
+		}
+		startLine = n
+	}
+	if rawEnd := strings.TrimSpace(r.URL.Query().Get("end")); rawEnd != "" {
+		n, err := strconv.Atoi(rawEnd)
+		if err != nil || n < 1 {
+			http.Error(w, "invalid end query param: must be >= 1", http.StatusBadRequest)
+			return
+		}
+		endLine = n
+	}
+	if startLine > 0 && endLine > 0 && endLine < startLine {
+		http.Error(w, "invalid range: end must be >= start", http.StatusBadRequest)
+		return
+	}
+	fc, err := s.cfg.Reviews.ReadFileRangeAtCommit(r.Context(), id, sha, path, startLine, endLine)
 	if err != nil {
 		writeReviewError(w, err)
 		return

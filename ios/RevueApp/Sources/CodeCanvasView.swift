@@ -8,6 +8,7 @@ protocol CodeCanvasDelegate: AnyObject {
     func codeCanvas(_ canvas: CodeCanvasView, didTapCodeAt contentPoint: Point2D, pressDurationMs: Int)
     func codeCanvas(_ canvas: CodeCanvasView, didTapGutterRow rowIndex: Int, lineNo: Int, pressDurationMs: Int)
     func codeCanvas(_ canvas: CodeCanvasView, didTapFileHeader fileIndex: Int, pressDurationMs: Int)
+    func codeCanvas(_ canvas: CodeCanvasView, didTapHunkContext target: ContextGapTarget, pressDurationMs: Int)
     func codeCanvas(_ canvas: CodeCanvasView, didStartLoupeAt contentPoint: Point2D)
     func codeCanvas(_ canvas: CodeCanvasView, didMoveLoupeTo contentPoint: Point2D)
     func codeCanvas(_ canvas: CodeCanvasView, didEndLoupeAt contentPoint: Point2D)
@@ -139,6 +140,11 @@ private final class CodeRowLayer: CALayer {
             let dividerColor = isStickyOverlay ? palette.border : palette.border.withAlphaComponent(0.65)
             ctx.setFillColor(dividerColor.cgColor)
             ctx.fill(CGRect(x: 0, y: bounds.height - dividerH, width: bounds.width, height: dividerH))
+        } else if case .hunkHeader = row.kind, row.contextControl != nil {
+            let dividerH: CGFloat = 1.0 / max(1.0, contentsScale)
+            ctx.setFillColor(palette.border.withAlphaComponent(0.38).cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: bounds.width, height: dividerH))
+            ctx.fill(CGRect(x: 0, y: bounds.height - dividerH, width: bounds.width, height: dividerH))
         }
 
         // Crisp vector disclosure chevron in the gutter for collapsible file headers
@@ -165,6 +171,53 @@ private final class CodeRowLayer: CALayer {
                 ctx.strokePath()
             case .none:
                 break
+            }
+            ctx.restoreGState()
+        } else if let control = row.contextControl {
+            // Crisp vector expand chevrons in the gutter for tappable hunk context headers
+            let cx = gutterWidth * 0.5
+            let cy = bounds.height * 0.5
+            ctx.saveGState()
+            if control.isLoading {
+                ctx.setFillColor(palette.typeColor.withAlphaComponent(0.75).cgColor)
+                let r: CGFloat = 1.6
+                for dx in [-5.0, 0.0, 5.0] as [CGFloat] {
+                    ctx.fillEllipse(in: CGRect(x: cx + dx - r, y: cy - r, width: r * 2, height: r * 2))
+                }
+            } else {
+                let half: CGFloat = 4.0
+                ctx.setLineWidth(1.75)
+                ctx.setLineCap(.round)
+                ctx.setLineJoin(.round)
+                ctx.setStrokeColor(palette.typeColor.withAlphaComponent(0.88).cgColor)
+                switch control.direction {
+                case .up:
+                    for yOff in [-2.2, 2.3] as [CGFloat] {
+                        let y0 = cy + yOff
+                        ctx.move(to: CGPoint(x: cx - half, y: y0 + 1.5))
+                        ctx.addLine(to: CGPoint(x: cx, y: y0 - 2.0))
+                        ctx.addLine(to: CGPoint(x: cx + half, y: y0 + 1.5))
+                    }
+                    ctx.strokePath()
+                case .down:
+                    for yOff in [-2.3, 2.2] as [CGFloat] {
+                        let y0 = cy + yOff
+                        ctx.move(to: CGPoint(x: cx - half, y: y0 - 1.5))
+                        ctx.addLine(to: CGPoint(x: cx, y: y0 + 2.0))
+                        ctx.addLine(to: CGPoint(x: cx + half, y: y0 - 1.5))
+                    }
+                    ctx.strokePath()
+                case .both:
+                    let yTop = cy - 2.6
+                    ctx.move(to: CGPoint(x: cx - half, y: yTop + 1.4))
+                    ctx.addLine(to: CGPoint(x: cx, y: yTop - 2.0))
+                    ctx.addLine(to: CGPoint(x: cx + half, y: yTop + 1.4))
+                    let yBot = cy + 2.6
+                    ctx.move(to: CGPoint(x: cx - half, y: yBot - 1.4))
+                    ctx.addLine(to: CGPoint(x: cx, y: yBot + 2.0))
+                    ctx.addLine(to: CGPoint(x: cx + half, y: yBot - 1.4))
+                    ctx.strokePath()
+                }
             }
             ctx.restoreGState()
         }
@@ -246,22 +299,33 @@ private final class CodeRowLayer: CALayer {
 
         let ctLine = CTLineCreateWithAttributedString(attributed)
 
-        // Right-aligned collapsed summary pill badge on collapsed file headers
+        // Right-aligned pill badge on collapsed file headers and expandable hunk context headers
         var headerRightReserved: CGFloat = 0
+        let rightPill: (text: String, textColor: UIColor, borderColor: UIColor)?
         if case .fileHeader = row.kind, case let .collapsed(hiddenLines, _) = row.disclosure {
             let badgeText = hiddenLines > 0 ? "collapsed (\(hiddenLines)L)" : "collapsed"
+            rightPill = (badgeText, palette.textMuted, palette.border)
+        } else if case .hunkHeader = row.kind, let control = row.contextControl {
+            let textColor = control.isLoading ? palette.textMuted : palette.typeColor
+            let borderColor = control.isLoading ? palette.border : palette.typeColor.withAlphaComponent(0.45)
+            rightPill = (control.badgeText, textColor, borderColor)
+        } else {
+            rightPill = nil
+        }
+
+        if let pill = rightPill {
             let badgeAttrs: [NSAttributedString.Key: Any] = [
                 NSAttributedString.Key(kCTFontAttributeName as String): gutterFont,
-                NSAttributedString.Key(kCTForegroundColorAttributeName as String): palette.textMuted.cgColor,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): pill.textColor.cgColor,
             ]
-            let badgeAttrStr = NSAttributedString(string: badgeText, attributes: badgeAttrs)
+            let badgeAttrStr = NSAttributedString(string: pill.text, attributes: badgeAttrs)
             let badgeCTLine = CTLineCreateWithAttributedString(badgeAttrStr)
             let badgeTextW = CGFloat(CTLineGetTypographicBounds(badgeCTLine, nil, nil, nil))
             let badgePadX: CGFloat = 8.0
             let badgeW = badgeTextW + badgePadX * 2.0
             let gAscent = CTFontGetAscent(gutterFont)
             let gDescent = CTFontGetDescent(gutterFont)
-            let badgeH = min(bounds.height - 8.0, max(18.0, gAscent + gDescent + 6.0))
+            let badgeH = min(bounds.height - 6.0, max(16.0, gAscent + gDescent + 5.0))
             let rightMargin: CGFloat = 10.0
             let badgeX = bounds.width - rightMargin - badgeW
             let badgeY = (bounds.height - badgeH) * 0.5
@@ -273,7 +337,7 @@ private final class CodeRowLayer: CALayer {
                 ctx.setFillColor(palette.railButtonBackground.cgColor)
                 ctx.fillPath()
                 ctx.addPath(pillPath)
-                ctx.setStrokeColor(palette.border.cgColor)
+                ctx.setStrokeColor(pill.borderColor.cgColor)
                 ctx.setLineWidth(1.0)
                 ctx.strokePath()
 
@@ -343,6 +407,25 @@ private final class CodeRowLayer: CALayer {
                 ])
                 let ellipsisLine = CTLineCreateWithAttributedString(ellipsisAttr)
                 drawnLine = CTLineCreateTruncatedLine(ctLine, Double(availW), .middle, ellipsisLine) ?? ctLine
+            } else {
+                drawnLine = ctLine
+            }
+            ctx.saveGState()
+            ctx.clip(to: CGRect(x: gutterWidth, y: 0, width: availW, height: bounds.height))
+            ctx.textPosition = CGPoint(x: gutterWidth, y: baselineY)
+            CTLineDraw(drawnLine, ctx)
+            ctx.restoreGState()
+        } else if case .hunkHeader = row.kind {
+            let availW = max(24.0, bounds.width - gutterWidth - headerRightReserved - 8.0)
+            let fullW = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+            let drawnLine: CTLine
+            if fullW > availW {
+                let ellipsisAttr = NSAttributedString(string: "...", attributes: [
+                    NSAttributedString.Key(kCTFontAttributeName as String): font,
+                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): baseColor.cgColor,
+                ])
+                let ellipsisLine = CTLineCreateWithAttributedString(ellipsisAttr)
+                drawnLine = CTLineCreateTruncatedLine(ctLine, Double(availW), .end, ellipsisLine) ?? ctLine
             } else {
                 drawnLine = ctLine
             }
@@ -475,6 +558,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         let prevCommit = displayMap?.commitSHA
         let prevMetrics = displayMap?.metrics
         let prevRowCount = displayMap?.rows.count
+        let prevTotalHeight = displayMap?.totalHeightPt
         let prevCollapsed = displayMap?.collapsedFiles
         let prevFontSize = displayMap?.metrics.fontSizePt
         let prevFontFamily = self.tunables.fontFamily
@@ -534,6 +618,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             || themeChanged
             || prevMetrics != map.metrics
             || prevRowCount != map.rows.count
+            || prevTotalHeight != map.totalHeightPt
             || prevCollapsed != map.collapsedFiles
             || prevGutterWidth != gutterWidth {
             clearAllRowLayers()
@@ -779,9 +864,13 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
                 return false
             }
             if let map = displayMap,
-               let rowIdx = map.exactRowIndex(atY: Double(loc.y)),
-               case .fileHeader = map.rows[rowIdx].kind {
-                return false
+               let rowIdx = map.exactRowIndex(atY: Double(loc.y)) {
+                switch map.rows[rowIdx].kind {
+                case .fileHeader, .hunkHeader:
+                    return false
+                default:
+                    break
+                }
             }
         }
         return true
@@ -799,11 +888,21 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             return
         }
 
-        if let rowIdx = map.exactRowIndex(atY: Double(loc.y)),
-           case let .fileHeader(fileIndex) = map.rows[rowIdx].kind,
-           map.rows[rowIdx].disclosure != .none {
-            canvasDelegate?.codeCanvas(self, didTapFileHeader: fileIndex, pressDurationMs: pressMs)
-            return
+        if let rowIdx = map.exactRowIndex(atY: Double(loc.y)) {
+            let row = map.rows[rowIdx]
+            if case let .fileHeader(fileIndex) = row.kind, row.disclosure != .none {
+                canvasDelegate?.codeCanvas(self, didTapFileHeader: fileIndex, pressDurationMs: pressMs)
+                return
+            }
+            if case .hunkHeader = row.kind {
+                if let control = row.contextControl {
+                    canvasDelegate?.codeCanvas(self, didTapHunkContext: control.target, pressDurationMs: pressMs)
+                } else {
+                    let point = codePoint(forCanvasLocation: loc)
+                    canvasDelegate?.codeCanvas(self, didTapCodeAt: point, pressDurationMs: pressMs)
+                }
+                return
+            }
         }
 
         if loc.x < gutterWidth {
@@ -826,9 +925,13 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
                 return
             }
             if let map = displayMap,
-               let rowIdx = map.exactRowIndex(atY: Double(loc.y)),
-               case .fileHeader = map.rows[rowIdx].kind {
-                return
+               let rowIdx = map.exactRowIndex(atY: Double(loc.y)) {
+                switch map.rows[rowIdx].kind {
+                case .fileHeader, .hunkHeader:
+                    return
+                default:
+                    break
+                }
             }
         }
         let point = codePoint(forCanvasLocation: loc)

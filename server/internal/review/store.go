@@ -82,12 +82,15 @@ type ReviewDetail struct {
 	CompareSHA    string            `json:"compareSha,omitempty"`
 }
 
-// FileContent is returned by GET /v1/reviews/{id}/file (whole file at a revision, syntax highlighted).
+// FileContent is returned by GET /v1/reviews/{id}/file (whole file or line range at a revision, syntax highlighted).
 type FileContent struct {
-	Path     string      `json:"path"`
-	SHA      string      `json:"sha"`
-	Language string      `json:"language"`
-	Lines    []diff.Line `json:"lines"`
+	Path       string      `json:"path"`
+	SHA        string      `json:"sha"`
+	Language   string      `json:"language"`
+	TotalLines int         `json:"totalLines"`
+	StartLine  int         `json:"startLine,omitempty"`
+	EndLine    int         `json:"endLine,omitempty"`
+	Lines      []diff.Line `json:"lines"`
 }
 
 // DecisionRecord is one immutable append-only line in decisions.jsonl.
@@ -587,12 +590,27 @@ func (m *Manager) Push(ctx context.Context, id, expectedHeadSHA string) (string,
 
 // ReadFileAtCommit returns the full syntax-highlighted file at sha:relPath.
 func (m *Manager) ReadFileAtCommit(ctx context.Context, id, sha, relPath string) (*FileContent, error) {
+	return m.ReadFileRangeAtCommit(ctx, id, sha, relPath, 0, 0)
+}
+
+// ReadFileRangeAtCommit returns a syntax-highlighted 1-based inclusive line slice [startLine, endLine]
+// of sha:relPath, or the whole file when both startLine and endLine are 0.
+// When startLine is beyond the end of the file, it returns an empty Lines slice alongside the exact TotalLines.
+func (m *Manager) ReadFileRangeAtCommit(ctx context.Context, id, sha, relPath string, startLine, endLine int) (*FileContent, error) {
+	if startLine < 0 || endLine < 0 {
+		return nil, fmt.Errorf("invalid line range: start=%d end=%d", startLine, endLine)
+	}
+	if startLine > 0 && endLine > 0 && endLine < startLine {
+		return nil, fmt.Errorf("invalid line range: end (%d) < start (%d)", endLine, startLine)
+	}
 	reg, err := m.ResolveReview(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	if sha == "" {
 		sha = reg.Branch
+	} else if err := diff.ValidateRefName(sha); err != nil {
+		return nil, fmt.Errorf("invalid sha %q: %w", sha, err)
 	}
 	cleanRel := filepath.ToSlash(filepath.Clean(relPath))
 	if strings.HasPrefix(cleanRel, "/") || strings.HasPrefix(cleanRel, "..") {
@@ -609,32 +627,71 @@ func (m *Manager) ReadFileAtCommit(ctx context.Context, id, sha, relPath string)
 	if len(rawLines) > 0 && rawLines[len(rawLines)-1] == "" {
 		rawLines = rawLines[:len(rawLines)-1]
 	}
+	totalLines := len(rawLines)
 
-	lines := make([]diff.Line, len(rawLines))
-	for i, text := range rawLines {
-		lines[i] = diff.Line{
-			Kind:  "context",
-			OldNo: i + 1,
-			NewNo: i + 1,
-			Text:  strings.TrimRight(text, "\r"),
+	effStart := 1
+	effEnd := totalLines
+	if startLine > 0 || endLine > 0 {
+		if startLine > 0 {
+			effStart = startLine
+		}
+		if endLine > 0 && endLine < effEnd {
+			effEnd = endLine
 		}
 	}
 
-	tmpFile := diff.File{
-		Path: cleanRel,
-		Hunks: []diff.Hunk{{
-			OldStart: 1, OldCount: len(lines),
-			NewStart: 1, NewCount: len(lines),
-			Lines: lines,
-		}},
+	lexer := diff.ResolveLexer(cleanRel, "")
+	lang := ""
+	if lexer != nil {
+		lang = strings.ToLower(lexer.Config().Name)
+	} else {
+		lang = strings.TrimPrefix(filepath.Ext(cleanRel), ".")
+		if lang == "" {
+			lang = "text"
+		}
 	}
-	diff.HighlightFile(&tmpFile)
+
+	if totalLines == 0 || effStart > totalLines || effEnd < effStart {
+		return &FileContent{
+			Path:       cleanRel,
+			SHA:        sha,
+			Language:   lang,
+			TotalLines: totalLines,
+			Lines:      []diff.Line{},
+		}, nil
+	}
+
+	count := effEnd - effStart + 1
+	sliceTexts := make([]string, count)
+	lines := make([]diff.Line, count)
+	for i := 0; i < count; i++ {
+		text := strings.TrimRight(rawLines[effStart-1+i], "\r")
+		sliceTexts[i] = text
+		lineNo := effStart + i
+		lines[i] = diff.Line{
+			Kind:  "context",
+			OldNo: lineNo,
+			NewNo: lineNo,
+			Text:  text,
+		}
+	}
+
+	if spansByLine := diff.HighlightLines(cleanRel, "", sliceTexts); len(spansByLine) == count {
+		for i := range lines {
+			if len(spansByLine[i]) > 0 {
+				lines[i].Spans = spansByLine[i]
+			}
+		}
+	}
 
 	return &FileContent{
-		Path:     cleanRel,
-		SHA:      sha,
-		Language: tmpFile.Language,
-		Lines:    tmpFile.Hunks[0].Lines,
+		Path:       cleanRel,
+		SHA:        sha,
+		Language:   lang,
+		TotalLines: totalLines,
+		StartLine:  effStart,
+		EndLine:    effEnd,
+		Lines:      lines,
 	}, nil
 }
 

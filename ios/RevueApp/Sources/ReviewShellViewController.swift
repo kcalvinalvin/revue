@@ -10,6 +10,23 @@ private struct DiveFrame: Sendable {
     let savedScrollY: Double
 }
 
+private struct FileCacheKey: Hashable, Sendable {
+    let sha: String
+    let path: String
+}
+
+private struct ContextGapLoadingKey: Hashable, Sendable {
+    let scopeKey: String
+    let target: ContextGapTarget
+}
+
+private struct ActiveDiffContext: Sendable {
+    let scopeKey: String
+    let rawCommit: Commit
+    let fileSHA: String
+    let markExpandedNonAnswerable: Bool
+}
+
 private enum CompareSubMode: Equatable, Sendable {
     case netDiff
     case perCommit(showUnchanged: Bool)
@@ -85,6 +102,13 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     private var bannerJob: AgentEditJob?
     private var bannerDismissedJobID: String?
     private var editPollTask: Task<Void, Never>?
+
+    // Inline diff hunk context expansion state (memory-only, per scope)
+    private var displayedEffectiveScopeKey: String?
+    private var displayedEffectiveCommit: Commit?
+    private var fileLinesCache: [FileCacheKey: CachedFileLines] = [:]
+    private var contextExpansionsByScope: [String: [Int: FileContextExpansionState]] = [:]
+    private var loadingContextGaps: Set<ContextGapLoadingKey> = []
 
     // Chrome containers
     private let topBar = UIView()
@@ -247,6 +271,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             }
             await refreshAgentState(reviewID: id)
         } catch {
+            liveDetail = nil
+            loadingContextGaps.removeAll()
             scopeLabel.text = "Failed to load review: \(error.localizedDescription)"
             loadBundledFixture()
             rebuildDisplayMap()
@@ -654,7 +680,56 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         )
     }
 
+    private func currentDiffContext() -> ActiveDiffContext? {
+        guard diveStack.isEmpty else { return nil }
+        if let cmp = activeComparison {
+            switch cmp.subMode {
+            case .netDiff:
+                let key = "compare:net:\(cmp.response.againstSha):\(cmp.response.headSha):\(cmp.response.netDiffMethod):\(cmp.directOnly)"
+                return ActiveDiffContext(
+                    scopeKey: key,
+                    rawCommit: cmp.response.netDiff,
+                    fileSHA: cmp.response.headSha,
+                    markExpandedNonAnswerable: false
+                )
+            case .perCommit:
+                if let entry = cmp.currentEntry {
+                    let key = "compare:entry:\(cmp.response.againstSha):\(entry.status):\(entry.commit.sha):\(entry.interdiffMode ?? "")"
+                    return ActiveDiffContext(
+                        scopeKey: key,
+                        rawCommit: entry.commit,
+                        fileSHA: entry.commit.sha,
+                        markExpandedNonAnswerable: !entry.decidable
+                    )
+                }
+                let key = "compare:empty:\(cmp.response.againstSha):\(cmp.response.headSha)"
+                return ActiveDiffContext(
+                    scopeKey: key,
+                    rawCommit: cmp.response.netDiff,
+                    fileSHA: cmp.response.headSha,
+                    markExpandedNonAnswerable: false
+                )
+            case .rangeDiff:
+                return nil
+            }
+        }
+        guard let fixture, !fixture.commits.isEmpty else { return nil }
+        let commit = fixture.commits[min(state.commitIndex, fixture.commits.count - 1)]
+        return ActiveDiffContext(
+            scopeKey: commit.sha,
+            rawCommit: commit,
+            fileSHA: commit.sha,
+            markExpandedNonAnswerable: false
+        )
+    }
+
     private func activeDisplayCommit() -> Commit? {
+        if diveStack.isEmpty,
+           let ctx = currentDiffContext(),
+           displayedEffectiveScopeKey == ctx.scopeKey,
+           let effective = displayedEffectiveCommit {
+            return effective
+        }
         if let cmp = activeComparison {
             switch cmp.subMode {
             case .netDiff:
@@ -691,58 +766,59 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     private func rebuildDisplayMap() {
         let metrics = currentMetrics()
         if let topDive = diveStack.last {
+            displayedEffectiveScopeKey = nil
+            displayedEffectiveCommit = nil
             displayMap = DisplayMap.buildWholeFile(file: topDive.fileContent, metrics: metrics)
             return
         }
-        if let cmp = activeComparison {
-            switch cmp.subMode {
-            case .netDiff:
-                let key = "compare:net:\(cmp.response.againstSha):\(cmp.response.headSha):\(cmp.response.netDiffMethod):\(cmp.directOnly)"
-                displayMap = DisplayMap.build(
-                    commit: cmp.response.netDiff,
-                    metrics: metrics,
-                    cacheKey: key,
-                    collapsedFiles: state.collapsedFiles(forScope: key)
-                )
-            case .perCommit:
-                if let entry = cmp.currentEntry {
-                    let key = "compare:entry:\(cmp.response.againstSha):\(entry.status):\(entry.commit.sha):\(entry.interdiffMode ?? "")"
-                    displayMap = DisplayMap.build(
-                        commit: entry.commit,
-                        metrics: metrics,
-                        cacheKey: key,
-                        collapsedFiles: state.collapsedFiles(forScope: key)
-                    )
-                } else {
-                    let key = "compare:empty:\(cmp.response.againstSha):\(cmp.response.headSha)"
-                    displayMap = DisplayMap.build(
-                        commit: cmp.response.netDiff,
-                        metrics: metrics,
-                        cacheKey: key,
-                        collapsedFiles: state.collapsedFiles(forScope: key)
-                    )
-                }
-            case .rangeDiff:
-                let moved = cmp.response.baseMovedCommits > 0 ? " • base moved +\(cmp.response.baseMovedCommits)" : ""
-                let subtitle = "\(cmp.response.againstRef) (\(cmp.response.againstShortSha)) -> \(cmp.response.headShortSha) • \(cmp.response.relation)\(moved)"
-                let key = "compare:range:\(cmp.response.againstSha):\(cmp.response.headSha)"
-                displayMap = DisplayMap.buildRangeDiff(
-                    title: "git range-diff vs \(cmp.response.againstRef)",
-                    subtitle: subtitle,
-                    text: cmp.response.rangeDiffText ?? "",
-                    metrics: metrics,
-                    cacheKey: key,
-                    collapsedFiles: state.collapsedFiles(forScope: key)
-                )
-            }
+        if let cmp = activeComparison, case .rangeDiff = cmp.subMode {
+            displayedEffectiveScopeKey = nil
+            displayedEffectiveCommit = nil
+            let moved = cmp.response.baseMovedCommits > 0 ? " • base moved +\(cmp.response.baseMovedCommits)" : ""
+            let subtitle = "\(cmp.response.againstRef) (\(cmp.response.againstShortSha)) -> \(cmp.response.headShortSha) • \(cmp.response.relation)\(moved)"
+            let key = "compare:range:\(cmp.response.againstSha):\(cmp.response.headSha)"
+            displayMap = DisplayMap.buildRangeDiff(
+                title: "git range-diff vs \(cmp.response.againstRef)",
+                subtitle: subtitle,
+                text: cmp.response.rangeDiffText ?? "",
+                metrics: metrics,
+                cacheKey: key,
+                collapsedFiles: state.collapsedFiles(forScope: key)
+            )
             return
         }
-        guard let fixture, state.commitIndex < fixture.commits.count else { return }
-        let commit = fixture.commits[state.commitIndex]
+        guard let ctx = currentDiffContext() else {
+            displayedEffectiveScopeKey = nil
+            displayedEffectiveCommit = nil
+            return
+        }
+        let canExpand = (liveReviewID != nil) && (liveDetail != nil) && !ctx.fileSHA.isEmpty
+        var cachedByPath: [String: CachedFileLines] = [:]
+        if canExpand {
+            for f in ctx.rawCommit.files {
+                if let cached = fileLinesCache[FileCacheKey(sha: ctx.fileSHA, path: f.path)] {
+                    cachedByPath[f.path] = cached
+                }
+            }
+        }
+        let loadingForScope = Set(
+            loadingContextGaps.compactMap { $0.scopeKey == ctx.scopeKey ? $0.target : nil }
+        )
+        let expanded = DiffContextExpander.expandCommit(
+            ctx.rawCommit,
+            expansionsByFile: contextExpansionsByScope[ctx.scopeKey] ?? [:],
+            cachedLinesByPath: cachedByPath,
+            contextExpansionEnabled: canExpand,
+            loadingGaps: loadingForScope,
+            markExpandedNonAnswerable: ctx.markExpandedNonAnswerable
+        )
+        displayedEffectiveScopeKey = ctx.scopeKey
+        displayedEffectiveCommit = expanded.commit
         displayMap = DisplayMap.build(
-            commit: commit,
+            expanded: expanded,
             metrics: metrics,
-            collapsedFiles: state.collapsedFiles(forScope: commit.sha)
+            cacheKey: ctx.scopeKey,
+            collapsedFiles: state.collapsedFiles(forScope: ctx.scopeKey)
         )
     }
 
@@ -1247,6 +1323,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             defer { self.loadingOverlay.stopAnimating() }
             do {
                 let fc = try await self.api.readFile(reviewId: reviewID, sha: sha, path: path)
+                let cacheKey = FileCacheKey(sha: sha, path: path)
+                var cached = self.fileLinesCache[cacheKey] ?? CachedFileLines()
+                cached.ingest(fc)
+                self.fileLinesCache[cacheKey] = cached
                 self.diveStack.append(DiveFrame(title: path, filePath: path, sha: sha, fileContent: fc, savedScrollY: priorScroll))
                 self.state.pane = .closed
                 self.state.screen = .code
@@ -1383,6 +1463,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             state.scrollY = restoredY
             refreshAllUI(targetScrollY: restoredY)
             return
+        case let .expandHunkContext(target):
+            expandHunkContext(target: target, oldMap: map, oldScrollY: oldScrollY)
+            return
         case let .decisionRecorded(idx, dec):
             persistDecision(commitIndex: idx, decision: dec.rawValue)
             if var cmp = activeComparison, case .perCommit = cmp.subMode, !state.allCommitsApproved {
@@ -1471,6 +1554,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     func codeCanvas(_ canvas: CodeCanvasView, didTapFileHeader fileIndex: Int, pressDurationMs: Int) {
         dispatch(.tapFileHeader(fileIndex: fileIndex, pressDurationMs: pressDurationMs))
+    }
+
+    func codeCanvas(_ canvas: CodeCanvasView, didTapHunkContext target: ContextGapTarget, pressDurationMs: Int) {
+        dispatch(.tapHunkContext(target: target, pressDurationMs: pressDurationMs))
     }
 
     func codeCanvas(_ canvas: CodeCanvasView, didStartLoupeAt contentPoint: Point2D) {
@@ -1972,6 +2059,249 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
                 self?.dispatch(.setAllFilesCollapsed(collapsed: false))
             })
+        }
+        if let ctx = currentDiffContext(),
+           let perFile = contextExpansionsByScope[ctx.scopeKey],
+           perFile.values.contains(where: { $0.hasRevealedContext }) {
+            sheet.addAction(UIAlertAction(title: "Reset Expanded Context", style: .default) { [weak self] _ in
+                self?.resetExpandedContextForCurrentScope()
+            })
+        }
+    }
+
+    private func resetExpandedContextForCurrentScope() {
+        guard let ctx = currentDiffContext(), let oldMap = displayMap else { return }
+        let oldScrollY = Double(codeCanvas.contentOffset.y)
+        let anchor = oldMap.readingLineAnchor(scrollY: oldScrollY, readingLineY: layoutMetrics.readingLineY)
+        contextExpansionsByScope.removeValue(forKey: ctx.scopeKey)
+        state.pane = .closed
+        triggerLivePeekIfNeeded()
+        rebuildDisplayMap()
+        let restoredY: Double
+        if let newMap = displayMap, let anchor {
+            restoredY = newMap.scrollY(
+                forAnchor: anchor,
+                readingLineY: layoutMetrics.readingLineY,
+                viewportHeight: layoutMetrics.codeRect.height
+            )
+        } else {
+            restoredY = 0
+        }
+        state.scrollY = restoredY
+        refreshAllUI(targetScrollY: restoredY)
+    }
+
+    private func mergeExpansionGap(
+        into existing: FileContextExpansionState,
+        from planned: FileContextExpansionState,
+        gapIndex: Int,
+        origHunkCount: Int,
+        file: DiffFile,
+        knownTotalLines: Int?,
+        autoBridgeTrailing: Bool = false
+    ) -> FileContextExpansionState {
+        var merged = existing
+        if gapIndex == 0 {
+            merged.leadingUpRevealed = max(merged.leadingUpRevealed, planned.leadingUpRevealed)
+        } else if gapIndex > 0 && gapIndex < origHunkCount {
+            if let plannedRev = planned.interHunkRevealed[gapIndex] {
+                let prevRev = merged.interHunkRevealed[gapIndex] ?? InterHunkReveal()
+                merged.interHunkRevealed[gapIndex] = InterHunkReveal(
+                    down: max(prevRev.down, plannedRev.down),
+                    up: max(prevRev.up, plannedRev.up)
+                )
+            }
+        } else if gapIndex == origHunkCount {
+            merged.trailingDownRevealed = max(merged.trailingDownRevealed, planned.trailingDownRevealed)
+        }
+        if let total = knownTotalLines ?? planned.knownTotalLines ?? merged.knownTotalLines {
+            merged = DiffContextExpander.clampedState(
+                merged,
+                for: file,
+                totalLines: total,
+                autoBridgeTrailing: autoBridgeTrailing
+            )
+        }
+        return merged
+    }
+
+    private func applyExpandedContext(
+        scopeKey: String,
+        file: DiffFile,
+        plan: ContextExpandPlan,
+        knownTotalLines: Int?,
+        oldMap: DisplayMap,
+        oldScrollY: Double
+    ) {
+        var perFile = contextExpansionsByScope[scopeKey] ?? [:]
+        let existing = perFile[plan.target.fileIndex] ?? FileContextExpansionState()
+        let merged = mergeExpansionGap(
+            into: existing,
+            from: plan.nextState,
+            gapIndex: plan.target.gapIndex,
+            origHunkCount: file.hunks.count,
+            file: file,
+            knownTotalLines: knownTotalLines,
+            autoBridgeTrailing: plan.isTrailingProbe
+        )
+        perFile[plan.target.fileIndex] = merged
+        contextExpansionsByScope[scopeKey] = perFile
+
+        rebuildDisplayMap()
+        let restoredY: Double
+        if let newMap = displayMap {
+            restoredY = DisplayMap.scrollYAfterContextExpansion(
+                oldMap: oldMap,
+                newMap: newMap,
+                oldScrollY: oldScrollY,
+                viewportHeight: layoutMetrics.codeRect.height,
+                target: plan.target,
+                direction: plan.direction,
+                anchorNewLineNo: plan.anchorNewLineNo
+            )
+        } else {
+            restoredY = oldScrollY
+        }
+        state.scrollY = restoredY
+        refreshAllUI(targetScrollY: restoredY)
+    }
+
+    private func expandHunkContext(target: ContextGapTarget, oldMap: DisplayMap, oldScrollY: Double) {
+        guard let reviewID = liveReviewID,
+              liveDetail != nil,
+              let ctx = currentDiffContext(),
+              target.fileIndex >= 0 && target.fileIndex < ctx.rawCommit.files.count,
+              !ctx.fileSHA.isEmpty else {
+            refreshAllUI()
+            return
+        }
+        let loadingKey = ContextGapLoadingKey(scopeKey: ctx.scopeKey, target: target)
+        guard !loadingContextGaps.contains(loadingKey) else {
+            return
+        }
+
+        let origFile = ctx.rawCommit.files[target.fileIndex]
+        let cacheKey = FileCacheKey(sha: ctx.fileSHA, path: origFile.path)
+        var curExp = contextExpansionsByScope[ctx.scopeKey]?[target.fileIndex] ?? FileContextExpansionState()
+        if let cachedTotal = fileLinesCache[cacheKey]?.totalLines {
+            curExp.knownTotalLines = cachedTotal
+        }
+
+        guard let plan = DiffContextExpander.planExpansion(
+            file: origFile,
+            fileIndex: target.fileIndex,
+            state: curExp,
+            gapIndex: target.gapIndex
+        ) else {
+            refreshAllUI()
+            return
+        }
+
+        let cached = fileLinesCache[cacheKey] ?? CachedFileLines()
+        let missingRequired = cached.missingRanges(for: plan.requiredLineRanges)
+        let needsNetwork = !missingRequired.isEmpty || (plan.isTrailingProbe && cached.totalLines == nil)
+
+        if !needsNetwork {
+            applyExpandedContext(
+                scopeKey: ctx.scopeKey,
+                file: origFile,
+                plan: plan,
+                knownTotalLines: cached.totalLines,
+                oldMap: oldMap,
+                oldScrollY: oldScrollY
+            )
+            return
+        }
+
+        let missingFetch = cached.missingRanges(for: plan.fetchLineRanges)
+        let rangesToFetch = missingFetch.isEmpty ? plan.fetchLineRanges : missingFetch
+        loadingContextGaps.insert(loadingKey)
+        rebuildDisplayMap()
+        refreshAllUI()
+
+        let scopeKey = ctx.scopeKey
+        let fileSHA = ctx.fileSHA
+        let filePath = origFile.path
+        let apiClient = self.api
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.loadingContextGaps.remove(loadingKey)
+            }
+            do {
+                let fetchedContents: [FileContent] = try await withThrowingTaskGroup(of: FileContent.self) { group in
+                    for range in rangesToFetch {
+                        group.addTask {
+                            try await apiClient.readFile(
+                                reviewId: reviewID,
+                                sha: fileSHA,
+                                path: filePath,
+                                startLine: range.lowerBound,
+                                endLine: range.upperBound
+                            )
+                        }
+                    }
+                    var out: [FileContent] = []
+                    for try await fc in group {
+                        out.append(fc)
+                    }
+                    return out
+                }
+
+                var updatedCache = self.fileLinesCache[cacheKey] ?? CachedFileLines()
+                for fc in fetchedContents {
+                    updatedCache.ingest(fc)
+                }
+                self.fileLinesCache[cacheKey] = updatedCache
+                self.loadingContextGaps.remove(loadingKey)
+
+                if self.currentDiffContext()?.scopeKey == scopeKey {
+                    let liveOldMap = self.displayMap ?? oldMap
+                    let liveOldScrollY = Double(self.codeCanvas.contentOffset.y)
+                    self.applyExpandedContext(
+                        scopeKey: scopeKey,
+                        file: origFile,
+                        plan: plan,
+                        knownTotalLines: updatedCache.totalLines,
+                        oldMap: liveOldMap,
+                        oldScrollY: liveOldScrollY
+                    )
+                } else {
+                    var perFile = self.contextExpansionsByScope[scopeKey] ?? [:]
+                    let existing = perFile[plan.target.fileIndex] ?? FileContextExpansionState()
+                    perFile[plan.target.fileIndex] = self.mergeExpansionGap(
+                        into: existing,
+                        from: plan.nextState,
+                        gapIndex: plan.target.gapIndex,
+                        origHunkCount: origFile.hunks.count,
+                        file: origFile,
+                        knownTotalLines: updatedCache.totalLines,
+                        autoBridgeTrailing: plan.isTrailingProbe
+                    )
+                    self.contextExpansionsByScope[scopeKey] = perFile
+                }
+            } catch {
+                self.loadingContextGaps.remove(loadingKey)
+                let stillHere = (self.currentDiffContext()?.scopeKey == scopeKey)
+                if stillHere {
+                    self.rebuildDisplayMap()
+                    self.refreshAllUI()
+                }
+                guard !(error is CancellationError),
+                      stillHere,
+                      self.presentedViewController == nil,
+                      self.view.window != nil else {
+                    return
+                }
+                let alert = UIAlertController(
+                    title: "Cannot Expand Context",
+                    message: error.localizedDescription,
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "OK", style: .default))
+                self.present(alert, animated: true)
+            }
         }
     }
 

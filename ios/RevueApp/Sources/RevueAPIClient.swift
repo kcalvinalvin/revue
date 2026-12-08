@@ -76,11 +76,24 @@ final class RevueAPIClient: Sendable {
         return try await decode(ReviewCompareResponse.self, from: req)
     }
 
-    func readFile(reviewId: String, sha: String, path: String) async throws -> FileContent {
-        let url = try makeURL("/v1/reviews/\(reviewId)/file", query: [
+    func readFile(
+        reviewId: String,
+        sha: String,
+        path: String,
+        startLine: Int? = nil,
+        endLine: Int? = nil
+    ) async throws -> FileContent {
+        var query = [
             URLQueryItem(name: "sha", value: sha),
             URLQueryItem(name: "path", value: path),
-        ])
+        ]
+        if let startLine, startLine >= 1 {
+            query.append(URLQueryItem(name: "start", value: String(startLine)))
+        }
+        if let endLine, endLine >= 1 {
+            query.append(URLQueryItem(name: "end", value: String(endLine)))
+        }
+        let url = try makeURL("/v1/reviews/\(reviewId)/file", query: query)
         let req = URLRequest(url: url, timeoutInterval: 20)
         return try await decode(FileContent.self, from: req)
     }

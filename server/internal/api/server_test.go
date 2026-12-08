@@ -228,7 +228,7 @@ func TestStage2EndToEndRegisterReviewAskDecide(t *testing.T) {
 		t.Fatalf("unexpected live peek: %+v", peek)
 	}
 
-	// 4. Whole file read
+	// 4. Whole file read + sliced context read
 	resp, err = http.Get(ts.URL + "/v1/reviews/" + reg.ID + "/file?sha=" + headSHA + "&path=e2e.go")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("get file failed: err=%v resp=%v", err, resp)
@@ -236,9 +236,37 @@ func TestStage2EndToEndRegisterReviewAskDecide(t *testing.T) {
 	var fc review.FileContent
 	_ = json.NewDecoder(resp.Body).Decode(&fc)
 	resp.Body.Close()
-	if len(fc.Lines) != 4 {
-		t.Fatalf("want 4 lines, got %d", len(fc.Lines))
+	if len(fc.Lines) != 4 || fc.TotalLines != 4 {
+		t.Fatalf("want 4 lines & totalLines=4, got %d / %d", len(fc.Lines), fc.TotalLines)
 	}
+
+	resp, err = http.Get(ts.URL + "/v1/reviews/" + reg.ID + "/file?sha=" + headSHA + "&path=e2e.go&start=2&end=3")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("get sliced file failed: err=%v resp=%v", err, resp)
+	}
+	var sliceFC review.FileContent
+	_ = json.NewDecoder(resp.Body).Decode(&sliceFC)
+	resp.Body.Close()
+	if len(sliceFC.Lines) != 2 || sliceFC.TotalLines != 4 || sliceFC.StartLine != 2 || sliceFC.EndLine != 3 || sliceFC.Lines[0].NewNo != 2 || sliceFC.Lines[1].NewNo != 3 {
+		t.Fatalf("unexpected sliced file payload: %+v", sliceFC)
+	}
+
+	resp, err = http.Get(ts.URL + "/v1/reviews/" + reg.ID + "/file?sha=" + headSHA + "&path=e2e.go&start=50&end=70")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("get past-EOF slice failed: err=%v resp=%v", err, resp)
+	}
+	var eofFC review.FileContent
+	_ = json.NewDecoder(resp.Body).Decode(&eofFC)
+	resp.Body.Close()
+	if len(eofFC.Lines) != 0 || eofFC.TotalLines != 4 {
+		t.Fatalf("unexpected past-EOF slice payload: %+v", eofFC)
+	}
+
+	resp, err = http.Get(ts.URL + "/v1/reviews/" + reg.ID + "/file?sha=" + headSHA + "&path=e2e.go&start=4&end=2")
+	if err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for end < start, got err=%v status=%v", err, resp.StatusCode)
+	}
+	resp.Body.Close()
 
 	// 5. Decide yes
 	decBody, _ := json.Marshal(map[string]any{"opId": "op-e2e-1", "sha": headSHA, "decision": "yes"})

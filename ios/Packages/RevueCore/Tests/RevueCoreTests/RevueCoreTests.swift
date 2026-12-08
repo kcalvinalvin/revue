@@ -136,7 +136,7 @@ final class RevueCoreTests: XCTestCase {
             let y = Double(nextRand() % UInt64(max(1, Int(map.totalHeightPt))))
             let dur = Int(nextRand() % 2000)
             let ev: ReducerEvent
-            switch nextRand() % 8 {
+            switch nextRand() % 9 {
             case 0: ev = .tapCode(point: Point2D(x: x, y: y), pressDurationMs: dur)
             case 1: ev = .tapGutter(rowIndex: 0, lineNo: 1, pressDurationMs: dur)
             case 2: ev = .stillPressLoupe(point: Point2D(x: x, y: y))
@@ -144,6 +144,7 @@ final class RevueCoreTests: XCTestCase {
             case 4: ev = .loupeEnd(point: Point2D(x: x, y: y))
             case 5: ev = .scrollCode(offsetY: y)
             case 6: ev = .pinchFontSize(deltaSteps: (step % 2 == 0) ? 1 : -1)
+            case 7: ev = .tapHunkContext(target: ContextGapTarget(fileIndex: 0, gapIndex: 0), pressDurationMs: dur)
             default: ev = .tapRailKey(.next, pressDurationMs: 100, nowMs: Int64(step * 100))
             }
             let eff = GestureReducer.reduce(state: &state, event: ev, map: map, layout: layout, tunables: t)
@@ -1403,6 +1404,469 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertFalse(marked.contains(where: { map.rows[$0].newNo == 10 }))
     }
 
+    func testDiffContextExpansionLeadingInterHunkMergeAndTrailingEOF() throws {
+        // Construct a 100-line source file and a modified diff with 2 hunks:
+        // - Hunk 0: old 45..50 (6 lines) -> new 45..52 (8 lines, +2 net delta)
+        // - Inter-hunk gap: new 53..81 (29 hidden lines; old 51..79)
+        // - Hunk 1: old 80..85 (6 lines) -> new 82..87 (6 lines)
+        // - Trailing gap: new 88..100 (13 hidden lines; old 86..98)
+        let fullLines: [DiffLine] = (1...100).map { n in
+            DiffLine(
+                kind: "context",
+                oldNo: n,
+                newNo: n,
+                text: "\tval\(n) := fetchBlock(\(n))",
+                spans: [
+                    SyntaxSpan(start: 1, end: 4 + String(n).count, kind: "ident", answerable: true),
+                    SyntaxSpan(start: 8 + String(n).count, end: 18 + String(n).count, kind: "func", answerable: true),
+                ]
+            )
+        }
+        func sliceFile(_ range: ClosedRange<Int>) -> FileContent {
+            let lo = max(1, range.lowerBound)
+            let hi = min(100, range.upperBound)
+            let slice = (lo <= hi) ? Array(fullLines[(lo - 1)...(hi - 1)]) : []
+            return FileContent(
+                path: "blockchain/indexers/flat.go",
+                sha: "deadbeef1234",
+                language: "go",
+                lines: slice,
+                totalLines: 100,
+                startLine: slice.isEmpty ? nil : lo,
+                endLine: slice.isEmpty ? nil : hi
+            )
+        }
+
+        let hunk0Lines: [DiffLine] = [
+            DiffLine(kind: "context", oldNo: 45, newNo: 45, text: fullLines[44].text, spans: fullLines[44].spans),
+            DiffLine(kind: "context", oldNo: 46, newNo: 46, text: fullLines[45].text, spans: fullLines[45].spans),
+            DiffLine(kind: "context", oldNo: 47, newNo: 47, text: fullLines[46].text, spans: fullLines[46].spans),
+            DiffLine(kind: "add", oldNo: nil, newNo: 48, text: "\tif undoBytes == nil {", spans: nil),
+            DiffLine(kind: "add", oldNo: nil, newNo: 49, text: "\t\treturn nil, nil, errMissing", spans: nil),
+            DiffLine(kind: "context", oldNo: 48, newNo: 50, text: fullLines[49].text, spans: fullLines[49].spans),
+            DiffLine(kind: "context", oldNo: 49, newNo: 51, text: fullLines[50].text, spans: fullLines[50].spans),
+            DiffLine(kind: "context", oldNo: 50, newNo: 52, text: fullLines[51].text, spans: fullLines[51].spans),
+        ]
+        let hunk1Lines: [DiffLine] = (0..<6).map { i in
+            let oldN = 80 + i
+            let newN = 82 + i
+            return DiffLine(kind: "context", oldNo: oldN, newNo: newN, text: fullLines[newN - 1].text, spans: fullLines[newN - 1].spans)
+        }
+
+        let modFile = DiffFile(
+            path: "blockchain/indexers/flat.go",
+            oldPath: nil,
+            change: "modified",
+            language: "go",
+            notes: nil,
+            added: 2,
+            deleted: 0,
+            hunks: [
+                DiffHunk(oldStart: 45, oldCount: 6, newStart: 45, newCount: 8, section: "func fetchUndoBlock()", lines: hunk0Lines),
+                DiffHunk(oldStart: 80, oldCount: 6, newStart: 82, newCount: 6, section: "func storeUndoBlock()", lines: hunk1Lines),
+            ]
+        )
+        let addedFile = DiffFile(
+            path: "new.go",
+            oldPath: nil,
+            change: "added",
+            language: "go",
+            notes: nil,
+            added: 1,
+            deleted: 0,
+            hunks: [DiffHunk(oldStart: 0, oldCount: 0, newStart: 1, newCount: 1, section: nil, lines: [
+                DiffLine(kind: "add", oldNo: nil, newNo: 1, text: "package p", spans: nil),
+            ])]
+        )
+        let deletedFile = DiffFile(
+            path: "old.go",
+            oldPath: nil,
+            change: "deleted",
+            language: "go",
+            notes: nil,
+            added: 0,
+            deleted: 1,
+            hunks: [DiffHunk(oldStart: 1, oldCount: 1, newStart: 0, newCount: 0, section: nil, lines: [
+                DiffLine(kind: "del", oldNo: 1, newNo: nil, text: "package old", spans: nil),
+            ])]
+        )
+        let binaryFile = DiffFile(
+            path: "icon.png",
+            oldPath: nil,
+            change: "modified",
+            language: "",
+            notes: ["binary"],
+            added: 0,
+            deleted: 0,
+            hunks: []
+        )
+
+        XCTAssertTrue(DiffContextExpander.isFileExpandable(modFile))
+        XCTAssertFalse(DiffContextExpander.isFileExpandable(addedFile))
+        XCTAssertFalse(DiffContextExpander.isFileExpandable(deletedFile))
+        XCTAssertFalse(DiffContextExpander.isFileExpandable(binaryFile))
+
+        let commit = Commit(
+            sha: "deadbeef1234",
+            shortSha: "deadbeef",
+            subject: "fix undo block",
+            body: "",
+            author: "calvin",
+            authoredAt: "2026-12-08",
+            files: [modFile, addedFile, deletedFile, binaryFile]
+        )
+        let metrics = GridMetrics(codeWidthPt: 640, fontSizePt: 15, tabWidth: 4)
+
+        // Offline mode (contextExpansionEnabled == false): no controls and no trailing bar
+        let offlineExpanded = DiffContextExpander.expandCommit(commit, contextExpansionEnabled: false)
+        XCTAssertNil(offlineExpanded.hunkLeadingControlsByFile[0][0])
+        XCTAssertNil(offlineExpanded.hunkLeadingControlsByFile[0][1])
+        XCTAssertNil(offlineExpanded.trailingControlsByFile[0])
+
+        // Live mode initial state: leading (.up), inter-hunk (.both), and trailing (.down) controls on modFile only
+        let initExpanded = DiffContextExpander.expandCommit(commit, contextExpansionEnabled: true)
+        let c0 = try XCTUnwrap(initExpanded.hunkLeadingControlsByFile[0][0])
+        XCTAssertEqual(c0.target, ContextGapTarget(fileIndex: 0, gapIndex: 0))
+        XCTAssertEqual(c0.direction, .up)
+        XCTAssertEqual(c0.hiddenLines, 44)
+        XCTAssertEqual(c0.nextRevealLines, 20)
+        XCTAssertFalse(c0.willCompleteGap)
+        XCTAssertEqual(c0.badgeText, "+20L")
+
+        let c1 = try XCTUnwrap(initExpanded.hunkLeadingControlsByFile[0][1])
+        XCTAssertEqual(c1.target, ContextGapTarget(fileIndex: 0, gapIndex: 1))
+        XCTAssertEqual(c1.direction, .both)
+        XCTAssertEqual(c1.hiddenLines, 29)
+        XCTAssertEqual(c1.badgeText, "+20L")
+
+        let cTail = try XCTUnwrap(initExpanded.trailingControlsByFile[0])
+        XCTAssertEqual(cTail.target, ContextGapTarget(fileIndex: 0, gapIndex: 2))
+        XCTAssertEqual(cTail.direction, .down)
+        XCTAssertNil(cTail.hiddenLines)
+        XCTAssertEqual(cTail.badgeText, "+20L")
+        XCTAssertNil(initExpanded.trailingControlsByFile[1])
+        XCTAssertNil(initExpanded.trailingControlsByFile[2])
+        XCTAssertNil(initExpanded.trailingControlsByFile[3])
+
+        // 1. Expand Gap 0 (leading) once -> reveals lines 25..44 with prefetch 1..44
+        var expState = FileContextExpansionState()
+        var cache = CachedFileLines()
+        let leadPlan1 = try XCTUnwrap(DiffContextExpander.planExpansion(file: modFile, fileIndex: 0, state: expState, gapIndex: 0))
+        XCTAssertEqual(leadPlan1.requiredLineRanges, [25...44])
+        XCTAssertEqual(leadPlan1.fetchLineRanges, [1...44])
+        for r in leadPlan1.fetchLineRanges { cache.ingest(sliceFile(r)) }
+        expState = leadPlan1.nextState
+        expState.knownTotalLines = cache.totalLines
+
+        let afterLead1 = DiffContextExpander.expandFile(
+            modFile,
+            fileIndex: 0,
+            expansion: expState,
+            cachedLines: cache,
+            contextExpansionEnabled: true
+        )
+        XCTAssertEqual(afterLead1.file.hunks[0].oldStart, 25)
+        XCTAssertEqual(afterLead1.file.hunks[0].newStart, 25)
+        XCTAssertEqual(afterLead1.file.hunks[0].newCount, 28)
+        XCTAssertEqual(afterLead1.file.hunks[0].lines.first?.newNo, 25)
+        XCTAssertEqual(afterLead1.file.hunks[0].lines.first?.oldNo, 25)
+        XCTAssertEqual(afterLead1.hunkLeadingControls[0]?.hiddenLines, 24)
+        XCTAssertEqual(afterLead1.hunkLeadingControls[0]?.willCompleteGap, true)
+        XCTAssertEqual(afterLead1.hunkLeadingControls[0]?.badgeText, "+24L")
+
+        // 2. Tap Gap 0 again -> already cached via prefetch (0 missing ranges!), auto-bridges remaining 24 lines to line 1
+        let leadPlan2 = try XCTUnwrap(DiffContextExpander.planExpansion(file: modFile, fileIndex: 0, state: expState, gapIndex: 0))
+        XCTAssertEqual(leadPlan2.requiredLineRanges, [1...24])
+        XCTAssertTrue(cache.missingRanges(for: leadPlan2.requiredLineRanges).isEmpty, "Prefetch should satisfy tap 2 with zero network")
+        expState = leadPlan2.nextState
+        let afterLead2 = DiffContextExpander.expandFile(
+            modFile,
+            fileIndex: 0,
+            expansion: expState,
+            cachedLines: cache,
+            contextExpansionEnabled: true
+        )
+        XCTAssertEqual(afterLead2.file.hunks[0].oldStart, 1)
+        XCTAssertEqual(afterLead2.file.hunks[0].newStart, 1)
+        XCTAssertNil(afterLead2.hunkLeadingControls[0], "No control remains once leading context reaches line 1")
+
+        // 3. Expand Gap 1 (inter-hunk, 29 hidden lines): tap 1 reveals 10 down (53..62) and 10 up (72..81), leaving 9
+        let midPlan1 = try XCTUnwrap(DiffContextExpander.planExpansion(file: modFile, fileIndex: 0, state: expState, gapIndex: 1))
+        XCTAssertEqual(midPlan1.direction, .both)
+        XCTAssertEqual(midPlan1.requiredLineRanges, [53...62, 72...81])
+        for r in midPlan1.fetchLineRanges { cache.ingest(sliceFile(r)) }
+        expState = midPlan1.nextState
+
+        let afterMid1 = DiffContextExpander.expandFile(
+            modFile,
+            fileIndex: 0,
+            expansion: expState,
+            cachedLines: cache,
+            contextExpansionEnabled: true
+        )
+        XCTAssertEqual(afterMid1.file.hunks.count, 2)
+        // Check exact oldNo = newNo - 2 delta on downward & upward expanded context lines!
+        XCTAssertEqual(afterMid1.file.hunks[0].lines.last?.newNo, 62)
+        XCTAssertEqual(afterMid1.file.hunks[0].lines.last?.oldNo, 60)
+        XCTAssertEqual(afterMid1.file.hunks[1].lines.first?.newNo, 72)
+        XCTAssertEqual(afterMid1.file.hunks[1].lines.first?.oldNo, 70)
+        XCTAssertEqual(afterMid1.file.hunks[1].oldStart, 70)
+        XCTAssertEqual(afterMid1.file.hunks[1].newStart, 72)
+        let midCtrl = try XCTUnwrap(afterMid1.hunkLeadingControls[1])
+        XCTAssertEqual(midCtrl.target, ContextGapTarget(fileIndex: 0, gapIndex: 1))
+        XCTAssertEqual(midCtrl.hiddenLines, 9)
+        XCTAssertTrue(midCtrl.willCompleteGap)
+        XCTAssertEqual(midCtrl.badgeText, "all 9L")
+
+        // 4. Tap Gap 1 again -> bridges remaining 9 lines (63..71) and MERGES Hunk 0 + Hunk 1 into ONE hunk!
+        let midPlan2 = try XCTUnwrap(DiffContextExpander.planExpansion(file: modFile, fileIndex: 0, state: expState, gapIndex: 1))
+        XCTAssertEqual(midPlan2.requiredLineRanges, [63...71])
+        for r in midPlan2.fetchLineRanges { cache.ingest(sliceFile(r)) }
+        expState = midPlan2.nextState
+
+        let afterMerge = DiffContextExpander.expandCommit(
+            commit,
+            expansionsByFile: [0: expState],
+            cachedLinesByPath: [modFile.path: cache],
+            contextExpansionEnabled: true
+        )
+        XCTAssertEqual(afterMerge.commit.files[0].hunks.count, 1, "Bridged hunks must merge into one continuous hunk")
+        XCTAssertEqual(afterMerge.commit.files[0].hunks[0].newStart, 1)
+        XCTAssertEqual(afterMerge.commit.files[0].hunks[0].newCount, 87)
+        // Trailing control STILL preserves canonical gapIndex == 2 (original hunk count) after the merge!
+        let postMergeTail = try XCTUnwrap(afterMerge.trailingControlsByFile[0])
+        XCTAssertEqual(postMergeTail.target, ContextGapTarget(fileIndex: 0, gapIndex: 2))
+        XCTAssertEqual(postMergeTail.hiddenLines, 13)
+        XCTAssertTrue(postMergeTail.willCompleteGap)
+        XCTAssertEqual(postMergeTail.badgeText, "+13L")
+
+        // Verify newly expanded context line supports token picking and LineCommentAnchor extraction
+        let mergedMap = DisplayMap.build(expanded: afterMerge, metrics: metrics)
+        let row65Idx = try XCTUnwrap(mergedMap.rowIndex(inFile: 0, forNewLineNo: 65))
+        let row65 = mergedMap.rows[row65Idx]
+        XCTAssertEqual(row65.oldNo, 63)
+        XCTAssertEqual(row65.newNo, 65)
+        XCTAssertTrue(row65.tokens.contains(where: { $0.text == "fetchBlock" && $0.answerable }))
+        let anchor65 = try XCTUnwrap(LineCommentAnchor.fromDiffRow(rowIndex: row65Idx, tokenText: "fetchBlock", in: mergedMap, commit: afterMerge.commit))
+        XCTAssertEqual(anchor65.line, 65)
+        XCTAssertEqual(anchor65.oldLine, 63)
+        XCTAssertEqual(anchor65.newLine, 65)
+        XCTAssertEqual(anchor65.side, "context")
+
+        // 5. Expand trailing gap (gapIndex 2) -> reveals lines 88..100 and removes trailing bar at EOF!
+        let tailPlan = try XCTUnwrap(DiffContextExpander.planExpansion(file: modFile, fileIndex: 0, state: expState, gapIndex: 2))
+        XCTAssertEqual(tailPlan.requiredLineRanges, [88...100])
+        for r in tailPlan.fetchLineRanges { cache.ingest(sliceFile(r)) }
+        expState = tailPlan.nextState
+
+        let afterEOF = DiffContextExpander.expandCommit(
+            commit,
+            expansionsByFile: [0: expState],
+            cachedLinesByPath: [modFile.path: cache],
+            contextExpansionEnabled: true
+        )
+        XCTAssertEqual(afterEOF.commit.files[0].hunks[0].newCount, 100)
+        XCTAssertEqual(afterEOF.commit.files[0].hunks[0].lines.last?.newNo, 100)
+        XCTAssertEqual(afterEOF.commit.files[0].hunks[0].lines.last?.oldNo, 98)
+        XCTAssertNil(afterEOF.trailingControlsByFile[0], "Trailing control must disappear once EOF is reached")
+
+        // 6. First trailing probe with a <=4-line sliver (23 trailing lines) auto-bridges cleanly to EOF
+        let probeFile = DiffFile(
+            path: "probe.go",
+            oldPath: nil,
+            change: "modified",
+            language: "go",
+            notes: nil,
+            added: 0,
+            deleted: 0,
+            hunks: [DiffHunk(oldStart: 70, oldCount: 8, newStart: 70, newCount: 8, section: nil, lines: Array(fullLines[69..<77]))]
+        )
+        let probePlan = try XCTUnwrap(DiffContextExpander.planExpansion(file: probeFile, fileIndex: 0, state: FileContextExpansionState(), gapIndex: 1))
+        XCTAssertTrue(probePlan.isTrailingProbe)
+        XCTAssertEqual(probePlan.nextState.trailingDownRevealed, 20)
+        let bridged = DiffContextExpander.clampedState(probePlan.nextState, for: probeFile, totalLines: 100, autoBridgeTrailing: true)
+        XCTAssertEqual(bridged.trailingDownRevealed, 23, "23 remaining lines (3-line sliver after 20) must auto-bridge to EOF")
+
+        // 7. File whose last hunk ends with '\ No newline at end of file' on a new/context line suppresses trailing bar
+        let noNewlineFile = DiffFile(
+            path: "no_nl.go",
+            oldPath: nil,
+            change: "modified",
+            language: "go",
+            notes: nil,
+            added: 1,
+            deleted: 1,
+            hunks: [DiffHunk(oldStart: 10, oldCount: 1, newStart: 10, newCount: 1, section: nil, lines: [
+                DiffLine(kind: "del", oldNo: 10, newNo: nil, text: "old", spans: nil),
+                DiffLine(kind: "no_newline", oldNo: nil, newNo: nil, text: "\\ No newline at end of file", spans: nil),
+                DiffLine(kind: "add", oldNo: nil, newNo: 10, text: "new", spans: nil),
+                DiffLine(kind: "no_newline", oldNo: nil, newNo: nil, text: "\\ No newline at end of file", spans: nil),
+            ])]
+        )
+        XCTAssertTrue(DiffContextExpander.lastHunkEndsAtNewEOF(noNewlineFile))
+        let noNLExpanded = DiffContextExpander.expandFile(noNewlineFile, fileIndex: 0, contextExpansionEnabled: true)
+        XCTAssertNotNil(noNLExpanded.hunkLeadingControls[0], "Leading lines 1..9 are still expandable")
+        XCTAssertNil(noNLExpanded.trailingControl, "Trailing bar must not appear when new side ends with no_newline")
+    }
+
+    func testHunkContextTapGestureSafetyAndScrollAnchoring() throws {
+        let fullLines: [DiffLine] = (1...120).map { n in
+            DiffLine(
+                kind: "context",
+                oldNo: n,
+                newNo: n,
+                text: "\titem\(n) := compute(\(n))",
+                spans: [SyntaxSpan(start: 1, end: 5 + String(n).count, kind: "ident", answerable: true)]
+            )
+        }
+        var cache = CachedFileLines()
+        cache.ingest(FileContent(path: "a.go", sha: "s1", language: "go", lines: fullLines, totalLines: 120, startLine: 1, endLine: 120))
+
+        let file = DiffFile(
+            path: "a.go",
+            oldPath: nil,
+            change: "modified",
+            language: "go",
+            notes: nil,
+            added: 0,
+            deleted: 0,
+            hunks: [
+                DiffHunk(oldStart: 40, oldCount: 5, newStart: 40, newCount: 5, section: "func first()", lines: Array(fullLines[39..<44])),
+                DiffHunk(oldStart: 95, oldCount: 5, newStart: 95, newCount: 5, section: "func second()", lines: Array(fullLines[94..<99])),
+            ]
+        )
+        let commit = Commit(sha: "s1", shortSha: "s1", subject: "test", body: "", author: "c", authoredAt: "2026", files: [file])
+        let t = Tunables.default
+        let layout = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: t)
+        let metrics = GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: t.fontSizePt, tabWidth: t.tabWidth)
+
+        let expanded0 = DiffContextExpander.expandCommit(commit, cachedLinesByPath: ["a.go": cache], contextExpansionEnabled: true)
+        let map0 = DisplayMap.build(expanded: expanded0, metrics: metrics)
+
+        let gap0Target = ContextGapTarget(fileIndex: 0, gapIndex: 0)
+        let gap1Target = ContextGapTarget(fileIndex: 0, gapIndex: 1)
+        let gap0RowIdx = try XCTUnwrap(map0.hunkHeaderRowIndex(for: gap0Target))
+        let gap0MidY = map0.rowTopY(gap0RowIdx) + map0.rows[gap0RowIdx].heightPt * 0.5
+
+        var state = ReviewState(commitCount: 1, tunables: t)
+        state.pane = .line(rowIndex: gap0RowIdx + 1, lineNo: 40)
+
+        // Resting press (> restThresholdMs) on hunk header is ignored
+        let restEff = GestureReducer.reduce(
+            state: &state,
+            event: .tapHunkContext(target: gap0Target, pressDurationMs: t.restThresholdMs + 100),
+            map: map0,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(restEff, .none)
+
+        // Tapping directly on the expandable `@@` row via tapCode closes open pane and emits expandHunkContext
+        // (never snapping 24pt away to the code token on line 40 below!)
+        let codeTapEff = GestureReducer.reduce(
+            state: &state,
+            event: .tapCode(point: Point2D(x: 80, y: gap0MidY), pressDurationMs: 60),
+            map: map0,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(codeTapEff, .expandHunkContext(target: gap0Target))
+        XCTAssertEqual(state.pane, .closed)
+
+        // Tapping the gutter chevron of the hunk header also emits expandHunkContext
+        let gutterTapEff = GestureReducer.reduce(
+            state: &state,
+            event: .tapGutter(rowIndex: gap0RowIdx, lineNo: 0, pressDurationMs: 60),
+            map: map0,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(gutterTapEff, .expandHunkContext(target: gap0Target))
+
+        // While loading, tapping the same gap is a clean no-op
+        let loadingExpanded = DiffContextExpander.expandCommit(
+            commit,
+            cachedLinesByPath: ["a.go": cache],
+            contextExpansionEnabled: true,
+            loadingGaps: [gap0Target]
+        )
+        let loadingMap = DisplayMap.build(expanded: loadingExpanded, metrics: metrics)
+        XCTAssertEqual(loadingMap.hunkHeaderRow(for: gap0Target)?.contextControl?.badgeText, "loading...")
+        let loadingTap = GestureReducer.reduce(
+            state: &state,
+            event: .tapHunkContext(target: gap0Target, pressDurationMs: 50),
+            map: loadingMap,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(loadingTap, .none)
+
+        // Non-expandable hunk header (offline mode) closes pane cleanly instead of snapping to adjacent code tokens
+        let offlineMap = DisplayMap.build(commit: commit, metrics: metrics)
+        let offlineHunkIdx = try XCTUnwrap(offlineMap.rows.firstIndex(where: { $0.kind == .hunkHeader(fileIndex: 0, hunkIndex: 0) }))
+        let offlineMidY = offlineMap.rowTopY(offlineHunkIdx) + offlineMap.rows[offlineHunkIdx].heightPt * 0.5
+        state.pane = .line(rowIndex: offlineHunkIdx + 1, lineNo: 40)
+        let offlineTap = GestureReducer.reduce(
+            state: &state,
+            event: .tapCode(point: Point2D(x: 40, y: offlineMidY), pressDurationMs: 50),
+            map: offlineMap,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(offlineTap, .none)
+        XCTAssertEqual(state.pane, .closed)
+
+        // Scroll anchoring: expanding inter-hunk gap (.both) keeps the tapped `@@` row pinned at exact screen Y
+        // (while 10 lines expand upward above it and 10 lines expand downward below it!)
+        let viewportH = 400.0
+        let planMid = try XCTUnwrap(DiffContextExpander.planExpansion(file: file, fileIndex: 0, state: FileContextExpansionState(), gapIndex: 1))
+        let expandedMid = DiffContextExpander.expandCommit(
+            commit,
+            expansionsByFile: [0: planMid.nextState],
+            cachedLinesByPath: ["a.go": cache],
+            contextExpansionEnabled: true
+        )
+        let mapMid = DisplayMap.build(expanded: expandedMid, metrics: metrics)
+        let oldGap1Idx = try XCTUnwrap(map0.hunkHeaderRowIndex(for: gap1Target))
+        let newGap1Idx = try XCTUnwrap(mapMid.hunkHeaderRowIndex(for: gap1Target))
+        let oldGap1Top = map0.rowTopY(oldGap1Idx)
+        let newGap1Top = mapMid.rowTopY(newGap1Idx)
+        XCTAssertGreaterThan(newGap1Top, oldGap1Top, "10 lines inserted above inter-hunk @@ row must shift it down")
+
+        let oldScroll = max(0, oldGap1Top - 180)
+        let oldScreenY = oldGap1Top - oldScroll
+        let anchoredScroll = DisplayMap.scrollYAfterContextExpansion(
+            oldMap: map0,
+            newMap: mapMid,
+            oldScrollY: oldScroll,
+            viewportHeight: viewportH,
+            target: gap1Target,
+            direction: .both,
+            anchorNewLineNo: planMid.anchorNewLineNo
+        )
+        XCTAssertEqual(newGap1Top - anchoredScroll, oldScreenY, accuracy: 0.01)
+
+        // Scroll anchoring: expanding leading gap (.up) near top keeps `@@` row pinned right under finger
+        let planLead = try XCTUnwrap(DiffContextExpander.planExpansion(file: file, fileIndex: 0, state: FileContextExpansionState(), gapIndex: 0))
+        let expandedLead = DiffContextExpander.expandCommit(
+            commit,
+            expansionsByFile: [0: planLead.nextState],
+            cachedLinesByPath: ["a.go": cache],
+            contextExpansionEnabled: true
+        )
+        let mapLead = DisplayMap.build(expanded: expandedLead, metrics: metrics)
+        let leadAnchored = DisplayMap.scrollYAfterContextExpansion(
+            oldMap: map0,
+            newMap: mapLead,
+            oldScrollY: 0,
+            viewportHeight: viewportH,
+            target: gap0Target,
+            direction: .up,
+            anchorNewLineNo: planLead.anchorNewLineNo
+        )
+        XCTAssertEqual(leadAnchored, 0, accuracy: 0.01)
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -1427,5 +1891,7 @@ final class RevueCoreTests: XCTestCase {
         ("testStickyFileHeaderLayoutAndScrollAnchoringOnCollapse", testStickyFileHeaderLayoutAndScrollAnchoringOnCollapse),
         ("testRangeDiffPerFileCollapseAndStickyHeader", testRangeDiffPerFileCollapseAndStickyHeader),
         ("testAgentEditModelsDecodeNullFieldsAndAnchorExtraction", testAgentEditModelsDecodeNullFieldsAndAnchorExtraction),
+        ("testDiffContextExpansionLeadingInterHunkMergeAndTrailingEOF", testDiffContextExpansionLeadingInterHunkMergeAndTrailingEOF),
+        ("testHunkContextTapGestureSafetyAndScrollAnchoring", testHunkContextTapGestureSafetyAndScrollAnchoring),
     ]
 }
