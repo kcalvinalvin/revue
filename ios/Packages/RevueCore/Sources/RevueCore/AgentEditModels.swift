@@ -279,6 +279,263 @@ public struct AgentEditJobsResponse: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Read-Only AI Questions & Follow-Up Wire Models
+
+public struct AgentQuestionTurn: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let question: String
+    public let answer: String?
+    public let backend: String
+    public let model: String?
+    public let status: String // running, succeeded, failed, cancelled
+    public let stage: String?
+    public let progress: [String]
+    public let error: String?
+    public let createdAt: String
+    public let completedAt: String?
+
+    public var isRunning: Bool {
+        status == "running" || status == "queued"
+    }
+
+    public var latestProgressLine: String {
+        if let last = progress.last, !last.isEmpty {
+            return last
+        }
+        if let stage, !stage.isEmpty {
+            return stage
+        }
+        return status
+    }
+
+    public init(
+        id: String,
+        question: String,
+        answer: String? = nil,
+        backend: String,
+        model: String? = nil,
+        status: String,
+        stage: String? = nil,
+        progress: [String] = [],
+        error: String? = nil,
+        createdAt: String,
+        completedAt: String? = nil
+    ) {
+        self.id = id
+        self.question = question
+        self.answer = answer
+        self.backend = backend
+        self.model = model
+        self.status = status
+        self.stage = stage
+        self.progress = progress
+        self.error = error
+        self.createdAt = createdAt
+        self.completedAt = completedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.question = try c.decodeIfPresent(String.self, forKey: .question) ?? ""
+        self.answer = try c.decodeIfPresent(String.self, forKey: .answer)
+        self.backend = try c.decodeIfPresent(String.self, forKey: .backend) ?? "agy"
+        self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "running"
+        self.stage = try c.decodeIfPresent(String.self, forKey: .stage)
+        self.progress = try c.decodeIfPresent([String].self, forKey: .progress) ?? []
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        self.completedAt = try c.decodeIfPresent(String.self, forKey: .completedAt)
+    }
+}
+
+public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
+    public static let commitSide = "commit"
+
+    public let id: String
+    public let reviewId: String
+    public let repoPath: String
+    public let branch: String
+    public let backend: String
+    public let model: String?
+    public let targetSha: String
+    public let targetShortSha: String
+    public let targetSubject: String
+    public let commitKey: String?
+    public let filePath: String
+    public let line: Int
+    public let oldLine: Int?
+    public let newLine: Int?
+    public let side: String // new, old, context, commit_message, commit
+    public let lineText: String?
+    public let tokenText: String?
+    public let question: String
+    public let answer: String?
+    public let turns: [AgentQuestionTurn]
+    public let status: String // running, succeeded, failed, cancelled
+    public let stage: String?
+    public let progress: [String]
+    public let error: String?
+    public let createdAt: String
+    public let updatedAt: String
+    public let completedAt: String?
+
+    public var isRunning: Bool {
+        status == "running" || status == "queued"
+    }
+
+    public var isCommitMessage: Bool {
+        side == LineComment.commitMessageSide
+    }
+
+    public var isCommitLevel: Bool {
+        side == Self.commitSide || (filePath.isEmpty && !isCommitMessage)
+    }
+
+    public var displayLocation: String {
+        if isCommitMessage {
+            return line <= 1 ? "Commit Subject" : "Commit Message:\(line)"
+        }
+        if isCommitLevel {
+            return "Commit \(targetShortSha)"
+        }
+        if line > 0 {
+            return "\(filePath):\(line)"
+        }
+        return filePath
+    }
+
+    public var latestProgressLine: String {
+        if let last = progress.last, !last.isEmpty {
+            return last
+        }
+        if let stage, !stage.isEmpty {
+            return stage
+        }
+        return status
+    }
+
+    public var latestQuestionText: String {
+        if let last = turns.last?.question, !last.isEmpty {
+            return last
+        }
+        return question
+    }
+
+    public var latestAnswerText: String? {
+        if let lastAns = turns.last(where: { ($0.answer?.isEmpty == false) })?.answer {
+            return lastAns
+        }
+        if let answer, !answer.isEmpty {
+            return answer
+        }
+        return nil
+    }
+
+    public init(
+        id: String,
+        reviewId: String,
+        repoPath: String = "",
+        branch: String = "",
+        backend: String = "agy",
+        model: String? = nil,
+        targetSha: String,
+        targetShortSha: String,
+        targetSubject: String = "",
+        commitKey: String? = nil,
+        filePath: String = "",
+        line: Int = 0,
+        oldLine: Int? = nil,
+        newLine: Int? = nil,
+        side: String = AgentQuestion.commitSide,
+        lineText: String? = nil,
+        tokenText: String? = nil,
+        question: String,
+        answer: String? = nil,
+        turns: [AgentQuestionTurn] = [],
+        status: String,
+        stage: String? = nil,
+        progress: [String] = [],
+        error: String? = nil,
+        createdAt: String,
+        updatedAt: String,
+        completedAt: String? = nil
+    ) {
+        self.id = id
+        self.reviewId = reviewId
+        self.repoPath = repoPath
+        self.branch = branch
+        self.backend = backend
+        self.model = model
+        self.targetSha = targetSha
+        self.targetShortSha = targetShortSha
+        self.targetSubject = targetSubject
+        self.commitKey = commitKey
+        self.filePath = filePath
+        self.line = line
+        self.oldLine = oldLine
+        self.newLine = newLine
+        self.side = side
+        self.lineText = lineText
+        self.tokenText = tokenText
+        self.question = question
+        self.answer = answer
+        self.turns = turns
+        self.status = status
+        self.stage = stage
+        self.progress = progress
+        self.error = error
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.completedAt = completedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.reviewId = try c.decode(String.self, forKey: .reviewId)
+        self.repoPath = try c.decodeIfPresent(String.self, forKey: .repoPath) ?? ""
+        self.branch = try c.decodeIfPresent(String.self, forKey: .branch) ?? ""
+        self.backend = try c.decodeIfPresent(String.self, forKey: .backend) ?? "agy"
+        self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.targetSha = try c.decode(String.self, forKey: .targetSha)
+        self.targetShortSha = try c.decodeIfPresent(String.self, forKey: .targetShortSha) ?? String(self.targetSha.prefix(10))
+        self.targetSubject = try c.decodeIfPresent(String.self, forKey: .targetSubject) ?? ""
+        self.commitKey = try c.decodeIfPresent(String.self, forKey: .commitKey)
+        self.filePath = try c.decodeIfPresent(String.self, forKey: .filePath) ?? ""
+        self.line = try c.decodeIfPresent(Int.self, forKey: .line) ?? 0
+        self.oldLine = try c.decodeIfPresent(Int.self, forKey: .oldLine)
+        self.newLine = try c.decodeIfPresent(Int.self, forKey: .newLine)
+        self.side = try c.decodeIfPresent(String.self, forKey: .side) ?? (self.filePath.isEmpty ? Self.commitSide : "new")
+        self.lineText = try c.decodeIfPresent(String.self, forKey: .lineText)
+        self.tokenText = try c.decodeIfPresent(String.self, forKey: .tokenText)
+        self.question = try c.decodeIfPresent(String.self, forKey: .question) ?? ""
+        self.answer = try c.decodeIfPresent(String.self, forKey: .answer)
+        self.turns = try c.decodeIfPresent([AgentQuestionTurn].self, forKey: .turns) ?? []
+        self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "running"
+        self.stage = try c.decodeIfPresent(String.self, forKey: .stage)
+        self.progress = try c.decodeIfPresent([String].self, forKey: .progress) ?? []
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+        self.completedAt = try c.decodeIfPresent(String.self, forKey: .completedAt)
+    }
+}
+
+public struct AgentQuestionsResponse: Codable, Equatable, Sendable {
+    public let questions: [AgentQuestion]
+
+    public init(questions: [AgentQuestion]) {
+        self.questions = questions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.questions = try c.decodeIfPresent([AgentQuestion].self, forKey: .questions) ?? []
+    }
+}
+
 // MARK: - Line Anchor & Speech Recognition Vocabulary Extraction
 
 public struct ContextSnippetLine: Equatable, Identifiable, Sendable {
@@ -344,11 +601,51 @@ public struct LineCommentAnchor: Equatable, Sendable {
         side == LineComment.commitMessageSide
     }
 
+    public var isCommitLevel: Bool {
+        side == AgentQuestion.commitSide || (filePath.isEmpty && !isCommitMessage)
+    }
+
     public var displayLocation: String {
         if isCommitMessage {
             return line <= 1 ? "Commit Subject" : "Commit Message · Line \(line)"
         }
+        if isCommitLevel {
+            return "Whole Commit · \(commitShortSha)"
+        }
         return "\(filePath):\(line)"
+    }
+
+    /// Resolves a whole-commit `LineCommentAnchor` for asking read-only AI questions about an entire commit.
+    public static func forCommit(
+        _ commit: Commit,
+        in map: DisplayMap? = nil
+    ) -> LineCommentAnchor {
+        var snippet: [ContextSnippetLine] = []
+        let msgLines = commit.commitMessageLines
+        for (idx, text) in msgLines.prefix(4).enumerated() {
+            snippet.append(ContextSnippetLine(
+                id: "commit-msg:\(idx + 1)",
+                lineNo: idx + 1,
+                kind: "context",
+                text: text,
+                isTarget: idx == 0
+            ))
+        }
+        let identifiers = collectCommitMessageIdentifiers(commit: commit, in: map)
+        return LineCommentAnchor(
+            commitSha: commit.sha,
+            commitShortSha: commit.shortSha,
+            commitSubject: commit.subject,
+            filePath: "",
+            line: 0,
+            oldLine: nil,
+            newLine: nil,
+            side: AgentQuestion.commitSide,
+            lineText: commit.subject,
+            tokenText: nil,
+            contextLines: snippet,
+            contextualIdentifiers: identifiers
+        )
     }
 
     /// Resolves a `LineCommentAnchor` anchored to a specific 1-based line in `commit`'s commit message.
@@ -642,6 +939,59 @@ public extension DisplayMap {
             if let n = c.newLine, n > 0 { set.insert(n) }
             if let o = c.oldLine, o > 0 { set.insert(o) }
             targetsByPath[c.filePath] = set
+        }
+
+        var matched: Set<Int> = []
+        for row in rows {
+            guard !row.isWrappedContinuation else { continue }
+            if diveFilePath == nil, let msgLine = row.commitMessageLine {
+                if commitMsgLines.contains(msgLine) {
+                    matched.insert(row.index)
+                }
+                continue
+            }
+            guard case let .code(fi, _, _, _) = row.kind else { continue }
+            let path: String?
+            if let diveFilePath {
+                path = diveFilePath
+            } else if let commit, fi >= 0 && fi < commit.files.count {
+                path = commit.files[fi].path
+            } else {
+                path = nil
+            }
+            guard let path, let lineSet = targetsByPath[path] else { continue }
+            if let newNo = row.newNo, lineSet.contains(newNo) {
+                matched.insert(row.index)
+            } else if let oldNo = row.oldNo, lineSet.contains(oldNo) {
+                matched.insert(row.index)
+            }
+        }
+        return matched
+    }
+
+    /// Returns the set of display row indices that have anchored read-only Q&A threads,
+    /// so `CodeCanvasView` can render subtle question gutter indicators.
+    func questionedRowIndices(
+        for questions: [AgentQuestion],
+        in commit: Commit?,
+        diveFilePath: String? = nil
+    ) -> Set<Int> {
+        let anchored = questions.filter { !$0.isCommitLevel }
+        guard !anchored.isEmpty else { return [] }
+
+        var targetsByPath: [String: Set<Int>] = [:]
+        var commitMsgLines: Set<Int> = []
+        for q in anchored {
+            if q.isCommitMessage {
+                if q.line > 0 { commitMsgLines.insert(q.line) }
+                if let n = q.newLine, n > 0 { commitMsgLines.insert(n) }
+                continue
+            }
+            var set = targetsByPath[q.filePath] ?? []
+            if q.line > 0 { set.insert(q.line) }
+            if let n = q.newLine, n > 0 { set.insert(n) }
+            if let o = q.oldLine, o > 0 { set.insert(o) }
+            targetsByPath[q.filePath] = set
         }
 
         var matched: Set<Int> = []

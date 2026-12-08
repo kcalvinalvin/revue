@@ -17,11 +17,15 @@ struct AgentJobsSheetView: View {
     let onJobMutated: @MainActor (AgentEditJob) -> Void
     let onCommentsChanged: @MainActor ([LineComment]) -> Void
     let onEditCommitMessage: (@MainActor () -> Void)?
+    let onQuestionsChanged: (@MainActor ([AgentQuestion]) -> Void)?
+    let onOpenQuestion: (@MainActor (AgentQuestion) -> Void)?
+    let onAskNewQuestion: (@MainActor () -> Void)?
 
     @Environment(\.dismiss) private var dismiss
 
     @State private var comments: [LineComment] = []
     @State private var jobs: [AgentEditJob] = []
+    @State private var questions: [AgentQuestion] = []
     @State private var selectedBackend: String = "agy"
     @State private var isLoading = false
     @State private var busyActionID: String?
@@ -41,7 +45,10 @@ struct AgentJobsSheetView: View {
         onOpenInterdiff: @escaping @MainActor (String) -> Void,
         onJobMutated: @escaping @MainActor (AgentEditJob) -> Void,
         onCommentsChanged: @escaping @MainActor ([LineComment]) -> Void,
-        onEditCommitMessage: (@MainActor () -> Void)? = nil
+        onEditCommitMessage: (@MainActor () -> Void)? = nil,
+        onQuestionsChanged: (@MainActor ([AgentQuestion]) -> Void)? = nil,
+        onOpenQuestion: (@MainActor (AgentQuestion) -> Void)? = nil,
+        onAskNewQuestion: (@MainActor () -> Void)? = nil
     ) {
         self.reviewId = reviewId
         self.repoName = repoName
@@ -57,6 +64,9 @@ struct AgentJobsSheetView: View {
         self.onJobMutated = onJobMutated
         self.onCommentsChanged = onCommentsChanged
         self.onEditCommitMessage = onEditCommitMessage
+        self.onQuestionsChanged = onQuestionsChanged
+        self.onOpenQuestion = onOpenQuestion
+        self.onAskNewQuestion = onAskNewQuestion
         _selectedBackend = State(initialValue: initialBackend.isEmpty ? "agy" : initialBackend)
     }
 
@@ -86,6 +96,10 @@ struct AgentJobsSheetView: View {
 
     private var hasRunningJob: Bool {
         jobs.contains(where: \.isRunning)
+    }
+
+    private var hasRunningActivity: Bool {
+        hasRunningJob || questions.contains(where: \.isRunning)
     }
 
     private var backendChoices: [AgentBackendInfo] {
@@ -171,6 +185,25 @@ struct AgentJobsSheetView: View {
                     }
                 }
 
+                if onAskNewQuestion != nil || !questions.isEmpty {
+                    Section("Read-Only Q&A (\(questions.count))") {
+                        if let onAskNewQuestion {
+                            Button {
+                                onAskNewQuestion()
+                            } label: {
+                                Label("Ask About Commit \(currentCommitShortSha)", systemImage: "questionmark.bubble")
+                                    .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                                    .foregroundStyle(.indigo)
+                            }
+                            .accessibilityIdentifier("revue.jobs.askCommitButton")
+                        }
+
+                        ForEach(questions) { q in
+                            questionRow(q)
+                        }
+                    }
+                }
+
                 Section("Agent Commit Edits (\(repoName) @ \(branch))") {
                     if isLoading && jobs.isEmpty {
                         HStack(spacing: 10) {
@@ -209,12 +242,75 @@ struct AgentJobsSheetView: View {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
                     guard !Task.isCancelled else { break }
-                    if hasRunningJob {
+                    if hasRunningActivity {
                         await refreshData(silent: true)
                     }
                 }
             }
         }
+    }
+
+    private func questionRow(_ q: AgentQuestion) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                statusBadge(for: q.status)
+                Text(q.displayLocation)
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(.indigo)
+                    .lineLimit(1)
+                Spacer()
+                if q.isRunning {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    if q.turns.count > 1 {
+                        Text("\(q.turns.count) turns")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Button(role: .destructive) {
+                        deleteQuestion(q)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(busyActionID != nil)
+                }
+            }
+
+            Button {
+                onOpenQuestion?(q)
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(q.latestQuestionText)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    if q.isRunning {
+                        Text("› \(q.latestProgressLine)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    } else if let ans = q.latestAnswerText, !ans.isEmpty {
+                        Text(ans)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
+                    } else if let err = q.error, !err.isEmpty {
+                        Text(err)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.vertical, 2)
     }
 
     private func commentRow(_ cmt: LineComment) -> some View {
@@ -395,15 +491,32 @@ struct AgentJobsSheetView: View {
         do {
             async let fetchedComments = api.listComments(reviewId: reviewId)
             async let fetchedJobs = api.listEditJobs(reviewId: reviewId)
-            let (cList, jList) = try await (fetchedComments, fetchedJobs)
+            async let fetchedQuestions = (try? api.listQuestions(reviewId: reviewId)) ?? []
+            let (cList, jList, qList) = try await (fetchedComments, fetchedJobs, fetchedQuestions)
             comments = cList
             jobs = jList
+            questions = qList
             onCommentsChanged(cList)
+            onQuestionsChanged?(qList)
             if !silent {
                 errorMessage = nil
             }
         } catch {
             if !silent {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func deleteQuestion(_ q: AgentQuestion) {
+        busyActionID = q.id
+        errorMessage = nil
+        Task {
+            defer { busyActionID = nil }
+            do {
+                try await api.deleteQuestion(reviewId: reviewId, questionId: q.id)
+                await refreshData(silent: true)
+            } catch {
                 errorMessage = error.localizedDescription
             }
         }

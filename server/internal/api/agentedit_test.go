@@ -292,3 +292,148 @@ func TestCommitMessageHTTPEndpoints(t *testing.T) {
 	}
 }
 
+func TestAgentQuestionHTTPLifecycle(t *testing.T) {
+	repoDir := t.TempDir()
+	runGitTest(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoDir, "add", "calc.go")
+	runGitTest(t, repoDir, "commit", "-m", "init")
+	baseSHA := runGitTest(t, repoDir, "rev-parse", "HEAD")
+
+	runGitTest(t, repoDir, "checkout", "-b", "feat/ask")
+	if err := os.WriteFile(filepath.Join(repoDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b + 1 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoDir, "add", "calc.go")
+	runGitTest(t, repoDir, "commit", "-m", "calc: offset Add by 1")
+	headSHA := runGitTest(t, repoDir, "rev-parse", "HEAD")
+
+	stateDir := t.TempDir()
+	revMgr, err := review.NewManager(stateDir, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := revMgr.Register(context.Background(), repoDir, "feat/ask", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	turnCount := 0
+	editMgr, err := agentedit.NewManager(agentedit.Config{
+		StateDir:       stateDir,
+		Reviews:        revMgr,
+		DefaultBackend: "agy",
+		Runner: apiMockRunner{fn: func(ctx context.Context, req agentedit.RunRequest) (agentedit.RunResult, error) {
+			if !req.ReadOnly {
+				t.Errorf("expected ReadOnly=true for question runner")
+			}
+			turnCount++
+			if turnCount == 1 {
+				return agentedit.RunResult{Response: "Add adds an off-by-one +1 on line 3."}, nil
+			}
+			return agentedit.RunResult{Response: "Yes, removing +1 restores standard addition."}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Config{
+		Reviews:    revMgr,
+		AgentEdits: editMgr,
+	})
+
+	// 1. Start read-only question via POST /v1/reviews/{id}/questions
+	askBody, _ := json.Marshal(agentedit.StartQuestionRequest{
+		CommitSHA: headSHA,
+		FilePath:  "calc.go",
+		Line:      3,
+		Side:      "new",
+		LineText:  "func Add(a, b int) int { return a + b + 1 }",
+		Question:  "Why is + 1 here?",
+	})
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/reviews/"+reg.ID+"/questions", bytes.NewReader(askBody)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST question: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var q agentedit.Question
+	if err := json.Unmarshal(rec.Body.Bytes(), &q); err != nil {
+		t.Fatal(err)
+	}
+
+	pollQuestion := func(qID string) agentedit.Question {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			r := httptest.NewRecorder()
+			srv.ServeHTTP(r, httptest.NewRequest("GET", "/v1/reviews/"+reg.ID+"/questions/"+qID, nil))
+			if r.Code != http.StatusOK {
+				t.Fatalf("GET question: status=%d body=%s", r.Code, r.Body.String())
+			}
+			var latest agentedit.Question
+			if err := json.Unmarshal(r.Body.Bytes(), &latest); err != nil {
+				t.Fatal(err)
+			}
+			if latest.Status != "running" && latest.Status != "queued" {
+				return latest
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for question %s", qID)
+		return agentedit.Question{}
+	}
+
+	q = pollQuestion(q.ID)
+	if q.Status != "succeeded" || !strings.Contains(q.Answer, "off-by-one") {
+		t.Fatalf("unexpected completed question: %+v", q)
+	}
+
+	// 2. Follow-up via POST /v1/reviews/{id}/questions/{questionId}/followup
+	followBody, _ := json.Marshal(agentedit.FollowUpQuestionRequest{
+		Question: "Should we remove +1?",
+	})
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/reviews/"+reg.ID+"/questions/"+q.ID+"/followup", bytes.NewReader(followBody)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST followup: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	q = pollQuestion(q.ID)
+	if q.Status != "succeeded" || len(q.Turns) != 2 || !strings.Contains(q.Answer, "standard addition") {
+		t.Fatalf("unexpected follow-up result: %+v", q)
+	}
+
+	// 3. List questions via GET /v1/reviews/{id}/questions
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/reviews/"+reg.ID+"/questions?commitSha="+headSHA, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET questions: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Questions []agentedit.Question `json:"questions"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Questions) != 1 || listResp.Questions[0].ID != q.ID {
+		t.Fatalf("unexpected questions list: %+v", listResp.Questions)
+	}
+
+	// 4. Delete question via DELETE /v1/reviews/{id}/questions/{questionId}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("DELETE", "/v1/reviews/"+reg.ID+"/questions/"+q.ID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE question: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Empty question returns 400 Bad Request
+	emptyBody, _ := json.Marshal(agentedit.StartQuestionRequest{CommitSHA: headSHA, Question: "   "})
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/reviews/"+reg.ID+"/questions", bytes.NewReader(emptyBody)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty question, got %d", rec.Code)
+	}
+}
+

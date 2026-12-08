@@ -104,10 +104,12 @@ type Manager struct {
 	timeout        time.Duration
 	onEvent        func(kind, message string)
 
-	mu         sync.Mutex
-	activeRepo map[string]string             // repoPath -> running jobID
-	cancels    map[string]context.CancelFunc // jobID -> cancel func
-	repoOps    map[string]*sync.Mutex        // repoPath -> serialized git mutation lock
+	mu              sync.Mutex
+	activeRepo      map[string]string             // repoPath -> running edit jobID
+	cancels         map[string]context.CancelFunc // edit jobID -> cancel func
+	activeQuestions map[string]bool               // questionID -> currently running
+	questionCancels map[string]context.CancelFunc // questionID -> cancel func
+	repoOps         map[string]*sync.Mutex        // repoPath -> serialized git mutation lock
 }
 
 // NewManager creates an agent edit Manager and reconciles any leftover state from a previous crash.
@@ -120,6 +122,9 @@ func NewManager(cfg Config) (*Manager, error) {
 		stateDir = cfg.Reviews.StateDir
 	}
 	if err := os.MkdirAll(filepath.Join(stateDir, "edits"), 0700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(stateDir, "questions"), 0700); err != nil {
 		return nil, err
 	}
 	defBackend, err := NormalizeBackend(cfg.DefaultBackend, "agy")
@@ -136,18 +141,21 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 
 	m := &Manager{
-		stateDir:       stateDir,
-		reviews:        cfg.Reviews,
-		runner:         runner,
-		defaultBackend: defBackend,
-		defaultModel:   strings.TrimSpace(cfg.DefaultModel),
-		timeout:        timeout,
-		onEvent:        cfg.OnEvent,
-		activeRepo:     make(map[string]string),
-		cancels:        make(map[string]context.CancelFunc),
-		repoOps:        make(map[string]*sync.Mutex),
+		stateDir:        stateDir,
+		reviews:         cfg.Reviews,
+		runner:          runner,
+		defaultBackend:  defBackend,
+		defaultModel:    strings.TrimSpace(cfg.DefaultModel),
+		timeout:         timeout,
+		onEvent:         cfg.OnEvent,
+		activeRepo:      make(map[string]string),
+		cancels:         make(map[string]context.CancelFunc),
+		activeQuestions: make(map[string]bool),
+		questionCancels: make(map[string]context.CancelFunc),
+		repoOps:         make(map[string]*sync.Mutex),
 	}
 	m.recoverInterruptedJobs()
+	m.recoverInterruptedQuestions()
 	return m, nil
 }
 

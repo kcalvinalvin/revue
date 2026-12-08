@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/kcalvinalvin/revue/server/internal/agentedit"
 	"github.com/kcalvinalvin/revue/server/internal/review"
 )
 
@@ -31,6 +32,8 @@ func main() {
 		runCompare(os.Args[2:])
 	case "comments":
 		runComments(os.Args[2:])
+	case "questions":
+		runQuestions(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -42,7 +45,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  revue send    [--server URL] [--repo .] [--branch <name>] [--base <ref>] [--against <commit-or-ref>]")
 	fmt.Fprintln(os.Stderr, "  revue status  [--server URL] [--id <review-id>]")
 	fmt.Fprintln(os.Stderr, "  revue compare [--server URL] [--id <review-id> | --repo . --branch <name>] [--against <ref>] [--list] [--direct] [--range-diff]")
-	fmt.Fprintln(os.Stderr, "  revue comments [--server URL] [--id <review-id> | --repo . --branch <name>] [--commit <sha>]")
+	fmt.Fprintln(os.Stderr, "  revue comments  [--server URL] [--id <review-id> | --repo . --branch <name>] [--commit <sha>]")
+	fmt.Fprintln(os.Stderr, "  revue questions [--server URL] [--id <review-id> | --repo . --branch <name>] [--commit <sha>]")
 }
 
 func runSend(args []string) {
@@ -323,6 +327,78 @@ func runComments(args []string) {
 			fmt.Printf("   > %s\n", c.LineText)
 		}
 		fmt.Printf("   %s\n", c.Body)
+	}
+}
+
+func runQuestions(args []string) {
+	fs := flag.NewFlagSet("questions", flag.ExitOnError)
+	serverURL := fs.String("server", defaultServerURL(), "revued base URL")
+	reviewID := fs.String("id", "", "review id (defaults to current repo + branch)")
+	repo := fs.String("repo", ".", "git repository path (used when --id is omitted)")
+	branch := fs.String("branch", "", "branch name (defaults to HEAD when --id is omitted)")
+	commitSHA := fs.String("commit", "", "optional commit SHA filter")
+	_ = fs.Parse(args)
+
+	id := strings.TrimSpace(*reviewID)
+	if id == "" {
+		absRepo, err := resolveRepoRoot(*repo)
+		if err != nil {
+			fatal(err)
+		}
+		br := strings.TrimSpace(*branch)
+		if br == "" {
+			out, err := exec.Command("git", "-C", absRepo, "rev-parse", "--abbrev-ref", "HEAD").Output()
+			if err != nil {
+				fatal(fmt.Errorf("detect branch in %s: %w", absRepo, err))
+			}
+			br = strings.TrimSpace(string(out))
+		}
+		id = review.StableReviewID(absRepo, br)
+	}
+
+	q := url.Values{}
+	if c := strings.TrimSpace(*commitSHA); c != "" {
+		q.Set("commitSha", c)
+	}
+	endpoint := strings.TrimRight(*serverURL, "/") + "/v1/reviews/" + url.PathEscape(id) + "/questions"
+	if encoded := q.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+	resp, err := http.Get(endpoint)
+	if err != nil {
+		fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		fatal(fmt.Errorf("server returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
+	}
+	var out struct {
+		Questions []agentedit.Question `json:"questions"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		fatal(err)
+	}
+	if len(out.Questions) == 0 {
+		fmt.Println("No review questions.")
+		return
+	}
+	for i, item := range out.Questions {
+		loc := fmt.Sprintf("commit %s", item.TargetShortSHA)
+		if item.IsCommitMessage() {
+			loc = fmt.Sprintf("commit message:%d (%s)", item.Line, item.TargetShortSHA)
+		} else if !item.IsCommitLevel() {
+			loc = fmt.Sprintf("%s:%d (%s)", item.FilePath, item.Line, item.TargetShortSHA)
+		}
+		fmt.Printf("%d. [%s] %s (%s, %d turn(s))\n", i+1, item.Status, loc, item.Backend, len(item.Turns))
+		for ti, t := range item.Turns {
+			fmt.Printf("   Q%d: %s\n", ti+1, t.Question)
+			if t.Answer != "" {
+				fmt.Printf("   A%d: %s\n", ti+1, t.Answer)
+			} else if t.Error != "" {
+				fmt.Printf("   Err: %s\n", t.Error)
+			}
+		}
 	}
 }
 

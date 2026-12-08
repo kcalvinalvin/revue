@@ -329,4 +329,91 @@ final class RevueAPIClient: Sendable {
         req.httpMethod = "POST"
         return try await decode(AgentEditJob.self, from: req)
     }
+
+    // MARK: - Read-Only AI Questions & Follow-Ups
+
+    func listQuestions(reviewId: String, commitSha: String? = nil) async throws -> [AgentQuestion] {
+        var query: [URLQueryItem] = []
+        if let commitSha, !commitSha.isEmpty {
+            query.append(URLQueryItem(name: "commitSha", value: commitSha))
+        }
+        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions", query: query), timeoutInterval: 15)
+        let resp = try await decode(AgentQuestionsResponse.self, from: req)
+        return resp.questions
+    }
+
+    func startQuestion(
+        reviewId: String,
+        backend: String?,
+        anchor: LineCommentAnchor,
+        question: String
+    ) async throws -> AgentQuestion {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions"), timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct StartQuestionBody: Encodable {
+            let commitSha: String
+            let backend: String?
+            let filePath: String?
+            let line: Int?
+            let oldLine: Int?
+            let newLine: Int?
+            let side: String
+            let lineText: String?
+            let tokenText: String?
+            let question: String
+        }
+        let body = StartQuestionBody(
+            commitSha: anchor.commitSha,
+            backend: backend,
+            filePath: anchor.isCommitLevel ? nil : anchor.filePath,
+            line: anchor.isCommitLevel ? nil : anchor.line,
+            oldLine: anchor.oldLine,
+            newLine: anchor.newLine,
+            side: anchor.side,
+            lineText: anchor.lineText.isEmpty ? nil : anchor.lineText,
+            tokenText: anchor.tokenText,
+            question: question
+        )
+        req.httpBody = try JSONEncoder().encode(body)
+        return try await decode(AgentQuestion.self, from: req)
+    }
+
+    func getQuestion(reviewId: String, questionId: String) async throws -> AgentQuestion {
+        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)"), timeoutInterval: 15)
+        return try await decode(AgentQuestion.self, from: req)
+    }
+
+    func askFollowUp(
+        reviewId: String,
+        questionId: String,
+        backend: String?,
+        question: String
+    ) async throws -> AgentQuestion {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)/followup"), timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct FollowUpBody: Encodable {
+            let backend: String?
+            let question: String
+        }
+        req.httpBody = try JSONEncoder().encode(FollowUpBody(backend: backend, question: question))
+        return try await decode(AgentQuestion.self, from: req)
+    }
+
+    func cancelQuestion(reviewId: String, questionId: String) async throws -> AgentQuestion {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)/cancel"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        return try await decode(AgentQuestion.self, from: req)
+    }
+
+    func deleteQuestion(reviewId: String, questionId: String) async throws {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)"), timeoutInterval: 15)
+        req.httpMethod = "DELETE"
+        let (data, response) = try await URLSession.shared.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw RevueAPIError(message: "Delete question failed (HTTP \(http.statusCode)): \(msg)")
+        }
+    }
 }

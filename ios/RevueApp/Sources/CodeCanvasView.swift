@@ -68,6 +68,7 @@ private final class CodeRowLayer: CALayer {
     var pickedTokenID: String?
     var siblingTokenText: String?
     var hasCommentMarker: Bool = false
+    var hasQuestionMarker: Bool = false
     var isSelectedLine: Bool = false
     var isStickyOverlay: Bool = false
 
@@ -132,7 +133,7 @@ private final class CodeRowLayer: CALayer {
         ctx.setFillColor(palette.chromeBackground.withAlphaComponent(0.35).cgColor)
         ctx.fill(CGRect(x: 0, y: 0, width: gutterWidth, height: bounds.height))
 
-        // Crisp left-edge gutter bar marking lines with active comments or running edits
+        // Crisp left-edge gutter bar marking lines with active comments, edits, or Q&A threads
         if hasCommentMarker {
             let barH = max(8.0, bounds.height * 0.68)
             let barY = (bounds.height - barH) * 0.5
@@ -141,6 +142,22 @@ private final class CodeRowLayer: CALayer {
             ctx.addPath(barPath)
             ctx.setFillColor(palette.pickHighlightStroke.cgColor)
             ctx.fillPath()
+        }
+        if hasQuestionMarker {
+            if hasCommentMarker {
+                let dotR: CGFloat = 2.4
+                let dotRect = CGRect(x: 7.0, y: bounds.height * 0.5 - dotR, width: dotR * 2, height: dotR * 2)
+                ctx.setFillColor(UIColor.systemIndigo.cgColor)
+                ctx.fillEllipse(in: dotRect)
+            } else {
+                let barH = max(8.0, bounds.height * 0.68)
+                let barY = (bounds.height - barH) * 0.5
+                let barRect = CGRect(x: 2.0, y: barY, width: 3.5, height: barH)
+                let barPath = CGPath(roundedRect: barRect, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
+                ctx.addPath(barPath)
+                ctx.setFillColor(UIColor.systemIndigo.cgColor)
+                ctx.fillPath()
+            }
         }
 
         // Subtle bottom divider on file headers (stronger on sticky pinned headers)
@@ -463,6 +480,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     private var pickedTokenID: String?
     private var siblingTokenText: String?
     private var commentedRows: Set<Int> = []
+    private var questionedRows: Set<Int> = []
     private var selectedRowIndex: Int?
 
     private var activeLayers: [Int: CodeRowLayer] = [:]
@@ -560,6 +578,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         readingLineY: CGFloat,
         pickedToken: RenderToken?,
         commentedRows: Set<Int> = [],
+        questionedRows: Set<Int> = [],
         selectedRowIndex: Int? = nil,
         stickyHeadersEnabled: Bool = true,
         showReadingLine: Bool = false,
@@ -607,11 +626,13 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         let newPickedID = pickedToken?.id
         let newSiblingText = (pickedToken?.answerable == true) ? pickedToken?.text : nil
         let commentsChanged = (commentedRows != self.commentedRows)
+        let questionsChanged = (questionedRows != self.questionedRows)
         let selectionChanged = (selectedRowIndex != self.selectedRowIndex)
         let highlightChanged = (newPickedID != pickedTokenID) || (newSiblingText != siblingTokenText)
         self.pickedTokenID = newPickedID
         self.siblingTokenText = newSiblingText
         self.commentedRows = commentedRows
+        self.questionedRows = questionedRows
         self.selectedRowIndex = selectedRowIndex
 
         let totalHeight = CGFloat(map.totalHeightPt)
@@ -641,11 +662,12 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             || prevGutterWidth != gutterWidth {
             clearAllRowLayers()
             stickyHeaderLayer.row = nil
-        } else if highlightChanged || commentsChanged || selectionChanged {
+        } else if highlightChanged || commentsChanged || questionsChanged || selectionChanged {
             for (rowIdx, layer) in activeLayers {
                 layer.pickedTokenID = pickedTokenID
                 layer.siblingTokenText = siblingTokenText
                 layer.hasCommentMarker = commentedRows.contains(rowIdx)
+                layer.hasQuestionMarker = questionedRows.contains(rowIdx)
                 layer.isSelectedLine = (selectedRowIndex == rowIdx)
                 layer.setNeedsDisplay()
             }
@@ -737,8 +759,9 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             let frame = CGRect(x: 0, y: CGFloat(map.rowTopY(idx)), width: bounds.width, height: CGFloat(row.heightPt))
             if let existing = activeLayers[idx] {
                 let wantComment = commentedRows.contains(idx)
+                let wantQuestion = questionedRows.contains(idx)
                 let wantSelected = (selectedRowIndex == idx)
-                if existing.frame != frame || existing.row != row || existing.hasCommentMarker != wantComment || existing.isSelectedLine != wantSelected {
+                if existing.frame != frame || existing.row != row || existing.hasCommentMarker != wantComment || existing.hasQuestionMarker != wantQuestion || existing.isSelectedLine != wantSelected {
                     existing.contentsScale = scale
                     existing.frame = frame
                     existing.row = row
@@ -750,6 +773,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
                     existing.pickedTokenID = pickedTokenID
                     existing.siblingTokenText = siblingTokenText
                     existing.hasCommentMarker = wantComment
+                    existing.hasQuestionMarker = wantQuestion
                     existing.isSelectedLine = wantSelected
                     existing.setNeedsDisplay()
                 }
@@ -767,6 +791,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             layer.pickedTokenID = pickedTokenID
             layer.siblingTokenText = siblingTokenText
             layer.hasCommentMarker = commentedRows.contains(idx)
+            layer.hasQuestionMarker = questionedRows.contains(idx)
             layer.isSelectedLine = (selectedRowIndex == idx)
             layer.isStickyOverlay = false
             rowsContainer.layer.addSublayer(layer)

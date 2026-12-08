@@ -94,7 +94,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private var lastPeekContentKey: String = ""
     private var lastPeekRenderSignature: String = ""
 
-    // Stage 3 line comments & live agent commit editing state
+    // Stage 3 line comments, read-only AI questions, & live agent commit editing state
     private var availableBackends: [AgentBackendInfo] = []
     private var defaultAgentBackend: String = "agy"
     private var reviewComments: [LineComment] = []
@@ -102,6 +102,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private var bannerJob: AgentEditJob?
     private var bannerDismissedJobID: String?
     private var editPollTask: Task<Void, Never>?
+    private var reviewQuestions: [AgentQuestion] = []
+    private var bannerQuestion: AgentQuestion?
+    private var bannerDismissedQuestionID: String?
+    private var pollingQuestionID: String?
+    private var questionPollTask: Task<Void, Never>?
 
     // Inline diff hunk context expansion state (memory-only, per scope)
     private var displayedEffectiveScopeKey: String?
@@ -154,6 +159,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private let wholeFileToolbarBtn = UIButton(type: .system)
     private let compareToolbarBtn = UIButton(type: .system)
     private let rightToolsStack = UIStackView()
+    private let askToolbarBtn = UIButton(type: .system)
     private let editsToolbarBtn = UIButton(type: .system)
     private let rejectToolbarBtn = UIButton(type: .system)
     private let approveToolbarBtn = UIButton(type: .system)
@@ -637,10 +643,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         rightToolsStack.distribution = .fill
         stripView.addSubview(rightToolsStack)
 
+        configureToolbarChip(askToolbarBtn, id: "revue.toolbar.ask", action: #selector(tapAskCommit))
         configureToolbarChip(editsToolbarBtn, id: "revue.toolbar.edits", action: #selector(tapOpenAgentJobs))
         configureToolbarChip(rejectToolbarBtn, id: "revue.toolbar.reject", action: #selector(tapToolbarReject))
         configureToolbarChip(approveToolbarBtn, id: "revue.toolbar.approve", action: #selector(tapToolbarApprove))
         configureToolbarChip(pushToolbarBtn, id: "revue.toolbar.push", action: #selector(tapToolbarPush))
+        rightToolsStack.addArrangedSubview(askToolbarBtn)
         rightToolsStack.addArrangedSubview(editsToolbarBtn)
         rightToolsStack.addArrangedSubview(rejectToolbarBtn)
         rightToolsStack.addArrangedSubview(approveToolbarBtn)
@@ -1579,6 +1587,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             in: diveStack.isEmpty ? activeDisplayCommit() : nil,
             diveFilePath: diveStack.last?.filePath
         )
+        let activeCommitQuestions = questionsForCurrentCommit()
+        let questionedRows = map.questionedRowIndices(
+            for: activeCommitQuestions,
+            in: diveStack.isEmpty ? activeDisplayCommit() : nil,
+            diveFilePath: diveStack.last?.filePath
+        )
         codeCanvas.configure(
             map: map,
             tunables: tunables,
@@ -1586,6 +1600,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             readingLineY: CGFloat(layoutMetrics.readingLineY),
             pickedToken: pickedToken,
             commentedRows: commentedRows,
+            questionedRows: questionedRows,
             selectedRowIndex: selectedRowIndex,
             stickyHeadersEnabled: diveStack.isEmpty && tunables.readingLineMode != .top,
             showReadingLine: preferences.showReadingGuide || preferences.showThumbRail,
@@ -1899,7 +1914,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     )
                 } else {
                     peekSourceLabel.text = "text only • \(filePath):\(tok.lineNo)"
-                    setPeekBody(PeekDocument.plain("Use Copy or Fix below.", style: .muted), contentKey: "copy:\(tokKey)")
+                    setPeekBody(PeekDocument.plain("Use Ask AI, Fix, or Copy below.", style: .muted), contentKey: "copy:\(tokKey)")
                 }
             }
             updatePeekTextSizeControls()
@@ -1912,6 +1927,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             let isCommitMessageRow = (selectedRow?.commitMessageLine != nil)
             let lineAnchor = resolveAnchorForSelectedLine(rowIndex: rowIndex, tokenText: nil)
             let existingNotes = lineAnchor.map { commentsMatching(anchor: $0) } ?? []
+            let existingQuestions = lineAnchor.map { questionsMatching(anchor: $0) } ?? []
 
             if isCommitMessageRow {
                 let effectiveLine = selectedRow?.commitMessageLine ?? lineNo
@@ -1924,10 +1940,19 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     fontFamily: tunables.fontFamily,
                     typography: typo
                 ))
-                if !existingNotes.isEmpty {
-                    peekSourceLabel.text = "Commit message • \(existingNotes.count) queued note\(existingNotes.count == 1 ? "" : "s")"
+                if !existingNotes.isEmpty || !existingQuestions.isEmpty {
+                    var parts: [String] = []
+                    if !existingNotes.isEmpty {
+                        parts.append("\(existingNotes.count) queued note\(existingNotes.count == 1 ? "" : "s")")
+                    }
+                    if !existingQuestions.isEmpty {
+                        parts.append("\(existingQuestions.count) Q&A\(existingQuestions.count == 1 ? "" : "s")")
+                    }
+                    peekSourceLabel.text = "Commit message • " + parts.joined(separator: " • ")
                 } else if liveReviewID != nil && canEditCurrentView() {
-                    peekSourceLabel.text = "Commit message • edit directly or ask AI agent"
+                    peekSourceLabel.text = "Commit message • Ask AI, edit directly, or Fix with AI"
+                } else if liveReviewID != nil {
+                    peekSourceLabel.text = "Commit message • tap Ask AI"
                 } else {
                     peekSourceLabel.text = "Commit message"
                 }
@@ -1938,10 +1963,21 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     fontFamily: tunables.fontFamily,
                     typography: typo
                 ))
-                if existingNotes.isEmpty {
-                    peekSourceLabel.text = liveReviewID != nil ? "Selected line • tap Fix to edit with agent" : "Selected line"
+                if !existingNotes.isEmpty || !existingQuestions.isEmpty {
+                    var parts: [String] = []
+                    if !existingNotes.isEmpty {
+                        parts.append("\(existingNotes.count) queued note\(existingNotes.count == 1 ? "" : "s")")
+                    }
+                    if !existingQuestions.isEmpty {
+                        parts.append("\(existingQuestions.count) Q&A\(existingQuestions.count == 1 ? "" : "s")")
+                    }
+                    peekSourceLabel.text = "Selected line • " + parts.joined(separator: " • ")
+                } else if liveReviewID != nil && canEditCurrentView() {
+                    peekSourceLabel.text = "Selected line • Ask AI or Fix with agent"
+                } else if liveReviewID != nil {
+                    peekSourceLabel.text = "Selected line • tap Ask AI"
                 } else {
-                    peekSourceLabel.text = "Selected line • \(existingNotes.count) queued note\(existingNotes.count == 1 ? "" : "s")"
+                    peekSourceLabel.text = "Selected line"
                 }
             }
 
@@ -1973,7 +2009,30 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     ]))
                 }
             }
+            if !existingQuestions.isEmpty {
+                docLines.append(PeekLine(runs: [PeekRun(text: "────────────────────────────", style: .divider)]))
+                for q in existingQuestions.prefix(2) {
+                    docLines.append(PeekLine(runs: [
+                        PeekRun(text: "[Q&A] ", style: .bold),
+                        PeekRun(text: q.latestQuestionText, style: .plain),
+                    ]))
+                    if q.isRunning {
+                        docLines.append(PeekLine(runs: [
+                            PeekRun(text: "  › \(q.latestProgressLine)", style: .muted),
+                        ]))
+                    } else if let ans = q.latestAnswerText, !ans.isEmpty {
+                        let compact = ans
+                            .replacingOccurrences(of: "\n", with: " ")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let preview = compact.count > 140 ? String(compact.prefix(140)) + "…" : compact
+                        docLines.append(PeekLine(runs: [
+                            PeekRun(text: "  \(preview)", style: .muted),
+                        ]))
+                    }
+                }
+            }
             let noteSig = existingNotes.map { "\($0.id):\($0.status)" }.joined(separator: ",")
+            let qSig = existingQuestions.map { "\($0.id):\($0.status):\($0.turns.count)" }.joined(separator: ",")
             let rowIdentity: String
             if isCommitMessageRow {
                 rowIdentity = "msg:\(selectedRow?.commitMessageLine ?? lineNo)"
@@ -1982,7 +2041,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             } else {
                 rowIdentity = "line:\(rowIndex):\(lineNo)"
             }
-            setPeekBody(PeekDocument(lines: docLines), contentKey: "\(rowIdentity):\(noteSig)")
+            setPeekBody(PeekDocument(lines: docLines), contentKey: "\(rowIdentity):\(noteSig):\(qSig)")
             updatePeekTextSizeControls()
             rebuildPeekActionBar()
             positionPeekPane(avoidingContentY: map.rowTopY(rowIndex), rowHeight: map.metrics.rowHeightPt)
@@ -1995,45 +2054,60 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             v.removeFromSuperview()
         }
 
-        var actions: [(title: String, symbol: String?, id: String, selector: Selector, accent: Bool)] = []
+        let pal = ThemePalette.forName(tunables.theme)
+        var actions: [(title: String, symbol: String?, id: String, selector: Selector, accent: Bool, tint: UIColor?)] = []
         switch state.pane {
         case .closed:
             return
         case let .token(pick):
             if showingRefsInPane, let refs = currentRefs, (refs.sites?.isEmpty == false) {
                 actions = [
-                    ("Prev", "chevron.left", "revue.peek.prevRef", #selector(tapPrevRef), false),
-                    ("Next", "chevron.right", "revue.peek.nextRef", #selector(tapNextRef), false),
-                    ("Go", "arrow.up.right", "revue.peek.goRef", #selector(tapGoCurrentRef), true),
-                    ("Def", "doc.text.magnifyingglass", "revue.peek.backToDef", #selector(tapShowDefInPane), false),
+                    ("Prev", "chevron.left", "revue.peek.prevRef", #selector(tapPrevRef), false, nil),
+                    ("Next", "chevron.right", "revue.peek.nextRef", #selector(tapNextRef), false, nil),
+                    ("Go", "arrow.up.right", "revue.peek.goRef", #selector(tapGoCurrentRef), true, nil),
+                    ("Def", "doc.text.magnifyingglass", "revue.peek.backToDef", #selector(tapShowDefInPane), false, nil),
                 ]
             } else {
                 if currentPeek?.definition?.inRepo == true {
-                    actions.append(("Go to Def", "arrow.up.right", "revue.peek.go", #selector(tapGoDive), true))
+                    actions.append(("Go to Def", "arrow.up.right", "revue.peek.go", #selector(tapGoDive), true, nil))
                 }
                 if liveReviewID != nil && pick.primary.answerable {
                     let refsTitle = currentRefs.map { "Refs (\($0.count))" } ?? "Refs"
-                    actions.append((refsTitle, "list.bullet.rectangle", "revue.peek.refs", #selector(tapRefs), false))
+                    actions.append((refsTitle, "list.bullet.rectangle", "revue.peek.refs", #selector(tapRefs), false, nil))
+                }
+                if liveReviewID != nil, let tokenAnchor = activeSelectionAnchor() {
+                    let existingTokenQs = questionsMatching(anchor: tokenAnchor)
+                    let askTokenTitle = existingTokenQs.isEmpty ? "Ask AI" : "Q&A (\(existingTokenQs.count))"
+                    actions.append((askTokenTitle, "questionmark.bubble", "revue.peek.askToken", #selector(tapAskSelectedLine), true, .systemIndigo))
                 }
                 if liveReviewID != nil && canEditCurrentView() {
-                    actions.append(("Fix Line", "sparkles", "revue.peek.fixToken", #selector(tapFixSelectedLine), true))
+                    actions.append(("Fix Line", "sparkles", "revue.peek.fixToken", #selector(tapFixSelectedLine), true, nil))
                 }
-                actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false))
+                actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false, nil))
                 if let alt = pick.secondary {
-                    actions.append(("or: \(alt.text)", nil, "revue.peek.orChip", #selector(tapOrChip), false))
+                    actions.append(("or: \(alt.text)", nil, "revue.peek.orChip", #selector(tapOrChip), false, nil))
                 }
             }
         case let .line(rowIndex, _):
             let isCommitMessageRow = (displayMap != nil && rowIndex >= 0 && rowIndex < displayMap!.rows.count && displayMap!.rows[rowIndex].commitMessageLine != nil)
+            let lineAnchor = resolveAnchorForSelectedLine(rowIndex: rowIndex, tokenText: nil)
+            let existingLineQs = lineAnchor.map { questionsMatching(anchor: $0) } ?? []
+            let askTitle = existingLineQs.isEmpty ? "Ask AI" : "Q&A (\(existingLineQs.count))"
             if isCommitMessageRow {
-                if liveReviewID != nil && canEditCurrentView() {
-                    actions.append(("Fix with AI", "sparkles", "revue.peek.fixCommitMessage", #selector(tapFixSelectedLine), true))
-                    actions.append(("Edit Message", "pencil", "revue.peek.editCommitMessage", #selector(tapEditCommitMessageDirectly), true))
+                if liveReviewID != nil && lineAnchor != nil {
+                    actions.append((askTitle, "questionmark.bubble", "revue.peek.askCommitMessage", #selector(tapAskSelectedLine), true, .systemIndigo))
                 }
-                actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false))
-            } else {
                 if liveReviewID != nil && canEditCurrentView() {
-                    actions.append(("Fix Line", "sparkles", "revue.peek.fixLine", #selector(tapFixSelectedLine), true))
+                    actions.append(("Fix with AI", "sparkles", "revue.peek.fixCommitMessage", #selector(tapFixSelectedLine), true, nil))
+                    actions.append(("Edit Message", "pencil", "revue.peek.editCommitMessage", #selector(tapEditCommitMessageDirectly), true, nil))
+                }
+                actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false, nil))
+            } else {
+                if liveReviewID != nil && lineAnchor != nil {
+                    actions.append((askTitle, "questionmark.bubble", "revue.peek.askLine", #selector(tapAskSelectedLine), true, .systemIndigo))
+                }
+                if liveReviewID != nil && canEditCurrentView() {
+                    actions.append(("Fix Line", "sparkles", "revue.peek.fixLine", #selector(tapFixSelectedLine), true, nil))
                 }
                 if diveStack.isEmpty,
                    let map = displayMap,
@@ -2045,17 +2119,17 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                         isCollapsed ? "chevron.down" : "chevron.right",
                         "revue.peek.toggleCollapseFile",
                         #selector(tapToggleCurrentLineFileCollapse),
-                        false
+                        false,
+                        nil
                     ))
                 }
                 if let commit = activeDisplayCommit(), !commit.files.isEmpty, !activeCommitSHA().isEmpty {
-                    actions.append(("Whole File", "doc.plaintext", "revue.peek.wholeFile", #selector(tapOpenWholeFile), false))
+                    actions.append(("Whole File", "doc.plaintext", "revue.peek.wholeFile", #selector(tapOpenWholeFile), false, nil))
                 }
-                actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false))
+                actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false, nil))
             }
         }
 
-        let pal = ThemePalette.forName(tunables.theme)
         for item in actions {
             let btn = UIButton(type: .system)
             var cfg = UIButton.Configuration.filled()
@@ -2065,8 +2139,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 cfg.imagePadding = 5
             }
             cfg.cornerStyle = .medium
-            cfg.baseBackgroundColor = item.accent ? pal.typeColor.withAlphaComponent(0.22) : pal.railButtonBackground
-            cfg.baseForegroundColor = item.accent ? pal.typeColor : pal.textPrimary
+            let accentColor = item.tint ?? pal.typeColor
+            cfg.baseBackgroundColor = item.accent ? accentColor.withAlphaComponent(0.22) : pal.railButtonBackground
+            cfg.baseForegroundColor = item.accent ? accentColor : pal.textPrimary
             cfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
             cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
                 var out = incoming
@@ -2264,8 +2339,31 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             bold: compareActive
         )
 
-        // MARK: Right Zone — Agent Edits + Optional Approve / Reject / Push
+        // MARK: Right Zone — Ask AI + Agent Edits + Optional Approve / Reject / Push
         if liveReviewID != nil {
+            askToolbarBtn.isHidden = false
+            let qCount = questionsForCurrentCommit().count
+            let isAsking = reviewQuestions.contains(where: \.isRunning) || (bannerQuestion?.isRunning == true)
+            let askTitle: String?
+            if compactLabels {
+                askTitle = qCount > 0 ? "\(qCount)" : nil
+            } else if isAsking {
+                askTitle = "Asking…"
+            } else if qCount > 0 && !compactDecisionLabels {
+                askTitle = "Ask (\(qCount))"
+            } else {
+                askTitle = "Ask"
+            }
+            let askHighlight = isAsking || qCount > 0
+            styleToolbarChip(
+                askToolbarBtn,
+                title: askTitle,
+                symbol: "questionmark.bubble",
+                background: askHighlight ? UIColor.systemIndigo.withAlphaComponent(0.24) : pal.railButtonBackground,
+                foreground: askHighlight ? UIColor.systemIndigo : pal.textPrimary,
+                bold: askHighlight
+            )
+
             editsToolbarBtn.isHidden = false
             let queueCount = queuedCommentCountForCurrentCommit()
             let isEditing = (bannerJob?.isRunning == true)
@@ -2289,6 +2387,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 bold: highlight
             )
         } else {
+            askToolbarBtn.isHidden = true
             editsToolbarBtn.isHidden = true
         }
 
@@ -2733,6 +2832,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     @objc private func tapInbox() {
         editPollTask?.cancel()
+        questionPollTask?.cancel()
         peekTask?.cancel()
         compareTask?.cancel()
         undoToastTask?.cancel()
@@ -4131,6 +4231,18 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 bannerJob = latest
             }
         }
+        if let questions = try? await api.listQuestions(reviewId: reviewID) {
+            reviewQuestions = questions
+            if let runningQ = questions.first(where: \.isRunning) {
+                bannerQuestion = runningQ
+                bannerDismissedQuestionID = nil
+                startPollingQuestion(questionId: runningQ.id)
+            } else if let latestQ = questions.first,
+                      latestQ.id != bannerDismissedQuestionID,
+                      bannerQuestion?.id == latestQ.id {
+                bannerQuestion = latestQ
+            }
+        }
         refreshAllUI()
     }
 
@@ -4232,6 +4344,81 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         )
     }
 
+    private func activeAskCommitSHA() -> String {
+        let sha = activeCommitSHA()
+        if !sha.isEmpty { return sha }
+        if let cmp = activeComparison {
+            switch cmp.subMode {
+            case .perCommit:
+                if let entry = cmp.currentEntry, !entry.commit.sha.isEmpty {
+                    return entry.commit.sha
+                }
+            case .netDiff, .rangeDiff:
+                if !cmp.response.headSha.isEmpty {
+                    return cmp.response.headSha
+                }
+            }
+        }
+        return liveDetail?.headSha ?? fixture?.headSha ?? ""
+    }
+
+    private func questionsForCurrentCommit() -> [AgentQuestion] {
+        let sha = activeAskCommitSHA()
+        guard !sha.isEmpty else { return reviewQuestions }
+        let commitKey = currentBranchCommitMeta(forSha: sha)?.commitKey
+        return reviewQuestions.filter { q in
+            if q.targetSha == sha { return true }
+            if let commitKey, !commitKey.isEmpty, let qKey = q.commitKey, !qKey.isEmpty, qKey == commitKey {
+                return true
+            }
+            return false
+        }
+    }
+
+    private func questionsMatching(anchor: LineCommentAnchor) -> [AgentQuestion] {
+        questionsForCurrentCommit().filter { q in
+            if anchor.isCommitLevel {
+                return q.isCommitLevel
+            }
+            if anchor.isCommitMessage {
+                return q.isCommitMessage && q.line == anchor.line
+            }
+            return !q.isCommitMessage &&
+                !q.isCommitLevel &&
+                q.filePath == anchor.filePath &&
+                (q.line == anchor.line || q.newLine == anchor.line || q.oldLine == anchor.line)
+        }
+    }
+
+    private func commitAnchorForCurrentView() -> LineCommentAnchor? {
+        if let dive = diveStack.last {
+            if let meta = currentBranchCommitMeta(forSha: dive.sha) {
+                return LineCommentAnchor.forCommit(meta.asCommit, in: displayMap)
+            }
+        }
+        if let real = editableBranchCommitForCurrentView() {
+            return LineCommentAnchor.forCommit(real, in: displayMap)
+        }
+        if let displayCommit = activeDisplayCommit(), !displayCommit.sha.isEmpty {
+            return LineCommentAnchor.forCommit(displayCommit, in: displayMap)
+        }
+        let sha = activeAskCommitSHA()
+        guard !sha.isEmpty else { return nil }
+        if let meta = currentBranchCommitMeta(forSha: sha) {
+            return LineCommentAnchor.forCommit(meta.asCommit, in: displayMap)
+        }
+        let fallback = Commit(
+            sha: sha,
+            shortSha: String(sha.prefix(10)),
+            subject: liveDetail?.branch ?? "",
+            body: "",
+            author: "",
+            authoredAt: "",
+            files: []
+        )
+        return LineCommentAnchor.forCommit(fallback, in: displayMap)
+    }
+
     private func activeSelectionAnchor() -> LineCommentAnchor? {
         switch state.pane {
         case let .line(rowIndex, _):
@@ -4243,8 +4430,131 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
     }
 
+    private func anchorForQuestion(_ q: AgentQuestion) -> LineCommentAnchor? {
+        if q.isCommitLevel {
+            return commitAnchorForCurrentView()
+        }
+        let resolvedMeta: CommitWithState? = liveDetail?.commits.first(where: { c in
+            c.sha == q.targetSha || (q.commitKey?.isEmpty == false && c.commitKey == q.commitKey)
+        })
+        let effectiveSha = resolvedMeta?.sha ?? q.targetSha
+        let effectiveShort = resolvedMeta?.shortSha ?? q.targetShortSha
+        let effectiveSubject = resolvedMeta?.subject ?? q.targetSubject
+        let ids = commitAnchorForCurrentView()?.contextualIdentifiers ?? []
+        let lineSnippet: [ContextSnippetLine] = {
+            guard let text = q.lineText, !text.isEmpty else { return [] }
+            return [ContextSnippetLine(
+                id: "q:\(q.id)",
+                lineNo: q.line,
+                kind: q.side == "old" ? "del" : (q.side == "new" ? "add" : "context"),
+                text: text,
+                isTarget: true
+            )]
+        }()
+        return LineCommentAnchor(
+            commitSha: effectiveSha,
+            commitShortSha: effectiveShort,
+            commitSubject: effectiveSubject,
+            filePath: q.filePath,
+            line: q.line,
+            oldLine: q.oldLine,
+            newLine: q.newLine,
+            side: q.side,
+            lineText: q.lineText ?? "",
+            tokenText: q.tokenText,
+            contextLines: lineSnippet,
+            contextualIdentifiers: ids
+        )
+    }
+
+    @objc private func tapAskSelectedLine() {
+        guard liveReviewID != nil else {
+            let alert = UIAlertController(
+                title: "Live Repo Required",
+                message: "Open a live branch from Inbox connected to revued to ask read-only AI questions.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        guard let anchor = activeSelectionAnchor() else {
+            tapAskCommit()
+            return
+        }
+        let matching = questionsMatching(anchor: anchor)
+        let openInitial = matching.first(where: \.isRunning) ?? matching.first
+        presentQuestionSheet(anchor: anchor, initialQuestion: openInitial, existingQuestions: matching)
+    }
+
+    @objc private func tapAskCommit() {
+        guard liveReviewID != nil else {
+            let alert = UIAlertController(
+                title: "Live Repo Required",
+                message: "Open a live branch from Inbox connected to revued to ask read-only AI questions.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        let anchor = commitAnchorForCurrentView()
+        let commitQs = questionsForCurrentCommit()
+        let openInitial = commitQs.first(where: \.isRunning)
+        presentQuestionSheet(anchor: anchor, initialQuestion: openInitial, existingQuestions: commitQs)
+    }
+
+    private func presentQuestionSheet(
+        anchor: LineCommentAnchor?,
+        initialQuestion: AgentQuestion?,
+        existingQuestions: [AgentQuestion]
+    ) {
+        guard let reviewID = liveReviewID else { return }
+        let initialBackend = preferences.preferredAgentBackend ?? defaultAgentBackend
+        let anchorCommitOnBranch: Bool = {
+            guard let anchor, !anchor.isCommitLevel, !anchor.commitSha.isEmpty else { return false }
+            if let detail = liveDetail {
+                return detail.commits.contains(where: { $0.sha == anchor.commitSha })
+            }
+            return canEditCurrentView()
+        }()
+        let allowSwitchToFix = anchorCommitOnBranch
+
+        let sheet = AgentQuestionSheetView(
+            reviewId: reviewID,
+            anchor: anchor,
+            initialQuestion: initialQuestion,
+            existingQuestions: existingQuestions,
+            api: api,
+            availableBackends: availableBackends,
+            initialBackend: initialBackend,
+            onQuestionUpdated: { [weak self] updated in
+                self?.handleQuestionUpdated(updated)
+            },
+            onQuestionDeleted: { [weak self] deletedID in
+                self?.handleQuestionDeleted(questionId: deletedID)
+            },
+            onSwitchToFix: allowSwitchToFix ? { [weak self] fixAnchor in
+                guard let self else { return }
+                if self.presentedViewController != nil {
+                    self.dismiss(animated: true) { [weak self] in
+                        self?.presentLineEditComposer(for: fixAnchor)
+                    }
+                } else {
+                    self.presentLineEditComposer(for: fixAnchor)
+                }
+            } : nil
+        )
+
+        let host = UIHostingController(rootView: sheet)
+        host.overrideUserInterfaceStyle = (tunables.theme.lowercased() == "light") ? .light : .dark
+        host.modalPresentationStyle = .formSheet
+        host.preferredContentSize = CGSize(width: 600, height: 680)
+        present(host, animated: true)
+    }
+
     @objc private func tapFixSelectedLine() {
-        guard let reviewID = liveReviewID else {
+        guard liveReviewID != nil else {
             let alert = UIAlertController(
                 title: "Live Repo Required",
                 message: "Open a live branch from Inbox connected to revued to dictate comments and edit commits with an agent.",
@@ -4264,13 +4574,17 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             present(alert, animated: true)
             return
         }
+        presentLineEditComposer(for: anchor)
+    }
 
+    private func presentLineEditComposer(for anchor: LineCommentAnchor) {
+        guard let reviewID = liveReviewID else { return }
         let expectedHead = liveDetail?.headSha ?? fixture?.headSha ?? ""
         let initialBackend = preferences.preferredAgentBackend ?? defaultAgentBackend
         let existingLineNotes = commentsMatching(anchor: anchor)
         let running = recentEditJobs.first(where: \.isRunning) ?? (bannerJob?.isRunning == true ? bannerJob : nil)
         let disabledReason = running.map {
-            "An edit (\($0.backend) on \($0.targetShortSha)) is already running. You can still Queue this comment now, or cancel the active edit from the banner."
+            "An edit (\($0.backend) on \($0.targetShortSha)) is already running. You can still Queue this comment, Ask Only (read-only), or cancel the active edit from the banner."
         }
 
         let composer = LineEditComposerView(
@@ -4301,6 +4615,24 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 self.state.pane = .closed
                 self.triggerLivePeekIfNeeded()
                 self.refreshAllUI()
+            },
+            onAskInstead: { [weak self] questionText, backend in
+                guard let self else { return }
+                let started = try await self.api.startQuestion(
+                    reviewId: reviewID,
+                    backend: backend,
+                    anchor: anchor,
+                    question: questionText
+                )
+                self.acceptStartedQuestion(started)
+                let matching = self.questionsMatching(anchor: anchor)
+                if self.presentedViewController != nil {
+                    self.dismiss(animated: true) { [weak self] in
+                        self?.presentQuestionSheet(anchor: anchor, initialQuestion: started, existingQuestions: matching)
+                    }
+                } else {
+                    self.presentQuestionSheet(anchor: anchor, initialQuestion: started, existingQuestions: matching)
+                }
             }
         )
 
@@ -4425,7 +4757,34 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 } else {
                     self.presentDirectCommitMessageEditor()
                 }
-            } : nil
+            } : nil,
+            onQuestionsChanged: { [weak self] updated in
+                guard let self else { return }
+                self.reviewQuestions = updated
+                self.refreshAllUI()
+            },
+            onOpenQuestion: { [weak self] question in
+                guard let self else { return }
+                let qAnchor = self.anchorForQuestion(question)
+                let commitQs = self.questionsForCurrentCommit()
+                if self.presentedViewController != nil {
+                    self.dismiss(animated: true) { [weak self] in
+                        self?.presentQuestionSheet(anchor: qAnchor, initialQuestion: question, existingQuestions: commitQs)
+                    }
+                } else {
+                    self.presentQuestionSheet(anchor: qAnchor, initialQuestion: question, existingQuestions: commitQs)
+                }
+            },
+            onAskNewQuestion: { [weak self] in
+                guard let self else { return }
+                if self.presentedViewController != nil {
+                    self.dismiss(animated: true) { [weak self] in
+                        self?.tapAskCommit()
+                    }
+                } else {
+                    self.tapAskCommit()
+                }
+            }
         )
 
         let host = UIHostingController(rootView: sheet)
@@ -4609,10 +4968,156 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
     }
 
+    private func acceptStartedQuestion(_ question: AgentQuestion) {
+        upsertQuestion(question)
+        bannerQuestion = question
+        bannerDismissedQuestionID = nil
+        state.pane = .closed
+        triggerLivePeekIfNeeded()
+        refreshAllUI()
+        if question.isRunning {
+            startPollingQuestion(questionId: question.id)
+        }
+    }
+
+    private func handleQuestionUpdated(_ question: AgentQuestion) {
+        let prev = reviewQuestions.first(where: { $0.id == question.id })
+        let changed = (prev != question)
+        let shouldRevealBanner = (bannerQuestion?.id != question.id) || (bannerQuestion?.status != question.status)
+        upsertQuestion(question)
+        bannerQuestion = question
+        if shouldRevealBanner {
+            bannerDismissedQuestionID = nil
+        }
+        if question.isRunning {
+            if pollingQuestionID != question.id || questionPollTask == nil {
+                startPollingQuestion(questionId: question.id)
+            }
+        } else if pollingQuestionID == question.id {
+            questionPollTask?.cancel()
+            questionPollTask = nil
+            pollingQuestionID = nil
+            if let nextRunning = reviewQuestions.first(where: \.isRunning) {
+                bannerQuestion = nextRunning
+                bannerDismissedQuestionID = nil
+                startPollingQuestion(questionId: nextRunning.id)
+            }
+        }
+        if changed {
+            refreshAllUI()
+        }
+    }
+
+    private func handleQuestionDeleted(questionId: String) {
+        reviewQuestions.removeAll(where: { $0.id == questionId })
+        if bannerQuestion?.id == questionId {
+            bannerQuestion = nil
+        }
+        if pollingQuestionID == questionId {
+            questionPollTask?.cancel()
+            questionPollTask = nil
+            pollingQuestionID = nil
+        }
+        refreshAllUI()
+    }
+
+    private func upsertQuestion(_ question: AgentQuestion) {
+        if let idx = reviewQuestions.firstIndex(where: { $0.id == question.id }) {
+            reviewQuestions[idx] = question
+        } else {
+            reviewQuestions.insert(question, at: 0)
+        }
+    }
+
+    private func startPollingQuestion(questionId: String) {
+        guard let reviewID = liveReviewID else { return }
+        questionPollTask?.cancel()
+        pollingQuestionID = questionId
+        questionPollTask = Task { [weak self] in
+            defer {
+                if self?.pollingQuestionID == questionId {
+                    self?.pollingQuestionID = nil
+                    self?.questionPollTask = nil
+                }
+            }
+            while !Task.isCancelled {
+                guard let self else { return }
+                do {
+                    let latest = try await self.api.getQuestion(reviewId: reviewID, questionId: questionId)
+                    guard !Task.isCancelled else { return }
+                    self.upsertQuestion(latest)
+                    self.bannerQuestion = latest
+                    self.updateAgentBanner()
+                    self.updateBottomToolbar()
+
+                    if !latest.isRunning {
+                        await self.handleQuestionFinished(latest)
+                        return
+                    }
+                } catch {
+                    // Keep polling softly across transient tailnet hiccups.
+                }
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            }
+        }
+    }
+
+    private func handleQuestionFinished(_ question: AgentQuestion) async {
+        guard let reviewID = liveReviewID else { return }
+        if pollingQuestionID == question.id {
+            pollingQuestionID = nil
+            questionPollTask = nil
+        }
+        if let list = try? await api.listQuestions(reviewId: reviewID) {
+            reviewQuestions = list
+            if let refreshed = list.first(where: { $0.id == question.id }) {
+                bannerQuestion = refreshed
+            }
+        }
+        if let nextRunning = reviewQuestions.first(where: \.isRunning) {
+            bannerQuestion = nextRunning
+            bannerDismissedQuestionID = nil
+            startPollingQuestion(questionId: nextRunning.id)
+        }
+        refreshAllUI()
+    }
+
+    private enum BannerDisplayItem {
+        case edit(AgentEditJob)
+        case question(AgentQuestion)
+    }
+
+    private func activeBannerItem() -> BannerDisplayItem? {
+        let visibleJob: AgentEditJob? = {
+            guard let job = bannerJob, job.id != bannerDismissedJobID else { return nil }
+            return job
+        }()
+        let visibleQuestion: AgentQuestion? = {
+            guard let q = bannerQuestion, q.id != bannerDismissedQuestionID else { return nil }
+            return q
+        }()
+
+        if let job = visibleJob, job.isRunning {
+            return .edit(job)
+        }
+        if let q = visibleQuestion, q.isRunning {
+            return .question(q)
+        }
+        if let job = visibleJob, let q = visibleQuestion {
+            return q.updatedAt >= job.updatedAt ? .question(q) : .edit(job)
+        }
+        if let q = visibleQuestion {
+            return .question(q)
+        }
+        if let job = visibleJob {
+            return .edit(job)
+        }
+        return nil
+    }
+
     private func updateAgentBanner() {
         guard state.screen == .code,
-              let job = bannerJob,
-              job.id != bannerDismissedJobID else {
+              let item = activeBannerItem() else {
             agentSpinner.stopAnimating()
             agentBanner.isHidden = true
             return
@@ -4622,111 +5127,180 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         agentBanner.isHidden = false
         view.bringSubviewToFront(agentBanner)
 
-        if job.isRunning {
-            agentBanner.layer.borderColor = pal.pickHighlightStroke.cgColor
-            agentSpinner.startAnimating()
-            agentBannerLabel.text = "\(job.backend) • \(job.targetShortSha) • \(job.latestProgressLine)"
-            agentPrimaryBtn.setTitle("Log", for: .normal)
-            agentPrimaryBtn.setTitleColor(pal.textPrimary, for: .normal)
-            agentPrimaryBtn.isHidden = false
-            agentSecondaryBtn.setTitle("Cancel", for: .normal)
-            agentSecondaryBtn.setTitleColor(.systemOrange, for: .normal)
-            agentSecondaryBtn.isHidden = false
-            agentDismissBtn.isHidden = true
-        } else if job.status == "succeeded" {
-            agentBanner.layer.borderColor = UIColor.systemGreen.cgColor
-            agentSpinner.stopAnimating()
-            let newShort = job.newShortSha ?? job.targetShortSha
-            let rebaseNote = job.rebasedCommits > 0 ? " (+\(job.rebasedCommits) rebased)" : ""
-            agentBannerLabel.text = "Edited \(job.targetShortSha) → \(newShort)\(rebaseNote)"
-            agentPrimaryBtn.setTitle("Interdiff", for: .normal)
-            agentPrimaryBtn.setTitleColor(pal.typeColor, for: .normal)
-            agentPrimaryBtn.isHidden = job.oldHeadSha.isEmpty
-            agentSecondaryBtn.setTitle("Revert", for: .normal)
-            agentSecondaryBtn.setTitleColor(.systemRed, for: .normal)
-            agentSecondaryBtn.isHidden = !job.revertible
-            agentDismissBtn.isHidden = false
-        } else if job.status == "reverted" {
-            agentBanner.layer.borderColor = UIColor.systemPurple.cgColor
-            agentSpinner.stopAnimating()
-            agentBannerLabel.text = "Reverted edit back to \(String(job.oldHeadSha.prefix(10)))"
-            agentPrimaryBtn.setTitle("Log", for: .normal)
-            agentPrimaryBtn.setTitleColor(pal.textPrimary, for: .normal)
-            agentPrimaryBtn.isHidden = false
-            agentSecondaryBtn.isHidden = true
-            agentDismissBtn.isHidden = false
-        } else {
-            agentBanner.layer.borderColor = UIColor.systemOrange.cgColor
-            agentSpinner.stopAnimating()
-            let reason = job.error ?? job.status
-            agentBannerLabel.text = "\(job.status.capitalized): \(reason)"
-            agentPrimaryBtn.setTitle("Details", for: .normal)
-            agentPrimaryBtn.setTitleColor(pal.textPrimary, for: .normal)
-            agentPrimaryBtn.isHidden = false
-            agentSecondaryBtn.isHidden = true
-            agentDismissBtn.isHidden = false
+        switch item {
+        case let .edit(job):
+            if job.isRunning {
+                agentBanner.layer.borderColor = pal.pickHighlightStroke.cgColor
+                agentSpinner.startAnimating()
+                agentBannerLabel.text = "\(job.backend) • \(job.targetShortSha) • \(job.latestProgressLine)"
+                agentPrimaryBtn.setTitle("Log", for: .normal)
+                agentPrimaryBtn.setTitleColor(pal.textPrimary, for: .normal)
+                agentPrimaryBtn.isHidden = false
+                agentSecondaryBtn.setTitle("Cancel", for: .normal)
+                agentSecondaryBtn.setTitleColor(.systemOrange, for: .normal)
+                agentSecondaryBtn.isHidden = false
+                agentDismissBtn.isHidden = true
+            } else if job.status == "succeeded" {
+                agentBanner.layer.borderColor = UIColor.systemGreen.cgColor
+                agentSpinner.stopAnimating()
+                let newShort = job.newShortSha ?? job.targetShortSha
+                let rebaseNote = job.rebasedCommits > 0 ? " (+\(job.rebasedCommits) rebased)" : ""
+                agentBannerLabel.text = "Edited \(job.targetShortSha) → \(newShort)\(rebaseNote)"
+                agentPrimaryBtn.setTitle("Interdiff", for: .normal)
+                agentPrimaryBtn.setTitleColor(pal.typeColor, for: .normal)
+                agentPrimaryBtn.isHidden = job.oldHeadSha.isEmpty
+                agentSecondaryBtn.setTitle("Revert", for: .normal)
+                agentSecondaryBtn.setTitleColor(.systemRed, for: .normal)
+                agentSecondaryBtn.isHidden = !job.revertible
+                agentDismissBtn.isHidden = false
+            } else if job.status == "reverted" {
+                agentBanner.layer.borderColor = UIColor.systemPurple.cgColor
+                agentSpinner.stopAnimating()
+                agentBannerLabel.text = "Reverted edit back to \(String(job.oldHeadSha.prefix(10)))"
+                agentPrimaryBtn.setTitle("Log", for: .normal)
+                agentPrimaryBtn.setTitleColor(pal.textPrimary, for: .normal)
+                agentPrimaryBtn.isHidden = false
+                agentSecondaryBtn.isHidden = true
+                agentDismissBtn.isHidden = false
+            } else {
+                agentBanner.layer.borderColor = UIColor.systemOrange.cgColor
+                agentSpinner.stopAnimating()
+                let reason = job.error ?? job.status
+                agentBannerLabel.text = "\(job.status.capitalized): \(reason)"
+                agentPrimaryBtn.setTitle("Details", for: .normal)
+                agentPrimaryBtn.setTitleColor(pal.textPrimary, for: .normal)
+                agentPrimaryBtn.isHidden = false
+                agentSecondaryBtn.isHidden = true
+                agentDismissBtn.isHidden = false
+            }
+
+        case let .question(q):
+            if q.isRunning {
+                agentBanner.layer.borderColor = UIColor.systemIndigo.cgColor
+                agentSpinner.startAnimating()
+                agentBannerLabel.text = "Ask • \(q.backend) • \(q.displayLocation) • \(q.latestProgressLine)"
+                agentPrimaryBtn.setTitle("View", for: .normal)
+                agentPrimaryBtn.setTitleColor(.systemIndigo, for: .normal)
+                agentPrimaryBtn.isHidden = false
+                agentSecondaryBtn.setTitle("Cancel", for: .normal)
+                agentSecondaryBtn.setTitleColor(.systemOrange, for: .normal)
+                agentSecondaryBtn.isHidden = false
+                agentDismissBtn.isHidden = true
+            } else if q.status == "succeeded" {
+                agentBanner.layer.borderColor = UIColor.systemIndigo.cgColor
+                agentSpinner.stopAnimating()
+                let rawSnippet = (q.latestAnswerText ?? "Answer ready")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                agentBannerLabel.text = "Answer • \(q.displayLocation): \(rawSnippet)"
+                agentPrimaryBtn.setTitle("Read", for: .normal)
+                agentPrimaryBtn.setTitleColor(.systemIndigo, for: .normal)
+                agentPrimaryBtn.isHidden = false
+                agentSecondaryBtn.isHidden = true
+                agentDismissBtn.isHidden = false
+            } else {
+                agentBanner.layer.borderColor = UIColor.systemOrange.cgColor
+                agentSpinner.stopAnimating()
+                let reason = q.error ?? q.status
+                agentBannerLabel.text = "Ask \(q.status.capitalized): \(reason)"
+                agentPrimaryBtn.setTitle("Details", for: .normal)
+                agentPrimaryBtn.setTitleColor(pal.textPrimary, for: .normal)
+                agentPrimaryBtn.isHidden = false
+                agentSecondaryBtn.isHidden = true
+                agentDismissBtn.isHidden = false
+            }
         }
         layoutAgentBannerFrame()
     }
 
     @objc private func tapAgentBannerPrimary() {
-        guard let job = bannerJob else { return }
-        if job.status == "succeeded" && !job.oldHeadSha.isEmpty {
-            compareTask?.cancel()
-            compareTask = Task { [weak self] in
-                await self?.activateComparison(against: job.oldHeadSha, directOnly: false, silentFallback: false)
+        guard let item = activeBannerItem() else { return }
+        switch item {
+        case let .edit(job):
+            if job.status == "succeeded" && !job.oldHeadSha.isEmpty {
+                compareTask?.cancel()
+                compareTask = Task { [weak self] in
+                    await self?.activateComparison(against: job.oldHeadSha, directOnly: false, silentFallback: false)
+                }
+                return
             }
-            return
+            tapOpenAgentJobs()
+        case let .question(q):
+            let qAnchor = anchorForQuestion(q)
+            presentQuestionSheet(anchor: qAnchor, initialQuestion: q, existingQuestions: questionsForCurrentCommit())
         }
-        tapOpenAgentJobs()
     }
 
     @objc private func tapAgentBannerSecondary() {
-        guard let reviewID = liveReviewID, let job = bannerJob else { return }
-        if job.isRunning {
+        guard let reviewID = liveReviewID, let item = activeBannerItem() else { return }
+        switch item {
+        case let .question(q):
+            guard q.isRunning else { return }
             Task { [weak self] in
                 guard let self else { return }
                 do {
-                    let updated = try await self.api.cancelEditJob(reviewId: reviewID, jobId: job.id)
-                    self.upsertJob(updated)
-                    self.bannerJob = updated
+                    let updated = try await self.api.cancelQuestion(reviewId: reviewID, questionId: q.id)
+                    self.upsertQuestion(updated)
+                    self.bannerQuestion = updated
                     self.updateAgentBanner()
+                    self.updateBottomToolbar()
                 } catch {
                     let alert = UIAlertController(title: "Cancel Failed", message: error.localizedDescription, preferredStyle: .alert)
                     alert.addAction(UIAlertAction(title: "OK", style: .default))
                     self.present(alert, animated: true)
                 }
             }
-            return
-        }
-        if job.revertible {
-            let alert = UIAlertController(
-                title: "Revert Agent Edit?",
-                message: "Restore \(job.branch) back to \(String(job.oldHeadSha.prefix(10))) and reopen the comment?",
-                preferredStyle: .alert
-            )
-            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-            alert.addAction(UIAlertAction(title: "Revert", style: .destructive) { [weak self] _ in
-                guard let self else { return }
+
+        case let .edit(job):
+            if job.isRunning {
                 Task { [weak self] in
                     guard let self else { return }
                     do {
-                        let reverted = try await self.api.revertEditJob(reviewId: reviewID, jobId: job.id)
-                        self.handleJobMutation(reverted)
+                        let updated = try await self.api.cancelEditJob(reviewId: reviewID, jobId: job.id)
+                        self.upsertJob(updated)
+                        self.bannerJob = updated
+                        self.updateAgentBanner()
                     } catch {
-                        let errAlert = UIAlertController(title: "Revert Failed", message: error.localizedDescription, preferredStyle: .alert)
-                        errAlert.addAction(UIAlertAction(title: "OK", style: .default))
-                        self.present(errAlert, animated: true)
+                        let alert = UIAlertController(title: "Cancel Failed", message: error.localizedDescription, preferredStyle: .alert)
+                        alert.addAction(UIAlertAction(title: "OK", style: .default))
+                        self.present(alert, animated: true)
                     }
                 }
-            })
-            present(alert, animated: true)
+                return
+            }
+            if job.revertible {
+                let alert = UIAlertController(
+                    title: "Revert Agent Edit?",
+                    message: "Restore \(job.branch) back to \(String(job.oldHeadSha.prefix(10))) and reopen the comment?",
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+                alert.addAction(UIAlertAction(title: "Revert", style: .destructive) { [weak self] _ in
+                    guard let self else { return }
+                    Task { [weak self] in
+                        guard let self else { return }
+                        do {
+                            let reverted = try await self.api.revertEditJob(reviewId: reviewID, jobId: job.id)
+                            self.handleJobMutation(reverted)
+                        } catch {
+                            let errAlert = UIAlertController(title: "Revert Failed", message: error.localizedDescription, preferredStyle: .alert)
+                            errAlert.addAction(UIAlertAction(title: "OK", style: .default))
+                            self.present(errAlert, animated: true)
+                        }
+                    }
+                })
+                present(alert, animated: true)
+            }
         }
     }
 
     @objc private func tapAgentBannerDismiss() {
-        if let id = bannerJob?.id {
-            bannerDismissedJobID = id
+        guard let item = activeBannerItem() else { return }
+        switch item {
+        case let .edit(job):
+            bannerDismissedJobID = job.id
+        case let .question(q):
+            bannerDismissedQuestionID = q.id
         }
         updateAgentBanner()
     }

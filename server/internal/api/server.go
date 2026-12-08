@@ -100,6 +100,14 @@ func NewServer(cfg Config) *Server {
 	s.mux.HandleFunc("POST /v1/reviews/{id}/edits/{jobId}/cancel", s.handleCancelEdit)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/edits/{jobId}/revert", s.handleRevertEdit)
 
+	// Read-only AI question & follow-up endpoints (never mutate git or files)
+	s.mux.HandleFunc("GET /v1/reviews/{id}/questions", s.handleListQuestions)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/questions", s.handleStartQuestion)
+	s.mux.HandleFunc("GET /v1/reviews/{id}/questions/{questionId}", s.handleGetQuestion)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/followup", s.handleFollowUpQuestion)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/cancel", s.handleCancelQuestion)
+	s.mux.HandleFunc("DELETE /v1/reviews/{id}/questions/{questionId}", s.handleDeleteQuestion)
+
 	if s.cfg.AgentEdits != nil {
 		s.cfg.AgentEdits.SetEventHandler(func(kind, msg string) {
 			s.Publish(kind, msg)
@@ -588,11 +596,113 @@ func (s *Server) handleRevertEdit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, job)
 }
 
+func (s *Server) handleListQuestions(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"questions": []any{}})
+		return
+	}
+	id := r.PathValue("id")
+	commitSHA := r.URL.Query().Get("commitSha")
+	questions, err := s.cfg.AgentEdits.ListQuestions(r.Context(), id, commitSHA)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	if questions == nil {
+		questions = []agentedit.Question{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"questions": questions})
+}
+
+func (s *Server) handleStartQuestion(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	var req agentedit.StartQuestionRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	q, err := s.cfg.AgentEdits.StartQuestion(r.Context(), id, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, q)
+}
+
+func (s *Server) handleGetQuestion(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	questionID := r.PathValue("questionId")
+	q, err := s.cfg.AgentEdits.GetQuestion(r.Context(), id, questionID)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, q)
+}
+
+func (s *Server) handleFollowUpQuestion(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	questionID := r.PathValue("questionId")
+	var req agentedit.FollowUpQuestionRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	q, err := s.cfg.AgentEdits.AskFollowUp(r.Context(), id, questionID, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, q)
+}
+
+func (s *Server) handleCancelQuestion(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	questionID := r.PathValue("questionId")
+	q, err := s.cfg.AgentEdits.CancelQuestion(r.Context(), id, questionID)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, q)
+}
+
+func (s *Server) handleDeleteQuestion(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	questionID := r.PathValue("questionId")
+	if err := s.cfg.AgentEdits.DeleteQuestion(r.Context(), id, questionID); err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": questionID})
+}
+
 func writeReviewError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, review.ErrReviewNotFound),
 		errors.Is(err, review.ErrCommentNotFound),
-		errors.Is(err, agentedit.ErrJobNotFound):
+		errors.Is(err, agentedit.ErrJobNotFound),
+		errors.Is(err, agentedit.ErrQuestionNotFound):
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, review.ErrSensitiveRefused), errors.Is(err, outbound.ErrPushHostDenied):
 		http.Error(w, err.Error(), http.StatusForbidden)
@@ -608,7 +718,9 @@ func writeReviewError(w http.ResponseWriter, err error) {
 		errors.Is(err, agentedit.ErrMergeCommitInRange),
 		errors.Is(err, agentedit.ErrDetachedHead),
 		errors.Is(err, agentedit.ErrRebaseConflict),
-		errors.Is(err, agentedit.ErrNoMessageChanges):
+		errors.Is(err, agentedit.ErrNoMessageChanges),
+		errors.Is(err, agentedit.ErrQuestionRunning),
+		errors.Is(err, agentedit.ErrQuestionNotCancellable):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		http.Error(w, err.Error(), http.StatusBadRequest)

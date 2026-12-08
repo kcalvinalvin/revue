@@ -11,6 +11,7 @@ struct LineEditComposerView: View {
     let isSubmittingDisabledReason: String?
     let onFixNow: @MainActor (String, String) async throws -> Void
     let onQueueComment: @MainActor (String) async throws -> Void
+    let onAskInstead: (@MainActor (String, String) async throws -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @StateObject private var speech = SpeechDictationController()
@@ -52,7 +53,8 @@ struct LineEditComposerView: View {
         initialBackend: String,
         isSubmittingDisabledReason: String? = nil,
         onFixNow: @escaping @MainActor (String, String) async throws -> Void,
-        onQueueComment: @escaping @MainActor (String) async throws -> Void
+        onQueueComment: @escaping @MainActor (String) async throws -> Void,
+        onAskInstead: (@MainActor (String, String) async throws -> Void)? = nil
     ) {
         self.anchor = anchor
         self.existingLineComments = existingLineComments
@@ -61,6 +63,7 @@ struct LineEditComposerView: View {
         self.isSubmittingDisabledReason = isSubmittingDisabledReason
         self.onFixNow = onFixNow
         self.onQueueComment = onQueueComment
+        self.onAskInstead = onAskInstead
         _selectedBackend = State(initialValue: initialBackend.isEmpty ? "agy" : initialBackend)
     }
 
@@ -416,12 +419,27 @@ struct LineEditComposerView: View {
             } label: {
                 Label("Queue", systemImage: "text.badge.plus")
                     .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                    .frame(minWidth: 100)
+                    .frame(minWidth: 88)
                     .padding(.vertical, 6)
             }
             .buttonStyle(.bordered)
             .disabled(trimmedInstruction.isEmpty || isSubmitting)
             .accessibilityIdentifier("revue.composer.queueButton")
+
+            if onAskInstead != nil {
+                Button {
+                    submitAskInstead()
+                } label: {
+                    Label("Ask Only", systemImage: "questionmark.bubble")
+                        .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                        .frame(minWidth: 102)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.bordered)
+                .tint(.indigo)
+                .disabled(trimmedInstruction.isEmpty || isSubmitting)
+                .accessibilityIdentifier("revue.composer.askInsteadButton")
+            }
 
             Button {
                 submitFixNow()
@@ -476,6 +494,22 @@ struct LineEditComposerView: View {
             do {
                 try await onQueueComment(text)
                 dismiss()
+            } catch {
+                submitError = error.localizedDescription
+                isSubmitting = false
+            }
+        }
+    }
+
+    private func submitAskInstead() {
+        let text = trimmedInstruction
+        guard !text.isEmpty, let onAskInstead else { return }
+        speech.stopRecording()
+        isSubmitting = true
+        submitError = nil
+        Task {
+            do {
+                try await onAskInstead(text, selectedBackend)
             } catch {
                 submitError = error.localizedDescription
                 isSubmitting = false

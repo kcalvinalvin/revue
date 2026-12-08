@@ -24,19 +24,21 @@ type BackendInfo struct {
 	DefaultModel string `json:"defaultModel,omitempty"`
 }
 
-// RunRequest is passed to an agent Runner to perform edits inside an isolated worktree.
+// RunRequest is passed to an agent Runner to execute a prompt inside an isolated worktree.
 type RunRequest struct {
 	Backend    string
 	Model      string
 	Workdir    string
 	Prompt     string
+	ReadOnly   bool
 	OnProgress func(line string)
 }
 
 // RunResult is the output produced by an agent Runner.
 type RunResult struct {
-	Summary string
-	Output  string
+	Summary  string
+	Response string
+	Output   string
 }
 
 // Runner executes a coding agent prompt in an isolated worktree directory.
@@ -130,8 +132,12 @@ func runAgy(ctx context.Context, req RunRequest) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, fmt.Errorf("agy binary not found in PATH: %w", err)
 	}
+	mode := "accept-edits"
+	if req.ReadOnly {
+		mode = "auto"
+	}
 	args := []string{
-		"--mode", "accept-edits",
+		"--mode", mode,
 		"--dangerously-skip-permissions",
 		"--disable-slash-commands",
 		"--output-format", "stream-json",
@@ -159,13 +165,14 @@ func runAgy(ctx context.Context, req RunRequest) (RunResult, error) {
 	}
 
 	var (
-		finalResponse string
-		resultStatus  string
-		rawOut        limitedBuffer
-		lastStepIdx   = -1
-		lastStepType  string
+		finalResponse    string
+		streamedResponse strings.Builder
+		resultStatus     string
+		rawOut           limitedBuffer
+		lastStepIdx      = -1
+		lastStepType     string
 	)
-	rawOut.limit = 32768
+	rawOut.limit = 65536
 
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -200,10 +207,13 @@ func runAgy(ctx context.Context, req RunRequest) (RunResult, error) {
 		case "step_update":
 			if ev.StepUpdate != nil {
 				st := strings.TrimSpace(ev.StepUpdate.StepType)
+				if strings.EqualFold(st, "agent_response") && ev.StepUpdate.TextDelta != "" && streamedResponse.Len() < 131072 {
+					streamedResponse.WriteString(ev.StepUpdate.TextDelta)
+				}
 				if st != "" && st != "user_input" && st != "system_message" && (ev.StepUpdate.StepIndex != lastStepIdx || st != lastStepType) {
 					lastStepIdx = ev.StepUpdate.StepIndex
 					lastStepType = st
-					emitProgress(req.OnProgress, formatStepLabel("agy", st))
+					emitProgress(req.OnProgress, formatStepLabel("agy", st, req.ReadOnly))
 				}
 			}
 		case "result":
@@ -220,6 +230,9 @@ func runAgy(ctx context.Context, req RunRequest) (RunResult, error) {
 	}
 
 	waitErr := cmd.Wait()
+	if finalResponse == "" {
+		finalResponse = strings.TrimSpace(streamedResponse.String())
+	}
 	if waitErr != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return RunResult{}, context.Canceled
@@ -234,19 +247,21 @@ func runAgy(ctx context.Context, req RunRequest) (RunResult, error) {
 		if errMsg == "" {
 			errMsg = strings.TrimSpace(rawOut.String())
 		}
-		return RunResult{Summary: finalResponse, Output: rawOut.String()}, fmt.Errorf("agy exited with error (%v): %s", waitErr, truncateText(errMsg, 600))
+		return RunResult{Summary: finalResponse, Response: finalResponse, Output: rawOut.String()}, fmt.Errorf("agy exited with error (%v): %s", waitErr, truncateText(errMsg, 600))
 	}
 	if resultStatus != "" && resultStatus != "SUCCESS" && resultStatus != "OK" {
-		return RunResult{Summary: finalResponse, Output: rawOut.String()}, fmt.Errorf("agy finished with status %s: %s", resultStatus, truncateText(finalResponse, 600))
+		return RunResult{Summary: finalResponse, Response: finalResponse, Output: rawOut.String()}, fmt.Errorf("agy finished with status %s: %s", resultStatus, truncateText(finalResponse, 600))
 	}
 
-	summary := strings.TrimSpace(finalResponse)
-	if summary == "" {
+	fullResp := strings.TrimSpace(finalResponse)
+	summary := fullResp
+	if summary == "" && !req.ReadOnly {
 		summary = "Antigravity completed edit."
 	}
 	return RunResult{
-		Summary: truncateText(summary, 1200),
-		Output:  rawOut.String(),
+		Summary:  truncateText(summary, 1200),
+		Response: truncateText(fullResp, 65536),
+		Output:   rawOut.String(),
 	}, nil
 }
 
@@ -255,17 +270,30 @@ func runClaude(ctx context.Context, req RunRequest) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, fmt.Errorf("claude binary not found in PATH: %w", err)
 	}
-	args := []string{
-		"--permission-mode", "acceptEdits",
-		"--dangerously-skip-permissions",
-		"--output-format", "text",
+	var args []string
+	if req.ReadOnly {
+		args = []string{
+			"--disallowed-tools", "Edit,Write,NotebookEdit",
+			"--dangerously-skip-permissions",
+			"--output-format", "text",
+		}
+	} else {
+		args = []string{
+			"--permission-mode", "acceptEdits",
+			"--dangerously-skip-permissions",
+			"--output-format", "text",
+		}
 	}
 	if model := strings.TrimSpace(req.Model); model != "" {
 		args = append(args, "--model", model)
 	}
 	args = append(args, "-p", req.Prompt)
-	emitProgress(req.OnProgress, "Running Claude Code in isolated worktree...")
-	return runSimpleTextCLI(ctx, "claude", bin, args, req.Workdir, "")
+	if req.ReadOnly {
+		emitProgress(req.OnProgress, "Running Claude Code in isolated read-only worktree...")
+	} else {
+		emitProgress(req.OnProgress, "Running Claude Code in isolated worktree...")
+	}
+	return runSimpleTextCLI(ctx, "claude", bin, args, req.Workdir, "", req.ReadOnly)
 }
 
 func runCodex(ctx context.Context, req RunRequest) (RunResult, error) {
@@ -273,18 +301,26 @@ func runCodex(ctx context.Context, req RunRequest) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, fmt.Errorf("codex binary not found in PATH: %w", err)
 	}
+	sandbox := "workspace-write"
+	if req.ReadOnly {
+		sandbox = "read-only"
+	}
 	args := []string{
 		"exec",
 		"--cd", req.Workdir,
-		"--sandbox", "workspace-write",
+		"--sandbox", sandbox,
 		"--color", "never",
 	}
 	if model := strings.TrimSpace(req.Model); model != "" {
 		args = append(args, "--model", model)
 	}
 	args = append(args, "-")
-	emitProgress(req.OnProgress, "Running Codex CLI in isolated worktree...")
-	return runSimpleTextCLI(ctx, "codex", bin, args, req.Workdir, req.Prompt)
+	if req.ReadOnly {
+		emitProgress(req.OnProgress, "Running Codex CLI in read-only sandbox...")
+	} else {
+		emitProgress(req.OnProgress, "Running Codex CLI in isolated worktree...")
+	}
+	return runSimpleTextCLI(ctx, "codex", bin, args, req.Workdir, req.Prompt, req.ReadOnly)
 }
 
 func runOpenCode(ctx context.Context, req RunRequest) (RunResult, error) {
@@ -301,11 +337,15 @@ func runOpenCode(ctx context.Context, req RunRequest) (RunResult, error) {
 		args = append(args, "--model", model)
 	}
 	args = append(args, "--", req.Prompt)
-	emitProgress(req.OnProgress, "Running OpenCode in isolated worktree...")
-	return runSimpleTextCLI(ctx, "opencode", bin, args, req.Workdir, "")
+	if req.ReadOnly {
+		emitProgress(req.OnProgress, "Running OpenCode in isolated read-only worktree...")
+	} else {
+		emitProgress(req.OnProgress, "Running OpenCode in isolated worktree...")
+	}
+	return runSimpleTextCLI(ctx, "opencode", bin, args, req.Workdir, "", req.ReadOnly)
 }
 
-func runSimpleTextCLI(ctx context.Context, label, bin string, args []string, workdir, stdinText string) (RunResult, error) {
+func runSimpleTextCLI(ctx context.Context, label, bin string, args []string, workdir, stdinText string, readOnly bool) (RunResult, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = workdir
 	cmd.Env = os.Environ()
@@ -313,7 +353,7 @@ func runSimpleTextCLI(ctx context.Context, label, bin string, args []string, wor
 		cmd.Stdin = strings.NewReader(stdinText)
 	}
 	var stdoutBuf, stderrBuf limitedBuffer
-	stdoutBuf.limit = 32768
+	stdoutBuf.limit = 131072
 	stderrBuf.limit = 8192
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
@@ -333,23 +373,30 @@ func runSimpleTextCLI(ctx context.Context, label, bin string, args []string, wor
 	}
 	out := strings.TrimSpace(stdoutBuf.String())
 	summary := out
-	if summary == "" {
+	if summary == "" && !readOnly {
 		summary = fmt.Sprintf("%s completed edit.", label)
 	}
 	return RunResult{
-		Summary: truncateText(summary, 1200),
-		Output:  out,
+		Summary:  truncateText(summary, 1200),
+		Response: truncateText(out, 65536),
+		Output:   out,
 	}, nil
 }
 
-func formatStepLabel(backend, stepType string) string {
+func formatStepLabel(backend, stepType string, readOnly bool) string {
 	cleaned := strings.ReplaceAll(strings.TrimSpace(stepType), "_", " ")
 	switch strings.ToLower(strings.TrimSpace(stepType)) {
 	case "thinking":
 		return backend + ": reasoning..."
 	case "agent_response":
+		if readOnly {
+			return backend + ": writing answer..."
+		}
 		return backend + ": working..."
 	case "tool":
+		if readOnly {
+			return backend + ": inspecting files..."
+		}
 		return backend + ": inspecting/editing files..."
 	default:
 		return backend + ": " + cleaned
@@ -367,7 +414,11 @@ func truncateText(s string, maxChars int) string {
 	if maxChars <= 0 || len(s) <= maxChars {
 		return s
 	}
-	return strings.TrimSpace(s[:maxChars]) + "..."
+	runes := []rune(s)
+	if len(runes) <= maxChars {
+		return s
+	}
+	return strings.TrimSpace(string(runes[:maxChars])) + "..."
 }
 
 type limitedBuffer struct {

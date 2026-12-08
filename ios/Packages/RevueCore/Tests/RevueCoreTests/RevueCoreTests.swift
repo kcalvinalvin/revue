@@ -2131,6 +2131,134 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertTrue(wrapped.contains("Signed-off-by: Calvin Kim <calvin@kcalvinalvin.info>"))
     }
 
+    func testAgentQuestionModelsDecodeAnchorsAndRowMarkers() throws {
+        // 1. Decode defensive JSON with null turns/progress and commit-level defaults.
+        let json = """
+        {
+          "questions": [
+            {
+              "id": "ask_01",
+              "reviewId": "rev_1",
+              "targetSha": "abcdef1234567890",
+              "question": "Summarize this commit",
+              "status": "running",
+              "turns": null,
+              "progress": null
+            },
+            {
+              "id": "ask_02",
+              "reviewId": "rev_1",
+              "backend": "claude",
+              "targetSha": "abcdef1234567890",
+              "targetShortSha": "abcdef1234",
+              "filePath": "alpha.go",
+              "line": 12,
+              "side": "new",
+              "question": "Why check nil?",
+              "answer": "Initial answer",
+              "status": "succeeded",
+              "turns": [
+                {
+                  "id": "turn_1",
+                  "question": "Why check nil?",
+                  "answer": "Because caller passes nil in tests.",
+                  "backend": "claude",
+                  "status": "succeeded",
+                  "createdAt": "2026-12-08T00:00:00Z"
+                },
+                {
+                  "id": "turn_2",
+                  "question": "Can we simplify?",
+                  "answer": "Yes, guard at entry.",
+                  "backend": "claude",
+                  "status": "succeeded",
+                  "createdAt": "2026-12-08T00:01:00Z"
+                }
+              ],
+              "createdAt": "2026-12-08T00:00:00Z",
+              "updatedAt": "2026-12-08T00:01:00Z"
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(AgentQuestionsResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.questions.count, 2)
+
+        let qCommit = decoded.questions[0]
+        XCTAssertTrue(qCommit.isCommitLevel)
+        XCTAssertFalse(qCommit.isCommitMessage)
+        XCTAssertTrue(qCommit.isRunning)
+        XCTAssertEqual(qCommit.displayLocation, "Commit abcdef1234")
+        XCTAssertEqual(qCommit.latestQuestionText, "Summarize this commit")
+
+        let qLine = decoded.questions[1]
+        XCTAssertFalse(qLine.isCommitLevel)
+        XCTAssertEqual(qLine.displayLocation, "alpha.go:12")
+        XCTAssertEqual(qLine.latestQuestionText, "Can we simplify?")
+        XCTAssertEqual(qLine.latestAnswerText, "Yes, guard at entry.")
+
+        // 2. LineCommentAnchor.forCommit + DisplayMap.questionedRowIndices
+        let commit = Commit(
+            sha: "abcdef1234567890",
+            shortSha: "abcdef1234",
+            subject: "feat: validate AccumulatorRoots",
+            body: "Ensures AccumulatorRoots stay consistent.",
+            author: "alice",
+            authoredAt: "2026-12-08",
+            files: [
+                DiffFile(
+                    path: "alpha.go",
+                    oldPath: nil,
+                    change: "modified",
+                    language: "go",
+                    notes: nil,
+                    added: 1,
+                    deleted: 0,
+                    hunks: [
+                        DiffHunk(
+                            oldStart: 11,
+                            oldCount: 1,
+                            newStart: 11,
+                            newCount: 2,
+                            section: "func Alpha()",
+                            lines: [
+                                DiffLine(kind: "context", oldNo: 11, newNo: 11, text: "func Alpha(x *int) int {", spans: nil),
+                                DiffLine(kind: "add", oldNo: nil, newNo: 12, text: "\tif x == nil { return 0 }", spans: nil),
+                            ]
+                        )
+                    ]
+                )
+            ]
+        )
+        let metrics = GridMetrics(codeWidthPt: 640, fontSizePt: 14, tabWidth: 4)
+        let map = DisplayMap.build(commit: commit, metrics: metrics)
+
+        let commitAnchor = LineCommentAnchor.forCommit(commit, in: map)
+        XCTAssertTrue(commitAnchor.isCommitLevel)
+        XCTAssertEqual(commitAnchor.displayLocation, "Whole Commit · abcdef1234")
+        XCTAssertTrue(commitAnchor.contextualIdentifiers.contains("AccumulatorRoots"))
+
+        let qMsg = AgentQuestion(
+            id: "ask_03",
+            reviewId: "rev_1",
+            targetSha: commit.sha,
+            targetShortSha: commit.shortSha,
+            filePath: LineComment.commitMessageFilePath,
+            line: 1,
+            side: LineComment.commitMessageSide,
+            question: "Does subject match?",
+            status: "succeeded",
+            createdAt: "2026-12-08T00:00:00Z",
+            updatedAt: "2026-12-08T00:00:00Z"
+        )
+        let marked = map.questionedRowIndices(for: [qCommit, qLine, qMsg], in: commit)
+        let line12Row = map.rows.first(where: { $0.newNo == 12 })?.index
+        let msgRow1 = map.rowIndex(forCommitMessageLine: 1)
+        XCTAssertNotNil(line12Row)
+        XCTAssertNotNil(msgRow1)
+        XCTAssertEqual(marked, Set([line12Row!, msgRow1!]))
+    }
+
     func testPeekTypographyScalingAndPaneReanchorAcrossFontSizes() throws {
         // 1. PeekTypographyMetrics honors full 8..24 pt range (no legacy 13..16 pt clamp) and scales monotonically.
         var prev: PeekTypographyMetrics? = nil
@@ -2389,6 +2517,7 @@ final class RevueCoreTests: XCTestCase {
         ("testFullWidthDockLayoutAndOptionalRailWithSubBar", testFullWidthDockLayoutAndOptionalRailWithSubBar),
         ("testExtendedReaderPreferencesAndDirectDecisionToggle", testExtendedReaderPreferencesAndDirectDecisionToggle),
         ("testCommitMessageTapSelectionAnchorIdentifiersMarkersAndWrapping", testCommitMessageTapSelectionAnchorIdentifiersMarkersAndWrapping),
+        ("testAgentQuestionModelsDecodeAnchorsAndRowMarkers", testAgentQuestionModelsDecodeAnchorsAndRowMarkers),
         ("testPeekTypographyScalingAndPaneReanchorAcrossFontSizes", testPeekTypographyScalingAndPaneReanchorAcrossFontSizes),
     ]
 }
