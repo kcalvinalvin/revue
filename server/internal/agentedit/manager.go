@@ -1,0 +1,923 @@
+package agentedit
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/kcalvinalvin/revue/server/internal/review"
+)
+
+var (
+	ErrJobNotFound    = errors.New("agent edit job not found")
+	ErrEditInProgress = errors.New("an agent edit is already running for this repository")
+	ErrNotRevertible  = errors.New("edit job cannot be reverted")
+	ErrNotCancellable = errors.New("edit job is not running")
+)
+
+// Job tracks the lifecycle and outcome of one in-app agent commit edit.
+type Job struct {
+	ID             string               `json:"id"`
+	ReviewID       string               `json:"reviewId"`
+	RepoPath       string               `json:"repoPath"`
+	Branch         string               `json:"branch"`
+	Backend        string               `json:"backend"`
+	Model          string               `json:"model,omitempty"`
+	TargetSHA      string               `json:"targetSha"`
+	TargetShortSHA string               `json:"targetShortSha"`
+	TargetSubject  string               `json:"targetSubject"`
+	OldHeadSHA     string               `json:"oldHeadSha"`
+	NewCommitSHA   string               `json:"newCommitSha,omitempty"`
+	NewShortSHA    string               `json:"newShortSha,omitempty"`
+	NewHeadSHA     string               `json:"newHeadSha,omitempty"`
+	BackupRef      string               `json:"backupRef,omitempty"`
+	RebasedCommits int                  `json:"rebasedCommits,omitempty"`
+	CommentIDs     []string             `json:"commentIds"`
+	Comments       []review.LineComment `json:"comments"`
+	Status         string               `json:"status"` // queued, running, succeeded, failed, cancelled, reverted
+	Stage          string               `json:"stage,omitempty"`
+	Progress       []string             `json:"progress,omitempty"`
+	Summary        string               `json:"summary,omitempty"`
+	DiffStat       string               `json:"diffStat,omitempty"`
+	Error          string               `json:"error,omitempty"`
+	Revertible     bool                 `json:"revertible"`
+	CreatedAt      string               `json:"createdAt"`
+	UpdatedAt      string               `json:"updatedAt"`
+	CompletedAt    string               `json:"completedAt,omitempty"`
+}
+
+// StartEditRequest launches an agent edit on a target commit using either an inline comment,
+// existing queued comment IDs, or both.
+type StartEditRequest struct {
+	CommitSHA       string   `json:"commitSha"`
+	ExpectedHeadSHA string   `json:"expectedHeadSha,omitempty"`
+	Backend         string   `json:"backend,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	CommentIDs      []string `json:"commentIds,omitempty"`
+
+	// Optional inline single-line comment created atomically with the job.
+	FilePath    string `json:"filePath,omitempty"`
+	Line        int    `json:"line,omitempty"`
+	OldLine     int    `json:"oldLine,omitempty"`
+	NewLine     int    `json:"newLine,omitempty"`
+	Side        string `json:"side,omitempty"`
+	LineText    string `json:"lineText,omitempty"`
+	TokenText   string `json:"tokenText,omitempty"`
+	Instruction string `json:"instruction,omitempty"`
+}
+
+// Config configures an agentedit Manager.
+type Config struct {
+	StateDir       string
+	Reviews        *review.Manager
+	Runner         Runner
+	DefaultBackend string
+	DefaultModel   string
+	Timeout        time.Duration
+	OnEvent        func(kind, message string)
+}
+
+// Manager coordinates isolated worktree agent edits, commit rewriting, job persistence, and reverts.
+type Manager struct {
+	stateDir       string
+	reviews        *review.Manager
+	runner         Runner
+	defaultBackend string
+	defaultModel   string
+	timeout        time.Duration
+	onEvent        func(kind, message string)
+
+	mu         sync.Mutex
+	activeRepo map[string]string             // repoPath -> running jobID
+	cancels    map[string]context.CancelFunc // jobID -> cancel func
+	repoOps    map[string]*sync.Mutex        // repoPath -> serialized git mutation lock
+}
+
+// NewManager creates an agent edit Manager and reconciles any leftover state from a previous crash.
+func NewManager(cfg Config) (*Manager, error) {
+	if cfg.Reviews == nil {
+		return nil, fmt.Errorf("review manager is required")
+	}
+	stateDir := cfg.StateDir
+	if stateDir == "" {
+		stateDir = cfg.Reviews.StateDir
+	}
+	if err := os.MkdirAll(filepath.Join(stateDir, "edits"), 0700); err != nil {
+		return nil, err
+	}
+	defBackend, err := NormalizeBackend(cfg.DefaultBackend, "agy")
+	if err != nil {
+		return nil, err
+	}
+	runner := cfg.Runner
+	if runner == nil {
+		runner = CLIRunner{}
+	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+
+	m := &Manager{
+		stateDir:       stateDir,
+		reviews:        cfg.Reviews,
+		runner:         runner,
+		defaultBackend: defBackend,
+		defaultModel:   strings.TrimSpace(cfg.DefaultModel),
+		timeout:        timeout,
+		onEvent:        cfg.OnEvent,
+		activeRepo:     make(map[string]string),
+		cancels:        make(map[string]context.CancelFunc),
+		repoOps:        make(map[string]*sync.Mutex),
+	}
+	m.recoverInterruptedJobs()
+	return m, nil
+}
+
+// SetEventHandler sets or replaces the server event publication callback.
+func (m *Manager) SetEventHandler(fn func(kind, message string)) {
+	m.mu.Lock()
+	m.onEvent = fn
+	m.mu.Unlock()
+}
+
+// Backends lists all supported coding agent CLIs and marks the configured default.
+func (m *Manager) Backends() []BackendInfo {
+	return ListBackends(m.defaultBackend, m.defaultModel)
+}
+
+// DefaultBackend returns the configured default backend ID (e.g. "agy").
+func (m *Manager) DefaultBackend() string {
+	return m.defaultBackend
+}
+
+// StartEdit validates git preconditions, persists a Job, and starts the isolated edit asynchronously.
+func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditRequest) (Job, error) {
+	reg, err := m.reviews.ResolveReview(ctx, reviewID)
+	if err != nil {
+		return Job{}, err
+	}
+
+	backend, err := NormalizeBackend(req.Backend, m.defaultBackend)
+	if err != nil {
+		return Job{}, err
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" && backend == m.defaultBackend {
+		model = m.defaultModel
+	}
+
+	repoKey := filepath.Clean(reg.RepoPath)
+
+	// Guard against overlapping edits on the same repo while we perform preflight checks.
+	m.mu.Lock()
+	if existingID, busy := m.activeRepo[repoKey]; busy {
+		m.mu.Unlock()
+		return Job{}, fmt.Errorf("%w (job %s)", ErrEditInProgress, existingID)
+	}
+	jobID := newJobID()
+	m.activeRepo[repoKey] = jobID
+	m.mu.Unlock()
+
+	releaseActive := true
+	defer func() {
+		if releaseActive {
+			m.mu.Lock()
+			if m.activeRepo[repoKey] == jobID {
+				delete(m.activeRepo, repoKey)
+			}
+			m.mu.Unlock()
+		}
+	}()
+
+	// Reject detached HEAD cleanly.
+	if reg.Branch == "" || reg.Branch == "HEAD" {
+		return Job{}, ErrDetachedHead
+	}
+
+	// Verify branch HEAD and expectedHeadSHA.
+	oldHeadSHA, err := gitRun(ctx, reg.RepoPath, nil, "rev-parse", "--verify", "refs/heads/"+reg.Branch)
+	if err != nil {
+		return Job{}, fmt.Errorf("resolve branch %q: %w", reg.Branch, err)
+	}
+	oldHeadSHA = strings.TrimSpace(oldHeadSHA)
+	if exp := strings.TrimSpace(req.ExpectedHeadSHA); exp != "" && exp != oldHeadSHA {
+		return Job{}, fmt.Errorf("%w: expected %s, current %s", review.ErrHeadMoved, shortSHA(exp), shortSHA(oldHeadSHA))
+	}
+
+	// Verify checked-out worktree (if any) is clean before running the agent.
+	if wtPath, checkedOut, err := findBranchWorktree(ctx, reg.RepoPath, reg.Branch); err != nil {
+		return Job{}, fmt.Errorf("inspect worktrees: %w", err)
+	} else if checkedOut {
+		if err := ensureWorktreeClean(ctx, wtPath); err != nil {
+			return Job{}, err
+		}
+	}
+
+	// Collect comments (queued IDs + optional inline comment).
+	var comments []review.LineComment
+	if len(req.CommentIDs) > 0 {
+		existing, err := m.reviews.GetCommentsByIDs(ctx, reviewID, req.CommentIDs)
+		if err != nil {
+			return Job{}, err
+		}
+		comments = append(comments, existing...)
+	}
+
+	targetArg := strings.TrimSpace(req.CommitSHA)
+	if targetArg == "" && len(comments) > 0 {
+		targetArg = comments[0].CommitSHA
+	}
+	if targetArg == "" {
+		targetArg = oldHeadSHA
+	}
+	targetSHA, err := gitRun(ctx, reg.RepoPath, nil, "rev-parse", "--verify", targetArg+"^{commit}")
+	if err != nil {
+		return Job{}, fmt.Errorf("resolve target commit %q: %w", targetArg, err)
+	}
+	targetSHA = strings.TrimSpace(targetSHA)
+	if _, err := gitRun(ctx, reg.RepoPath, nil, "merge-base", "--is-ancestor", targetSHA, oldHeadSHA); err != nil {
+		return Job{}, review.ErrCommitNotInBranch
+	}
+
+	meta, err := readCommitMeta(ctx, reg.RepoPath, targetSHA)
+	if err != nil {
+		return Job{}, err
+	}
+	if len(meta.Parents) > 1 {
+		return Job{}, ErrMergeCommitTarget
+	}
+	if mergesOut, err := gitRun(ctx, reg.RepoPath, nil, "rev-list", "--merges", targetSHA+".."+oldHeadSHA); err == nil && strings.TrimSpace(mergesOut) != "" {
+		return Job{}, ErrMergeCommitInRange
+	}
+
+	targetKey, _ := review.ComputeCommitKey(ctx, reg.RepoPath, targetSHA)
+	for _, c := range comments {
+		if c.CommitSHA != targetSHA && (targetKey == "" || c.CommitKey != targetKey) {
+			return Job{}, fmt.Errorf("comment %s belongs to commit %s, not %s", c.ID, shortSHA(c.CommitSHA), shortSHA(targetSHA))
+		}
+	}
+
+	if strings.TrimSpace(req.Instruction) != "" {
+		created, err := m.reviews.CreateComment(ctx, reviewID, review.CreateCommentInput{
+			CommitSHA: targetSHA,
+			FilePath:  req.FilePath,
+			Line:      req.Line,
+			OldLine:   req.OldLine,
+			NewLine:   req.NewLine,
+			Side:      req.Side,
+			LineText:  req.LineText,
+			TokenText: req.TokenText,
+			Body:      req.Instruction,
+		})
+		if err != nil {
+			return Job{}, err
+		}
+		comments = append(comments, created)
+	}
+
+	if len(comments) == 0 {
+		return Job{}, fmt.Errorf("provide an instruction or at least one commentId")
+	}
+
+	commentIDs := make([]string, 0, len(comments))
+	for _, c := range comments {
+		commentIDs = append(commentIDs, c.ID)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	job := Job{
+		ID:             jobID,
+		ReviewID:       reviewID,
+		RepoPath:       repoKey,
+		Branch:         reg.Branch,
+		Backend:        backend,
+		Model:          model,
+		TargetSHA:      targetSHA,
+		TargetShortSHA: shortSHA(targetSHA),
+		TargetSubject:  meta.Subject,
+		OldHeadSHA:     oldHeadSHA,
+		BackupRef:      fmt.Sprintf("refs/revue/backups/%s/%s", reviewID, jobID),
+		CommentIDs:     commentIDs,
+		Comments:       comments,
+		Status:         "running",
+		Stage:          "preparing",
+		Progress:       []string{fmt.Sprintf("Starting %s edit on %s (%d comment%s)...", backend, shortSHA(targetSHA), len(comments), pluralS(len(comments)))},
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+
+	if err := m.saveJob(repoKey, job); err != nil {
+		return Job{}, err
+	}
+	_ = m.reviews.UpdateCommentsStatus(ctx, reviewID, commentIDs, "running", jobID, "", "")
+
+	runCtx, cancel := context.WithTimeout(context.Background(), m.timeout)
+	m.mu.Lock()
+	m.cancels[jobID] = cancel
+	m.mu.Unlock()
+
+	releaseActive = false
+	m.emit("agent_edit_started", reviewID+":"+jobID)
+
+	go m.executeJob(runCtx, cancel, reg, meta, job)
+
+	return job, nil
+}
+
+// ListJobs lists agent edit jobs for reviewID (newest first), dynamically computing Revertible.
+func (m *Manager) ListJobs(ctx context.Context, reviewID string) ([]Job, error) {
+	reg, err := m.reviews.ResolveReview(ctx, reviewID)
+	if err != nil {
+		return nil, err
+	}
+	repoKey := filepath.Clean(reg.RepoPath)
+	curHead, _ := gitRun(ctx, repoKey, nil, "rev-parse", "--verify", "refs/heads/"+reg.Branch)
+	curHead = strings.TrimSpace(curHead)
+
+	m.mu.Lock()
+	all, _ := m.loadJobsLocked(repoKey)
+	m.mu.Unlock()
+
+	out := make([]Job, 0, len(all))
+	for _, j := range all {
+		if j.ReviewID != reviewID {
+			continue
+		}
+		j.Revertible = isJobRevertible(j, curHead)
+		out = append(out, j)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].CreatedAt > out[j].CreatedAt
+	})
+	return out, nil
+}
+
+// GetJob returns a single edit job for reviewID.
+func (m *Manager) GetJob(ctx context.Context, reviewID, jobID string) (Job, error) {
+	reg, err := m.reviews.ResolveReview(ctx, reviewID)
+	if err != nil {
+		return Job{}, err
+	}
+	repoKey := filepath.Clean(reg.RepoPath)
+	curHead, _ := gitRun(ctx, repoKey, nil, "rev-parse", "--verify", "refs/heads/"+reg.Branch)
+	curHead = strings.TrimSpace(curHead)
+
+	m.mu.Lock()
+	all, _ := m.loadJobsLocked(repoKey)
+	m.mu.Unlock()
+
+	for _, j := range all {
+		if j.ReviewID == reviewID && j.ID == jobID {
+			j.Revertible = isJobRevertible(j, curHead)
+			return j, nil
+		}
+	}
+	return Job{}, ErrJobNotFound
+}
+
+// CancelJob cancels an actively running agent edit job without modifying the real branch.
+func (m *Manager) CancelJob(ctx context.Context, reviewID, jobID string) (Job, error) {
+	job, err := m.GetJob(ctx, reviewID, jobID)
+	if err != nil {
+		return Job{}, err
+	}
+	if job.Status != "running" && job.Status != "queued" {
+		return Job{}, ErrNotCancellable
+	}
+	m.mu.Lock()
+	cancel := m.cancels[jobID]
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	m.updateJob(job.RepoPath, jobID, func(j *Job) {
+		if j.Status == "running" || j.Status == "queued" {
+			j.Stage = "cancelling"
+			j.appendProgress("Cancellation requested...")
+		}
+	})
+	return m.GetJob(ctx, reviewID, jobID)
+}
+
+// RevertJob restores the branch back to OldHeadSHA using the job's pre-edit backup ref.
+func (m *Manager) RevertJob(ctx context.Context, reviewID, jobID string) (Job, error) {
+	reg, err := m.reviews.ResolveReview(ctx, reviewID)
+	if err != nil {
+		return Job{}, err
+	}
+	repoKey := filepath.Clean(reg.RepoPath)
+
+	repoMu := m.repoMutex(repoKey)
+	repoMu.Lock()
+	defer repoMu.Unlock()
+
+	m.mu.Lock()
+	if busyID, busy := m.activeRepo[repoKey]; busy {
+		m.mu.Unlock()
+		return Job{}, fmt.Errorf("%w (job %s)", ErrEditInProgress, busyID)
+	}
+	revertToken := "revert:" + jobID
+	m.activeRepo[repoKey] = revertToken
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		if m.activeRepo[repoKey] == revertToken {
+			delete(m.activeRepo, repoKey)
+		}
+		m.mu.Unlock()
+	}()
+
+	job, err := m.GetJob(ctx, reviewID, jobID)
+	if err != nil {
+		return Job{}, err
+	}
+	if job.Status != "succeeded" || job.OldHeadSHA == "" || job.NewHeadSHA == "" {
+		return Job{}, ErrNotRevertible
+	}
+
+	if err := applyBranchHead(ctx, repoKey, reg.Branch, job.NewHeadSHA, job.OldHeadSHA, ""); err != nil {
+		return Job{}, err
+	}
+
+	baseSHA, _ := gitRun(ctx, repoKey, nil, "merge-base", reg.BaseRef, job.OldHeadSHA)
+	_ = m.reviews.RecordHead(repoKey, review.HeadHistoryRecord{
+		At:       time.Now().UTC().Format(time.RFC3339),
+		ReviewID: reviewID,
+		Branch:   reg.Branch,
+		HeadSHA:  job.OldHeadSHA,
+		BaseSHA:  strings.TrimSpace(baseSHA),
+		Event:    "revert_agent_edit",
+	})
+
+	origKey, _ := review.ComputeCommitKey(ctx, repoKey, job.TargetSHA)
+	_ = m.reviews.UpdateCommentsStatus(ctx, reviewID, job.CommentIDs, "open", jobID, job.TargetSHA, origKey)
+
+	updated := m.updateJob(repoKey, jobID, func(j *Job) {
+		j.Status = "reverted"
+		j.Stage = "reverted"
+		j.Revertible = false
+		j.appendProgress(fmt.Sprintf("Reverted branch %s back to %s", reg.Branch, shortSHA(j.OldHeadSHA)))
+	})
+	m.emit("agent_edit_reverted", reviewID+":"+jobID)
+	return updated, nil
+}
+
+func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg review.RegisteredReview, meta commitMeta, job Job) {
+	defer cancel()
+	repoKey := job.RepoPath
+	defer func() {
+		m.mu.Lock()
+		delete(m.cancels, job.ID)
+		if m.activeRepo[repoKey] == job.ID {
+			delete(m.activeRepo, repoKey)
+		}
+		m.mu.Unlock()
+	}()
+
+	fail := func(err error, status string) {
+		msg := err.Error()
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			status = "cancelled"
+			msg = "cancelled by reviewer"
+		} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			status = "failed"
+			msg = fmt.Sprintf("agent timed out after %s", m.timeout)
+		}
+		m.updateJob(repoKey, job.ID, func(j *Job) {
+			j.Status = status
+			j.Stage = status
+			j.Error = msg
+			j.CompletedAt = time.Now().UTC().Format(time.RFC3339)
+			j.appendProgress(fmt.Sprintf("Stopped (%s): %s", status, msg))
+		})
+		commentStatus := "failed"
+		if status == "cancelled" {
+			commentStatus = "open"
+		}
+		_ = m.reviews.UpdateCommentsStatus(context.Background(), job.ReviewID, job.CommentIDs, commentStatus, job.ID, "", "")
+		evKind := "agent_edit_failed"
+		if status == "cancelled" {
+			evKind = "agent_edit_cancelled"
+		}
+		m.emit(evKind, job.ReviewID+":"+job.ID)
+	}
+
+	// 1. Create isolated detached worktree at targetSHA.
+	wtBase := filepath.Join(m.stateDir, "edit-worktrees")
+	if err := os.MkdirAll(wtBase, 0700); err != nil {
+		fail(fmt.Errorf("create worktree dir: %w", err), "failed")
+		return
+	}
+	wtDir := filepath.Join(wtBase, job.ID)
+	m.recordProgress(repoKey, job.ID, "worktree", fmt.Sprintf("Checking out %s in isolated worktree...", job.TargetShortSHA))
+
+	if _, err := gitRun(ctx, repoKey, nil, "worktree", "add", "--detach", wtDir, job.TargetSHA); err != nil {
+		fail(fmt.Errorf("create isolated worktree: %w", err), "failed")
+		return
+	}
+	defer func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanCancel()
+		_, _ = gitRun(cleanCtx, repoKey, nil, "worktree", "remove", "--force", wtDir)
+		_ = os.RemoveAll(wtDir)
+		_, _ = gitRun(cleanCtx, repoKey, nil, "worktree", "prune")
+	}()
+
+	// 2. Build prompt with commit & line context and invoke coding agent.
+	prompt := buildEditPrompt(ctx, repoKey, wtDir, reg, meta, job.Comments)
+	m.recordProgress(repoKey, job.ID, "agent", fmt.Sprintf("Running %s on %s...", job.Backend, job.TargetShortSHA))
+
+	runRes, err := m.runner.Run(ctx, RunRequest{
+		Backend: job.Backend,
+		Model:   job.Model,
+		Workdir: wtDir,
+		Prompt:  prompt,
+		OnProgress: func(line string) {
+			m.recordProgress(repoKey, job.ID, "agent", line)
+		},
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			fail(errors.New("cancelled by reviewer"), "cancelled")
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			fail(fmt.Errorf("agent timed out after %s", m.timeout), "failed")
+			return
+		}
+		fail(err, "failed")
+		return
+	}
+
+	// 3. Amend target commit in isolated worktree (preserving target commit's original author/date).
+	m.recordProgress(repoKey, job.ID, "amending", fmt.Sprintf("Amending commit %s...", job.TargetShortSHA))
+	amendEnv := amendCommitEnv(ctx, repoKey, meta)
+	amendedSHA, err := amendTargetCommit(ctx, wtDir, meta, amendEnv)
+	if err != nil {
+		if errors.Is(err, ErrNoAgentChanges) && runRes.Summary != "" {
+			fail(fmt.Errorf("%w (%s)", err, truncateText(runRes.Summary, 240)), "failed")
+			return
+		}
+		fail(err, "failed")
+		return
+	}
+	diffStat, _ := gitRun(ctx, wtDir, nil, "diff", "--stat", job.TargetSHA, amendedSHA)
+	diffStat = strings.TrimSpace(diffStat)
+
+	// 4. Replay descendant commits onto amendedSHA (preserving each descendant's own original author/date).
+	m.recordProgress(repoKey, job.ID, "rebasing", "Replaying descendant commits onto amended commit...")
+	rebaseEnv := rebaseCommitterEnv(ctx, repoKey, meta)
+	newHeadSHA, rebasedCount, err := replayDescendants(ctx, repoKey, wtDir, job.TargetSHA, amendedSHA, job.OldHeadSHA, rebaseEnv)
+	if err != nil {
+		fail(err, "failed")
+		return
+	}
+	if rebasedCount > 0 {
+		m.recordProgress(repoKey, job.ID, "rebasing", fmt.Sprintf("Rebased %d descendant commit%s cleanly", rebasedCount, pluralS(rebasedCount)))
+	}
+
+	// Abort before mutating the real branch if cancellation or timeout arrived during amend/rebase.
+	if err := ctx.Err(); err != nil {
+		fail(err, "cancelled")
+		return
+	}
+
+	// 5. Atomically update branch ref (+ sync checked-out worktree if applicable) and save backup ref.
+	// Use a dedicated non-cancellable timeout so cancellation never interrupts git reset --hard mid-flight.
+	repoMu := m.repoMutex(repoKey)
+	repoMu.Lock()
+	m.recordProgress(repoKey, job.ID, "applying", fmt.Sprintf("Updating branch %s to %s...", reg.Branch, shortSHA(newHeadSHA)))
+	applyCtx, applyCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	applyErr := applyBranchHead(applyCtx, repoKey, reg.Branch, job.OldHeadSHA, newHeadSHA, job.BackupRef)
+	applyCancel()
+	repoMu.Unlock()
+	if applyErr != nil {
+		fail(applyErr, "failed")
+		return
+	}
+
+	// Record pre-edit and post-edit heads in durable history so Revue's Compare Picker shows the interdiff immediately.
+	baseSHA, _ := gitRun(context.Background(), repoKey, nil, "merge-base", reg.BaseRef, newHeadSHA)
+	baseSHA = strings.TrimSpace(baseSHA)
+	now := time.Now().UTC().Format(time.RFC3339)
+	_ = m.reviews.RecordHead(repoKey, review.HeadHistoryRecord{
+		At:       now,
+		ReviewID: job.ReviewID,
+		Branch:   reg.Branch,
+		HeadSHA:  job.OldHeadSHA,
+		BaseSHA:  baseSHA,
+		Event:    "pre_agent_edit",
+	})
+	_ = m.reviews.RecordHead(repoKey, review.HeadHistoryRecord{
+		At:       now,
+		ReviewID: job.ReviewID,
+		Branch:   reg.Branch,
+		HeadSHA:  newHeadSHA,
+		BaseSHA:  baseSHA,
+		Event:    "agent_edit",
+	})
+
+	newKey, _ := review.ComputeCommitKey(context.Background(), repoKey, amendedSHA)
+	_ = m.reviews.UpdateCommentsStatus(context.Background(), job.ReviewID, job.CommentIDs, "applied", job.ID, amendedSHA, newKey)
+
+	m.updateJob(repoKey, job.ID, func(j *Job) {
+		j.Status = "succeeded"
+		j.Stage = "done"
+		j.NewCommitSHA = amendedSHA
+		j.NewShortSHA = shortSHA(amendedSHA)
+		j.NewHeadSHA = newHeadSHA
+		j.RebasedCommits = rebasedCount
+		j.Summary = strings.TrimSpace(runRes.Summary)
+		j.DiffStat = diffStat
+		j.Revertible = true
+		j.CompletedAt = now
+		j.appendProgress(fmt.Sprintf("Updated %s -> %s (%s)", j.TargetShortSHA, shortSHA(amendedSHA), compactDiffStatLine(diffStat)))
+	})
+	m.emit("agent_edit_completed", job.ReviewID+":"+job.ID)
+}
+
+func buildEditPrompt(ctx context.Context, repoDir, wtDir string, reg review.RegisteredReview, meta commitMeta, comments []review.LineComment) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are editing an existing git commit directly from a code review in Revue.\n\n")
+	fmt.Fprintf(&b, "Repository: %s (branch: %s)\n", reg.RepoName, reg.Branch)
+	fmt.Fprintf(&b, "Target commit currently checked out in this worktree: %s\n", meta.SHA)
+	fmt.Fprintf(&b, "Commit message:\n%s\n\n", strings.TrimSpace(meta.Body))
+
+	if stat, err := gitRun(ctx, repoDir, nil, "show", "--stat", "--format=", meta.SHA); err == nil && strings.TrimSpace(stat) != "" {
+		fmt.Fprintf(&b, "Files touched by this commit:\n%s\n\n", strings.TrimSpace(stat))
+	}
+
+	fmt.Fprintf(&b, "Reviewer change request(s) to apply to THIS commit:\n\n")
+	for i, c := range comments {
+		fmt.Fprintf(&b, "%d. Location: %s:%d (side: %s", i+1, c.FilePath, c.Line, c.Side)
+		if c.TokenText != "" {
+			fmt.Fprintf(&b, ", token: `%s`", c.TokenText)
+		}
+		fmt.Fprintf(&b, ")\n")
+		if c.LineText != "" {
+			fmt.Fprintf(&b, "   Selected line: `%s`\n", c.LineText)
+		}
+		if ctxSnippet := extractLineContext(wtDir, c.FilePath, c.Line, c.Side); ctxSnippet != "" {
+			fmt.Fprintf(&b, "   Surrounding lines in %s:\n%s\n", c.FilePath, ctxSnippet)
+		}
+		fmt.Fprintf(&b, "   Reviewer instruction: %s\n\n", c.Body)
+	}
+
+	b.WriteString("Strict rules:\n")
+	b.WriteString("- Make ONLY the focused edits requested by the reviewer comment(s) above.\n")
+	b.WriteString("- Keep changes clean, idiomatic, and consistent with the surrounding code and this commit's scope.\n")
+	b.WriteString("- If a comment targets a deleted line (`side: old`), apply the requested fix to the current file in the worktree (for example, restoring or adjusting the removed logic).\n")
+	b.WriteString("- Do NOT run git commit, git amend, git rebase, git push, or switch branches. Revue will automatically amend this commit and rebase any descendant commits after you finish.\n")
+	b.WriteString("- Do NOT leave untracked temporary files behind.\n")
+	b.WriteString("- Reply with 1-3 concise sentences summarizing the exact change made.\n")
+	return b.String()
+}
+
+func extractLineContext(wtDir, relPath string, lineNo int, side string) string {
+	if side == "old" || lineNo < 1 {
+		return ""
+	}
+	full := filepath.Join(wtDir, filepath.FromSlash(relPath))
+	raw, err := os.ReadFile(full)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(string(raw), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if lineNo > len(lines) {
+		return ""
+	}
+	start := lineNo - 5
+	if start < 1 {
+		start = 1
+	}
+	end := lineNo + 5
+	if end > len(lines) {
+		end = len(lines)
+	}
+	var b strings.Builder
+	for ln := start; ln <= end; ln++ {
+		marker := " "
+		if ln == lineNo {
+			marker = ">"
+		}
+		fmt.Fprintf(&b, "   %s %4d | %s\n", marker, ln, strings.TrimRight(lines[ln-1], "\r"))
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func (m *Manager) recordProgress(repoKey, jobID, stage, msg string) {
+	m.updateJob(repoKey, jobID, func(j *Job) {
+		if stage != "" {
+			j.Stage = stage
+		}
+		j.appendProgress(msg)
+	})
+	m.emit("agent_edit_progress", jobID+":"+msg)
+}
+
+func (m *Manager) updateJob(repoKey, jobID string, mutate func(j *Job)) Job {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list, _ := m.loadJobsLocked(repoKey)
+	var updated Job
+	for i := range list {
+		if list[i].ID == jobID {
+			mutate(&list[i])
+			list[i].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			updated = list[i]
+			break
+		}
+	}
+	_ = m.saveJobsLocked(repoKey, list)
+	return updated
+}
+
+func (m *Manager) saveJob(repoKey string, job Job) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list, _ := m.loadJobsLocked(repoKey)
+	replaced := false
+	for i := range list {
+		if list[i].ID == job.ID {
+			list[i] = job
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		list = append(list, job)
+	}
+	// Keep the most recent 60 jobs per repo.
+	if len(list) > 60 {
+		list = list[len(list)-60:]
+	}
+	return m.saveJobsLocked(repoKey, list)
+}
+
+func (m *Manager) repoMutex(repoKey string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mu, ok := m.repoOps[repoKey]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.repoOps[repoKey] = mu
+	}
+	return mu
+}
+
+func (m *Manager) emit(kind, message string) {
+	m.mu.Lock()
+	fn := m.onEvent
+	m.mu.Unlock()
+	if fn != nil {
+		fn(kind, message)
+	}
+}
+
+func (m *Manager) jobsPath(repoPath string) string {
+	h := sha256.Sum256([]byte(filepath.Clean(repoPath)))
+	return filepath.Join(m.stateDir, "edits", hex.EncodeToString(h[:8])+".json")
+}
+
+func (m *Manager) loadJobsLocked(repoPath string) ([]Job, error) {
+	b, err := os.ReadFile(m.jobsPath(repoPath))
+	if err != nil {
+		return nil, err
+	}
+	var out []Job
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (m *Manager) saveJobsLocked(repoPath string, list []Job) error {
+	p := m.jobsPath(repoPath)
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+func (m *Manager) recoverInterruptedJobs() {
+	editsDir := filepath.Join(m.stateDir, "edits")
+	entries, err := os.ReadDir(editsDir)
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
+			continue
+		}
+		p := filepath.Join(editsDir, de.Name())
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var list []Job
+		if json.Unmarshal(b, &list) != nil {
+			continue
+		}
+		changed := false
+		for i := range list {
+			if list[i].Status == "running" || list[i].Status == "queued" {
+				list[i].Status = "failed"
+				list[i].Stage = "failed"
+				list[i].Error = "interrupted by revued restart"
+				list[i].UpdatedAt = now
+				list[i].CompletedAt = now
+				list[i].appendProgress("Interrupted by server restart")
+				changed = true
+				_ = m.reviews.UpdateCommentsStatus(context.Background(), list[i].ReviewID, list[i].CommentIDs, "open", list[i].ID, "", "")
+				wtDir := filepath.Join(m.stateDir, "edit-worktrees", list[i].ID)
+				if list[i].RepoPath != "" {
+					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
+					_, _ = gitRun(cleanCtx, list[i].RepoPath, nil, "worktree", "remove", "--force", wtDir)
+					_ = os.RemoveAll(wtDir)
+					_, _ = gitRun(cleanCtx, list[i].RepoPath, nil, "worktree", "prune")
+					cleanCancel()
+				} else {
+					_ = os.RemoveAll(wtDir)
+				}
+			}
+		}
+		if changed {
+			if out, err := json.MarshalIndent(list, "", "  "); err == nil {
+				tmp := p + ".tmp"
+				if os.WriteFile(tmp, out, 0600) == nil {
+					_ = os.Rename(tmp, p)
+				}
+			}
+		}
+	}
+}
+
+func (j *Job) appendProgress(msg string) {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	if n := len(j.Progress); n > 0 && j.Progress[n-1] == msg {
+		return
+	}
+	j.Progress = append(j.Progress, msg)
+	if len(j.Progress) > 40 {
+		j.Progress = j.Progress[len(j.Progress)-40:]
+	}
+}
+
+func isJobRevertible(j Job, currentBranchHead string) bool {
+	return j.Status == "succeeded" &&
+		j.OldHeadSHA != "" &&
+		j.NewHeadSHA != "" &&
+		currentBranchHead != "" &&
+		currentBranchHead == j.NewHeadSHA
+}
+
+func compactDiffStatLine(diffStat string) string {
+	lines := strings.Split(strings.TrimSpace(diffStat), "\n")
+	if len(lines) == 0 {
+		return "updated"
+	}
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if last == "" {
+		return "updated"
+	}
+	return last
+}
+
+func pluralS(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
+}
+
+func newJobID() string {
+	var raw [6]byte
+	_, _ = rand.Read(raw[:])
+	return "edit_" + hex.EncodeToString(raw[:])
+}

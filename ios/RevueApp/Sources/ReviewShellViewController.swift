@@ -77,6 +77,15 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     private var lastPeekContentKey: String = ""
     private var lastPeekRenderSignature: String = ""
 
+    // Stage 3 line comments & live agent commit editing state
+    private var availableBackends: [AgentBackendInfo] = []
+    private var defaultAgentBackend: String = "agy"
+    private var reviewComments: [LineComment] = []
+    private var recentEditJobs: [AgentEditJob] = []
+    private var bannerJob: AgentEditJob?
+    private var bannerDismissedJobID: String?
+    private var editPollTask: Task<Void, Never>?
+
     // Chrome containers
     private let topBar = UIView()
     private let inboxButton = UIButton(type: .system)
@@ -116,6 +125,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     private let pushStatusLabel = UILabel()
 
     private let loadingOverlay = UIActivityIndicatorView(style: .large)
+
+    // Compact live agent edit banner (hidden when idle)
+    private let agentBanner = UIView()
+    private let agentSpinner = UIActivityIndicatorView(style: .medium)
+    private let agentBannerLabel = UILabel()
+    private let agentPrimaryBtn = UIButton(type: .system)
+    private let agentSecondaryBtn = UIButton(type: .system)
+    private let agentDismissBtn = UIButton(type: .system)
 
     // A17 Edge Gesture Audit overlay
     private var edgeAuditEnabled = false
@@ -228,6 +245,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             if let configuredCmp = detail.compareRef, !configuredCmp.isEmpty {
                 await activateComparison(against: configuredCmp, directOnly: false, silentFallback: true)
             }
+            await refreshAgentState(reviewID: id)
         } catch {
             scopeLabel.text = "Failed to load review: \(error.localizedDescription)"
             loadBundledFixture()
@@ -366,6 +384,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         loadingOverlay.hidesWhenStopped = true
         view.addSubview(loadingOverlay)
 
+        buildAgentBanner(palette: pal)
+        view.addSubview(agentBanner)
+
         edgeAuditBanner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.92)
         edgeAuditBanner.textColor = .black
         edgeAuditBanner.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .bold)
@@ -464,6 +485,47 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         pushCard.addSubview(pushStatusLabel)
     }
 
+    private func buildAgentBanner(palette pal: ThemePalette) {
+        agentBanner.backgroundColor = pal.paneBackground
+        agentBanner.layer.cornerRadius = 10
+        agentBanner.layer.borderWidth = 1.25
+        agentBanner.layer.borderColor = pal.pickHighlightStroke.cgColor
+        agentBanner.isHidden = true
+        agentBanner.accessibilityIdentifier = "revue.agentBanner"
+
+        agentSpinner.color = pal.typeColor
+        agentSpinner.hidesWhenStopped = true
+        agentBanner.addSubview(agentSpinner)
+
+        agentBannerLabel.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+        agentBannerLabel.textColor = pal.textPrimary
+        agentBannerLabel.lineBreakMode = .byTruncatingTail
+        agentBannerLabel.numberOfLines = 1
+        agentBannerLabel.accessibilityIdentifier = "revue.agentBanner.label"
+        agentBanner.addSubview(agentBannerLabel)
+
+        configureBannerButton(agentPrimaryBtn, id: "revue.agentBanner.primary", action: #selector(tapAgentBannerPrimary))
+        configureBannerButton(agentSecondaryBtn, id: "revue.agentBanner.secondary", action: #selector(tapAgentBannerSecondary))
+
+        agentDismissBtn.setTitle("×", for: .normal)
+        agentDismissBtn.titleLabel?.font = UIFont.systemFont(ofSize: 16, weight: .bold)
+        agentDismissBtn.setTitleColor(pal.textMuted, for: .normal)
+        agentDismissBtn.accessibilityIdentifier = "revue.agentBanner.dismiss"
+        agentDismissBtn.addTarget(self, action: #selector(tapAgentBannerDismiss), for: .touchUpInside)
+        agentBanner.addSubview(agentDismissBtn)
+    }
+
+    private func configureBannerButton(_ btn: UIButton, id: String, action: Selector) {
+        let pal = ThemePalette.forName(tunables.theme)
+        btn.titleLabel?.font = UIFont.systemFont(ofSize: 12, weight: .semibold)
+        btn.setTitleColor(pal.textPrimary, for: .normal)
+        btn.backgroundColor = pal.railButtonBackground
+        btn.layer.cornerRadius = 7
+        btn.accessibilityIdentifier = id
+        btn.addTarget(self, action: action, for: .touchUpInside)
+        agentBanner.addSubview(btn)
+    }
+
     private func applyLayoutFrames() {
         let m = layoutMetrics
         let topChromeH = CGFloat(m.statusHeight + m.scopeHeight)
@@ -533,6 +595,48 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         pushStatusLabel.frame = CGRect(x: pad, y: 586, width: cw, height: 96)
 
         edgeAuditBanner.frame = CGRect(x: mainX, y: topChromeH, width: mainW, height: 28)
+        layoutAgentBannerFrame()
+    }
+
+    private func layoutAgentBannerFrame() {
+        let m = layoutMetrics
+        let bannerW = max(200, CGFloat(m.gutterRect.width + m.codeRect.width) - 16)
+        let bannerH: CGFloat = 40
+        agentBanner.frame = CGRect(
+            x: CGFloat(m.gutterRect.x) + 8,
+            y: CGFloat(m.codeRect.y) + 6,
+            width: bannerW,
+            height: bannerH
+        )
+
+        var rightX = bannerW - 8
+        if !agentDismissBtn.isHidden {
+            let dismissW: CGFloat = 28
+            rightX -= dismissW
+            agentDismissBtn.frame = CGRect(x: rightX, y: 6, width: dismissW, height: 28)
+            rightX -= 6
+        }
+        if !agentSecondaryBtn.isHidden {
+            let w: CGFloat = 68
+            rightX -= w
+            agentSecondaryBtn.frame = CGRect(x: rightX, y: 6, width: w, height: 28)
+            rightX -= 6
+        }
+        if !agentPrimaryBtn.isHidden {
+            let w: CGFloat = 78
+            rightX -= w
+            agentPrimaryBtn.frame = CGRect(x: rightX, y: 6, width: w, height: 28)
+            rightX -= 8
+        }
+
+        let leftX: CGFloat
+        if agentSpinner.isAnimating {
+            agentSpinner.frame = CGRect(x: 10, y: 10, width: 20, height: 20)
+            leftX = 36
+        } else {
+            leftX = 12
+        }
+        agentBannerLabel.frame = CGRect(x: leftX, y: 6, width: max(40, rightX - leftX), height: 28)
     }
 
     private func currentMetrics() -> GridMetrics {
@@ -709,12 +813,19 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         } else {
             pickedToken = nil
         }
+        let activeCommitComments = commentsForCurrentCommit()
+        let commentedRows = map.commentedRowIndices(
+            for: activeCommitComments,
+            in: diveStack.isEmpty ? activeDisplayCommit() : nil,
+            diveFilePath: diveStack.last?.filePath
+        )
         codeCanvas.configure(
             map: map,
             tunables: tunables,
             gutterWidth: CGFloat(layoutMetrics.gutterRect.width),
             readingLineY: CGFloat(layoutMetrics.readingLineY),
             pickedToken: pickedToken,
+            commentedRows: commentedRows,
             stickyHeadersEnabled: diveStack.isEmpty && tunables.readingLineMode != .top,
             targetScrollOffsetY: targetScrollY.map { CGFloat($0) }
         )
@@ -749,6 +860,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         }
 
         rebuildStripSlots()
+        updateAgentBanner()
     }
 
     private func setPeekHeader(_ attributedTitle: NSAttributedString) {
@@ -862,14 +974,30 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 palette: pal,
                 fontFamily: tunables.fontFamily
             ))
-            peekSourceLabel.text = "Picked from gutter"
-            let doc: PeekDocument
-            if rowIndex < map.rows.count {
-                doc = PeekDocument.build(displayRow: map.rows[rowIndex])
+            let lineAnchor = resolveAnchorForSelectedLine(rowIndex: rowIndex, tokenText: nil)
+            let existingNotes = lineAnchor.map { commentsMatching(anchor: $0) } ?? []
+            if existingNotes.isEmpty {
+                peekSourceLabel.text = liveReviewID != nil ? "Picked from gutter • tap Fix to edit with agent" : "Picked from gutter"
             } else {
-                doc = PeekDocument.plain("", style: .plain)
+                peekSourceLabel.text = "Picked from gutter • \(existingNotes.count) queued note\(existingNotes.count == 1 ? "" : "s")"
             }
-            setPeekBody(doc, contentKey: "line:\(rowIndex):\(lineNo)")
+            var docLines: [PeekLine]
+            if rowIndex < map.rows.count {
+                docLines = PeekDocument.build(displayRow: map.rows[rowIndex]).lines
+            } else {
+                docLines = []
+            }
+            if !existingNotes.isEmpty {
+                docLines.append(PeekLine(runs: [PeekRun(text: "────────────────────────────", style: .divider)]))
+                for note in existingNotes {
+                    docLines.append(PeekLine(runs: [
+                        PeekRun(text: "[\(note.status.uppercased())] ", style: .bold),
+                        PeekRun(text: note.body, style: .plain),
+                    ]))
+                }
+            }
+            let noteSig = existingNotes.map { "\($0.id):\($0.status)" }.joined(separator: ",")
+            setPeekBody(PeekDocument(lines: docLines), contentKey: "line:\(rowIndex):\(lineNo):\(noteSig)")
             positionPeekPane(avoidingContentY: map.rowTopY(rowIndex), rowHeight: map.metrics.rowHeightPt)
         }
     }
@@ -881,14 +1009,15 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         let paneX = codeCanvas.frame.minX + 10
         let paneW = codeCanvas.frame.width - 20
 
+        let paneTopMin = codeCanvas.frame.minY + (agentBanner.isHidden ? 8 : 52)
         let paneY: CGFloat
         if localY >= CGFloat(layoutMetrics.readingLineY) - 8 {
-            paneY = max(codeCanvas.frame.minY + 8, codeCanvas.frame.minY + CGFloat(layoutMetrics.readingLineY) - paneH - 12)
+            paneY = max(paneTopMin, codeCanvas.frame.minY + CGFloat(layoutMetrics.readingLineY) - paneH - 12)
         } else if localY > codeCanvas.bounds.height * 0.5 {
-            paneY = codeCanvas.frame.minY + 8
+            paneY = paneTopMin
         } else {
             let below = codeCanvas.frame.minY + localY + safeMargin
-            paneY = min(codeCanvas.frame.maxY - paneH - 8, below)
+            paneY = min(codeCanvas.frame.maxY - paneH - 8, max(paneTopMin, below))
         }
 
         peekPane.frame = CGRect(x: paneX, y: paneY, width: paneW, height: paneH)
@@ -904,103 +1033,127 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             v.removeFromSuperview()
         }
 
-        var slots: [(title: String, id: String, selector: Selector)] = []
+        var slots: [(title: String, id: String, selector: Selector, accent: Bool)] = []
         switch state.pane {
         case .closed:
+            let queueCount = queuedCommentCountForCurrentCommit()
+            let editsTitle: String
+            if bannerJob?.isRunning == true {
+                editsTitle = "Editing..."
+            } else if queueCount > 0 {
+                editsTitle = "Queue \(queueCount)"
+            } else {
+                editsTitle = "Edits"
+            }
+
             if !diveStack.isEmpty {
                 slots = [
-                    ("Diff", "revue.strip.returnDiff", #selector(tapHome(_:))),
-                    ("Back", "revue.strip.back", #selector(tapBack(_:))),
-                    ("Theme", "revue.strip.theme", #selector(tapToggleTheme)),
+                    ("Diff", "revue.strip.returnDiff", #selector(tapHome(_:)), false),
+                    ("Back", "revue.strip.back", #selector(tapBack(_:)), false),
+                    ("Theme", "revue.strip.theme", #selector(tapToggleTheme), false),
                 ]
+                if liveReviewID != nil {
+                    slots.insert((editsTitle, "revue.strip.agentJobs", #selector(tapOpenAgentJobs), queueCount > 0 || bannerJob?.isRunning == true), at: 1)
+                }
             } else if let cmp = activeComparison {
                 let changedCount = cmp.response.summary.changedCommitCount
                 let commitsTitle = changedCount > 0 ? "Commits \(changedCount)" : "Commits"
                 switch cmp.subMode {
                 case .netDiff:
                     slots = [
-                        ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile)),
-                        (commitsTitle, "revue.strip.compareCommits", #selector(tapComparePerCommit)),
-                        ("Range", "revue.strip.compareRange", #selector(tapCompareRangeDiff)),
-                        ("Target", "revue.strip.compareTarget", #selector(tapOpenComparePicker)),
-                        ("Full", "revue.strip.compareExit", #selector(tapExitCompare)),
+                        ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile), false),
+                        (commitsTitle, "revue.strip.compareCommits", #selector(tapComparePerCommit), false),
+                        ("Range", "revue.strip.compareRange", #selector(tapCompareRangeDiff), false),
+                        ("Target", "revue.strip.compareTarget", #selector(tapOpenComparePicker), false),
+                        ("Full", "revue.strip.compareExit", #selector(tapExitCompare), false),
                     ]
                 case .perCommit:
                     slots = [
-                        ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile)),
-                        ("Net", "revue.strip.compareNet", #selector(tapCompareNetDiff)),
-                        ("Prev Cmt", "revue.strip.prevCommit", #selector(tapPrevCommit)),
-                        ("Next Cmt", "revue.strip.nextCommit", #selector(tapNextCommit)),
-                        ("Target", "revue.strip.compareTarget", #selector(tapOpenComparePicker)),
-                        ("Full", "revue.strip.compareExit", #selector(tapExitCompare)),
+                        ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile), false),
+                        ("Net", "revue.strip.compareNet", #selector(tapCompareNetDiff), false),
+                        ("Prev Cmt", "revue.strip.prevCommit", #selector(tapPrevCommit), false),
+                        ("Next Cmt", "revue.strip.nextCommit", #selector(tapNextCommit), false),
+                        ("Target", "revue.strip.compareTarget", #selector(tapOpenComparePicker), false),
+                        ("Full", "revue.strip.compareExit", #selector(tapExitCompare), false),
                     ]
                     if state.lastDecidedCommit != nil {
-                        slots.append(("Undo", "revue.strip.undo", #selector(tapUndo)))
+                        slots.append(("Undo", "revue.strip.undo", #selector(tapUndo), false))
                     }
                 case .rangeDiff:
                     slots = [
-                        ("Net", "revue.strip.compareNet", #selector(tapCompareNetDiff)),
-                        (commitsTitle, "revue.strip.compareCommits", #selector(tapComparePerCommit)),
-                        ("Target", "revue.strip.compareTarget", #selector(tapOpenComparePicker)),
-                        ("Full", "revue.strip.compareExit", #selector(tapExitCompare)),
+                        ("Net", "revue.strip.compareNet", #selector(tapCompareNetDiff), false),
+                        (commitsTitle, "revue.strip.compareCommits", #selector(tapComparePerCommit), false),
+                        ("Target", "revue.strip.compareTarget", #selector(tapOpenComparePicker), false),
+                        ("Full", "revue.strip.compareExit", #selector(tapExitCompare), false),
                     ]
                 }
             } else {
                 slots = [
-                    ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile)),
-                    ("Diff vs", "revue.strip.compare", #selector(tapOpenComparePicker)),
-                    ("Prev Cmt", "revue.strip.prevCommit", #selector(tapPrevCommit)),
-                    ("Next Cmt", "revue.strip.nextCommit", #selector(tapNextCommit)),
-                    ("Rail", "revue.strip.flipRail", #selector(tapFlipRail)),
-                    ("Theme", "revue.strip.theme", #selector(tapToggleTheme)),
-                    ("Undo", "revue.strip.undo", #selector(tapUndo)),
+                    ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile), false),
+                    ("Diff vs", "revue.strip.compare", #selector(tapOpenComparePicker), false),
+                    ("Prev Cmt", "revue.strip.prevCommit", #selector(tapPrevCommit), false),
+                    ("Next Cmt", "revue.strip.nextCommit", #selector(tapNextCommit), false),
+                    ("Rail", "revue.strip.flipRail", #selector(tapFlipRail), false),
+                    ("Theme", "revue.strip.theme", #selector(tapToggleTheme), false),
                 ]
+                if liveReviewID != nil {
+                    slots.insert((editsTitle, "revue.strip.agentJobs", #selector(tapOpenAgentJobs), queueCount > 0 || bannerJob?.isRunning == true), at: 1)
+                }
+                if state.lastDecidedCommit != nil || liveReviewID == nil {
+                    slots.append(("Undo", "revue.strip.undo", #selector(tapUndo), false))
+                }
             }
         case let .token(pick):
             if showingRefsInPane, let refs = currentRefs, (refs.sites?.isEmpty == false) {
                 slots = [
-                    ("Prev Ref", "revue.strip.prevRef", #selector(tapPrevRef)),
-                    ("Next Ref", "revue.strip.nextRef", #selector(tapNextRef)),
-                    ("Go Site", "revue.strip.goRef", #selector(tapGoCurrentRef)),
-                    ("Def", "revue.strip.backToDef", #selector(tapShowDefInPane)),
-                    ("Close", "revue.strip.close", #selector(tapBack(_:))),
+                    ("Prev Ref", "revue.strip.prevRef", #selector(tapPrevRef), false),
+                    ("Next Ref", "revue.strip.nextRef", #selector(tapNextRef), false),
+                    ("Go Site", "revue.strip.goRef", #selector(tapGoCurrentRef), false),
+                    ("Def", "revue.strip.backToDef", #selector(tapShowDefInPane), false),
+                    ("Close", "revue.strip.close", #selector(tapBack(_:)), false),
                 ]
             } else {
                 if currentPeek?.definition?.inRepo == true {
-                    slots.append(("Go", "revue.strip.go", #selector(tapGoDive)))
+                    slots.append(("Go", "revue.strip.go", #selector(tapGoDive), false))
                 }
                 if liveReviewID != nil && pick.primary.answerable {
                     let refsTitle = currentRefs.map { "Refs \($0.count)" } ?? "Refs"
-                    slots.append((refsTitle, "revue.strip.refs", #selector(tapRefs)))
+                    slots.append((refsTitle, "revue.strip.refs", #selector(tapRefs), false))
                 }
-                slots.append(("Copy", "revue.strip.copy", #selector(tapCopy)))
+                if liveReviewID != nil && canEditCurrentView() {
+                    slots.append(("Fix", "revue.strip.fixToken", #selector(tapFixSelectedLine), true))
+                }
+                slots.append(("Copy", "revue.strip.copy", #selector(tapCopy), false))
                 if let alt = pick.secondary {
-                    slots.append(("or: \(alt.text)", "revue.strip.orChip", #selector(tapOrChip)))
+                    slots.append(("or: \(alt.text)", "revue.strip.orChip", #selector(tapOrChip), false))
                 }
-                slots.append(("Close", "revue.strip.close", #selector(tapBack(_:))))
+                slots.append(("Close", "revue.strip.close", #selector(tapBack(_:)), false))
             }
         case let .line(rowIndex, _):
+            if liveReviewID != nil && canEditCurrentView() {
+                slots.append(("Fix", "revue.strip.fixLine", #selector(tapFixSelectedLine), true))
+            }
             if diveStack.isEmpty,
                let map = displayMap,
                let fi = map.fileIndex(forRowIndex: rowIndex),
                map.collapsibleFileIndices.contains(fi) {
                 let title = map.collapsedFiles.contains(fi) ? "Expand" : "Collapse"
-                slots.append((title, "revue.strip.toggleCollapseFile", #selector(tapToggleCurrentLineFileCollapse)))
+                slots.append((title, "revue.strip.toggleCollapseFile", #selector(tapToggleCurrentLineFileCollapse), false))
             }
             if let commit = activeDisplayCommit(), !commit.files.isEmpty, !activeCommitSHA().isEmpty {
-                slots.append(("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile)))
+                slots.append(("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile), false))
             }
-            slots.append(("Copy", "revue.strip.copy", #selector(tapCopy)))
-            slots.append(("Close", "revue.strip.close", #selector(tapBack(_:))))
+            slots.append(("Copy", "revue.strip.copy", #selector(tapCopy), false))
+            slots.append(("Close", "revue.strip.close", #selector(tapBack(_:)), false))
         }
 
         let pal = ThemePalette.forName(tunables.theme)
         for slot in slots {
             let btn = UIButton(type: .system)
             btn.setTitle(slot.title, for: .normal)
-            btn.setTitleColor(pal.textPrimary, for: .normal)
-            btn.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
-            btn.backgroundColor = pal.railButtonBackground
+            btn.setTitleColor(slot.accent ? pal.typeColor : pal.textPrimary, for: .normal)
+            btn.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: slot.accent ? .bold : .semibold)
+            btn.backgroundColor = slot.accent ? pal.typeColor.withAlphaComponent(0.22) : pal.railButtonBackground
             btn.layer.cornerRadius = 10
             btn.accessibilityIdentifier = slot.id
             btn.addTarget(self, action: slot.selector, for: .touchUpInside)
@@ -1358,7 +1511,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         return max(0, Int((CACurrentMediaTime() - downAt) * 1000.0))
     }
 
-    @objc private func tapInbox() { onDismissToInbox?() }
+    @objc private func tapInbox() {
+        editPollTask?.cancel()
+        peekTask?.cancel()
+        compareTask?.cancel()
+        onDismissToInbox?()
+    }
     @objc private func railKeyTouchDown(_ sender: UIButton) { railKeyDownAt[ObjectIdentifier(sender)] = CACurrentMediaTime() }
     @objc private func railKeyTouchCancel(_ sender: UIButton) { railKeyDownAt.removeValue(forKey: ObjectIdentifier(sender)) }
     @objc private func tapMap(_ sender: UIButton) { dispatch(.tapRailKey(.map, pressDurationMs: consumeRailPressMs(for: sender), nowMs: nowMs())) }
@@ -1728,7 +1886,16 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             btn.setTitleColor(pal.textPrimary, for: .normal)
         }
         nextButton.setTitleColor(pal.textPrimary, for: .normal)
+        agentBanner.backgroundColor = pal.paneBackground
+        agentBannerLabel.textColor = pal.textPrimary
+        agentSpinner.color = pal.typeColor
+        agentDismissBtn.setTitleColor(pal.textMuted, for: .normal)
+        for btn in [agentPrimaryBtn, agentSecondaryBtn] {
+            btn.backgroundColor = pal.railButtonBackground
+            btn.setTitleColor(pal.textPrimary, for: .normal)
+        }
         updateTextSizeButtonAppearance()
+        updateAgentBanner()
     }
 
     private func updateTextSizeButtonAppearance() {
@@ -1822,6 +1989,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                     self?.onDismissToInbox?()
                 })
             }
+            if liveReviewID != nil {
+                sheet.addAction(UIAlertAction(title: "Agent Edits & Queue...", style: .default) { [weak self] _ in
+                    self?.tapOpenAgentJobs()
+                })
+            }
             appendFileCollapseActions(to: sheet)
             sheet.addAction(UIAlertAction(title: "Net Diff (+\(r.summary.netAdded) -\(r.summary.netDeleted))", style: .default) { [weak self] _ in
                 self?.setCompareSubMode(.netDiff)
@@ -1884,6 +2056,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             })
         }
         if liveReviewID != nil {
+            sheet.addAction(UIAlertAction(title: "Agent Edits & Queue...", style: .default) { [weak self] _ in
+                self?.tapOpenAgentJobs()
+            })
             sheet.addAction(UIAlertAction(title: "Diff Against Existing Commit...", style: .default) { [weak self] _ in
                 self?.tapOpenComparePicker()
             })
@@ -1935,6 +2110,511 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         let host = UIHostingController(rootView: diag)
         host.modalPresentationStyle = .formSheet
         present(host, animated: true)
+    }
+
+    // MARK: - Line Comments & Live Agent Commit Editing
+
+    private func refreshAgentState(reviewID: String) async {
+        if let resp = try? await api.listAgentBackends() {
+            availableBackends = resp.backends
+            if !resp.defaultBackend.isEmpty {
+                defaultAgentBackend = resp.defaultBackend
+            }
+        }
+        if let comments = try? await api.listComments(reviewId: reviewID) {
+            reviewComments = comments
+        }
+        if let jobs = try? await api.listEditJobs(reviewId: reviewID) {
+            recentEditJobs = jobs
+            if let running = jobs.first(where: \.isRunning) {
+                bannerJob = running
+                bannerDismissedJobID = nil
+                startPollingEditJob(jobId: running.id)
+            } else if let latest = jobs.first,
+                      latest.id != bannerDismissedJobID,
+                      (latest.status == "succeeded" || latest.status == "failed"),
+                      bannerJob?.id == latest.id {
+                bannerJob = latest
+            }
+        }
+        refreshAllUI()
+    }
+
+    private func canEditCurrentView() -> Bool {
+        guard liveReviewID != nil else { return false }
+        if !diveStack.isEmpty {
+            return !activeCommitSHA().isEmpty
+        }
+        if let cmp = activeComparison {
+            switch cmp.subMode {
+            case .perCommit:
+                return cmp.currentEntry?.decidable == true && !activeCommitSHA().isEmpty
+            case .netDiff, .rangeDiff:
+                return false
+            }
+        }
+        return !activeCommitSHA().isEmpty
+    }
+
+    private func currentBranchCommitMeta(forSha sha: String) -> CommitWithState? {
+        guard !sha.isEmpty, let detail = liveDetail else { return nil }
+        return detail.commits.first(where: { $0.sha == sha })
+    }
+
+    private func commentsForCurrentCommit() -> [LineComment] {
+        let sha = activeCommitSHA()
+        guard !sha.isEmpty else { return [] }
+        let commitKey = currentBranchCommitMeta(forSha: sha)?.commitKey
+        return reviewComments.filter { c in
+            if c.commitSha == sha { return true }
+            if let commitKey, !commitKey.isEmpty, c.commitKey == commitKey { return true }
+            return false
+        }
+    }
+
+    private func queuedCommentCountForCurrentCommit() -> Int {
+        commentsForCurrentCommit().filter(\.isActionable).count
+    }
+
+    private func commentsMatching(anchor: LineCommentAnchor) -> [LineComment] {
+        commentsForCurrentCommit().filter { c in
+            c.isActive &&
+                c.filePath == anchor.filePath &&
+                (c.line == anchor.line || c.newLine == anchor.line || c.oldLine == anchor.line)
+        }
+    }
+
+    private func resolveAnchorForSelectedLine(rowIndex: Int, tokenText: String?) -> LineCommentAnchor? {
+        guard let map = displayMap else { return nil }
+        if let dive = diveStack.last {
+            let subject = currentBranchCommitMeta(forSha: dive.sha)?.subject ?? ""
+            return LineCommentAnchor.fromWholeFileRow(
+                rowIndex: rowIndex,
+                tokenText: tokenText,
+                in: map,
+                file: dive.fileContent,
+                commitSubject: subject
+            )
+        }
+        guard let commit = activeDisplayCommit() else { return nil }
+        return LineCommentAnchor.fromDiffRow(
+            rowIndex: rowIndex,
+            tokenText: tokenText,
+            in: map,
+            commit: commit
+        )
+    }
+
+    private func activeSelectionAnchor() -> LineCommentAnchor? {
+        switch state.pane {
+        case let .line(rowIndex, _):
+            return resolveAnchorForSelectedLine(rowIndex: rowIndex, tokenText: nil)
+        case let .token(pick):
+            return resolveAnchorForSelectedLine(rowIndex: pick.primary.rowIndex, tokenText: pick.primary.text)
+        case .closed:
+            return nil
+        }
+    }
+
+    @objc private func tapFixSelectedLine() {
+        guard let reviewID = liveReviewID else {
+            let alert = UIAlertController(
+                title: "Live Repo Required",
+                message: "Open a live branch from Inbox connected to revued to dictate comments and edit commits with an agent.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        guard let anchor = activeSelectionAnchor() else {
+            let alert = UIAlertController(
+                title: "Select a Code Line",
+                message: "Tap a gutter line number or code token on a commit line to edit that commit.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+
+        let expectedHead = liveDetail?.headSha ?? fixture?.headSha ?? ""
+        let initialBackend = preferences.preferredAgentBackend ?? defaultAgentBackend
+        let existingLineNotes = commentsMatching(anchor: anchor)
+        let running = recentEditJobs.first(where: \.isRunning) ?? (bannerJob?.isRunning == true ? bannerJob : nil)
+        let disabledReason = running.map {
+            "An edit (\($0.backend) on \($0.targetShortSha)) is already running. You can still Queue this comment now, or cancel the active edit from the banner."
+        }
+
+        let composer = LineEditComposerView(
+            anchor: anchor,
+            existingLineComments: existingLineNotes,
+            availableBackends: availableBackends,
+            initialBackend: initialBackend,
+            isSubmittingDisabledReason: disabledReason,
+            onFixNow: { [weak self] instruction, backend in
+                guard let self else { return }
+                let job = try await self.api.startInlineEdit(
+                    reviewId: reviewID,
+                    expectedHeadSha: expectedHead,
+                    backend: backend,
+                    anchor: anchor,
+                    instruction: instruction
+                )
+                self.acceptStartedEditJob(job)
+            },
+            onQueueComment: { [weak self] instruction in
+                guard let self else { return }
+                let created = try await self.api.createComment(
+                    reviewId: reviewID,
+                    anchor: anchor,
+                    body: instruction
+                )
+                self.reviewComments.append(created)
+                self.state.pane = .closed
+                self.triggerLivePeekIfNeeded()
+                self.refreshAllUI()
+            }
+        )
+
+        let host = UIHostingController(rootView: composer)
+        host.overrideUserInterfaceStyle = (tunables.theme.lowercased() == "light") ? .light : .dark
+        host.modalPresentationStyle = .formSheet
+        host.preferredContentSize = CGSize(width: 580, height: 660)
+        present(host, animated: true)
+    }
+
+    @objc private func tapOpenAgentJobs() {
+        guard let reviewID = liveReviewID else { return }
+        let initialBackend = preferences.preferredAgentBackend ?? defaultAgentBackend
+
+        let sheet = AgentJobsSheetView(
+            reviewId: reviewID,
+            repoName: liveDetail?.repoName ?? fixture?.repoName ?? "repo",
+            branch: liveDetail?.branch ?? "HEAD",
+            getCurrentCommitSha: { [weak self] in
+                self?.activeCommitSHA() ?? ""
+            },
+            getCurrentCommitKey: { [weak self] in
+                guard let self else { return "" }
+                let sha = self.activeCommitSHA()
+                return self.currentBranchCommitMeta(forSha: sha)?.commitKey ?? ""
+            },
+            getExpectedHeadSha: { [weak self] in
+                self?.liveDetail?.headSha ?? self?.fixture?.headSha ?? ""
+            },
+            api: api,
+            availableBackends: availableBackends,
+            initialBackend: initialBackend,
+            onStartedBatchEdit: { [weak self] job in
+                self?.acceptStartedEditJob(job)
+            },
+            onOpenInterdiff: { [weak self] oldHeadSha in
+                guard let self else { return }
+                self.compareTask?.cancel()
+                self.compareTask = Task { [weak self] in
+                    await self?.activateComparison(against: oldHeadSha, directOnly: false, silentFallback: false)
+                }
+            },
+            onJobMutated: { [weak self] job in
+                guard let self else { return }
+                self.handleJobMutation(job)
+            },
+            onCommentsChanged: { [weak self] updated in
+                guard let self else { return }
+                self.reviewComments = updated
+                self.refreshAllUI()
+            }
+        )
+
+        let host = UIHostingController(rootView: sheet)
+        host.overrideUserInterfaceStyle = (tunables.theme.lowercased() == "light") ? .light : .dark
+        host.modalPresentationStyle = .formSheet
+        host.preferredContentSize = CGSize(width: 600, height: 680)
+        present(host, animated: true)
+    }
+
+    private func acceptStartedEditJob(_ job: AgentEditJob) {
+        upsertJob(job)
+        bannerJob = job
+        bannerDismissedJobID = nil
+        state.pane = .closed
+        triggerLivePeekIfNeeded()
+        refreshAllUI()
+        startPollingEditJob(jobId: job.id)
+        if let reviewID = liveReviewID {
+            Task { [weak self] in
+                if let comments = try? await self?.api.listComments(reviewId: reviewID) {
+                    self?.reviewComments = comments
+                    self?.refreshAllUI()
+                }
+            }
+        }
+    }
+
+    private func upsertJob(_ job: AgentEditJob) {
+        if let idx = recentEditJobs.firstIndex(where: { $0.id == job.id }) {
+            recentEditJobs[idx] = job
+        } else {
+            recentEditJobs.insert(job, at: 0)
+        }
+    }
+
+    private func startPollingEditJob(jobId: String) {
+        guard let reviewID = liveReviewID else { return }
+        editPollTask?.cancel()
+        editPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                do {
+                    let latest = try await self.api.getEditJob(reviewId: reviewID, jobId: jobId)
+                    guard !Task.isCancelled else { return }
+                    self.upsertJob(latest)
+                    self.bannerJob = latest
+                    self.updateAgentBanner()
+
+                    if !latest.isRunning {
+                        await self.handleEditJobFinished(latest)
+                        return
+                    }
+                } catch {
+                    // Keep polling softly across transient tailnet hiccups.
+                }
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            }
+        }
+    }
+
+    private func handleEditJobFinished(_ job: AgentEditJob) async {
+        guard let reviewID = liveReviewID else { return }
+        if let comments = try? await api.listComments(reviewId: reviewID) {
+            reviewComments = comments
+        }
+        if let jobs = try? await api.listEditJobs(reviewId: reviewID) {
+            recentEditJobs = jobs
+            if let refreshed = jobs.first(where: { $0.id == job.id }) {
+                bannerJob = refreshed
+            }
+        }
+
+        if job.status == "succeeded" {
+            let focusComment = job.comments.first
+            await reloadReviewAfterBranchMutation(
+                targetCommitSha: job.newCommitSha,
+                focusFilePath: focusComment?.filePath,
+                focusLine: focusComment?.line
+            )
+        } else {
+            refreshAllUI()
+        }
+    }
+
+    private func handleJobMutation(_ job: AgentEditJob) {
+        upsertJob(job)
+        bannerJob = job
+        if job.status == "reverted" {
+            bannerDismissedJobID = nil
+            Task { [weak self] in
+                guard let self else { return }
+                await self.reloadReviewAfterBranchMutation(
+                    targetCommitSha: job.targetSha,
+                    focusFilePath: job.comments.first?.filePath,
+                    focusLine: job.comments.first?.line
+                )
+                if let reviewID = self.liveReviewID,
+                   let comments = try? await self.api.listComments(reviewId: reviewID) {
+                    self.reviewComments = comments
+                    self.refreshAllUI()
+                }
+            }
+        } else {
+            refreshAllUI()
+        }
+    }
+
+    private func reloadReviewAfterBranchMutation(
+        targetCommitSha: String?,
+        focusFilePath: String?,
+        focusLine: Int?
+    ) async {
+        guard let reviewID = liveReviewID else { return }
+        do {
+            let detail = try await api.loadReview(id: reviewID)
+            liveDetail = detail
+            fixture = detail.asFixture
+            activeComparison = nil
+            diveStack.removeAll()
+
+            let keepFontSize = state.fontSizePt
+            let keepCollapsed = state.collapsedFilesByScope
+            var newState = ReviewState(commitCount: max(1, detail.commits.count), tunables: tunables)
+            newState.fontSizePt = keepFontSize
+            newState.collapsedFilesByScope = keepCollapsed
+            for (i, c) in detail.commits.enumerated() {
+                if let d = CommitDecision(rawValue: c.decision) {
+                    newState.decisions[i] = d
+                }
+            }
+            if let targetSha = targetCommitSha,
+               let matchIdx = detail.commits.firstIndex(where: { $0.sha == targetSha }) {
+                newState.commitIndex = matchIdx
+            } else {
+                newState.commitIndex = min(state.commitIndex, max(0, detail.commits.count - 1))
+            }
+            state = newState
+            rebuildDisplayMap()
+
+            var targetY: Double = 0
+            if let map = displayMap,
+               let commit = activeDisplayCommit(),
+               let focusFilePath,
+               let fi = commit.files.firstIndex(where: { $0.path == focusFilePath }) {
+                let desiredLine = focusLine ?? 1
+                var bestRow: Int?
+                var bestDist = Int.max
+                for row in map.rows {
+                    if case let .code(rfi, _, _, _) = row.kind, rfi == fi {
+                        if let ln = row.newNo ?? row.oldNo {
+                            let dist = abs(ln - desiredLine)
+                            if dist < bestDist {
+                                bestDist = dist
+                                bestRow = row.index
+                            }
+                        }
+                    }
+                }
+                if let targetRow = bestRow ?? map.fileHeaderRowIndex(forFileIndex: fi) {
+                    let maxScroll = max(0, map.totalHeightPt - layoutMetrics.codeRect.height)
+                    targetY = max(0, min(maxScroll, map.rowTopY(targetRow) - layoutMetrics.readingLineY))
+                }
+            }
+            state.scrollY = targetY
+            refreshAllUI(targetScrollY: targetY)
+        } catch {
+            refreshAllUI()
+        }
+    }
+
+    private func updateAgentBanner() {
+        guard state.screen == .code,
+              let job = bannerJob,
+              job.id != bannerDismissedJobID else {
+            agentSpinner.stopAnimating()
+            agentBanner.isHidden = true
+            return
+        }
+
+        let pal = ThemePalette.forName(tunables.theme)
+        agentBanner.isHidden = false
+        view.bringSubviewToFront(agentBanner)
+
+        if job.isRunning {
+            agentBanner.layer.borderColor = pal.pickHighlightStroke.cgColor
+            agentSpinner.startAnimating()
+            agentBannerLabel.text = "\(job.backend) • \(job.targetShortSha) • \(job.latestProgressLine)"
+            agentPrimaryBtn.setTitle("Log", for: .normal)
+            agentPrimaryBtn.setTitleColor(pal.textPrimary, for: .normal)
+            agentPrimaryBtn.isHidden = false
+            agentSecondaryBtn.setTitle("Cancel", for: .normal)
+            agentSecondaryBtn.setTitleColor(.systemOrange, for: .normal)
+            agentSecondaryBtn.isHidden = false
+            agentDismissBtn.isHidden = true
+        } else if job.status == "succeeded" {
+            agentBanner.layer.borderColor = UIColor.systemGreen.cgColor
+            agentSpinner.stopAnimating()
+            let newShort = job.newShortSha ?? job.targetShortSha
+            let rebaseNote = job.rebasedCommits > 0 ? " (+\(job.rebasedCommits) rebased)" : ""
+            agentBannerLabel.text = "Edited \(job.targetShortSha) → \(newShort)\(rebaseNote)"
+            agentPrimaryBtn.setTitle("Interdiff", for: .normal)
+            agentPrimaryBtn.setTitleColor(pal.typeColor, for: .normal)
+            agentPrimaryBtn.isHidden = job.oldHeadSha.isEmpty
+            agentSecondaryBtn.setTitle("Revert", for: .normal)
+            agentSecondaryBtn.setTitleColor(.systemRed, for: .normal)
+            agentSecondaryBtn.isHidden = !job.revertible
+            agentDismissBtn.isHidden = false
+        } else if job.status == "reverted" {
+            agentBanner.layer.borderColor = UIColor.systemPurple.cgColor
+            agentSpinner.stopAnimating()
+            agentBannerLabel.text = "Reverted edit back to \(String(job.oldHeadSha.prefix(10)))"
+            agentPrimaryBtn.setTitle("Log", for: .normal)
+            agentPrimaryBtn.setTitleColor(pal.textPrimary, for: .normal)
+            agentPrimaryBtn.isHidden = false
+            agentSecondaryBtn.isHidden = true
+            agentDismissBtn.isHidden = false
+        } else {
+            agentBanner.layer.borderColor = UIColor.systemOrange.cgColor
+            agentSpinner.stopAnimating()
+            let reason = job.error ?? job.status
+            agentBannerLabel.text = "\(job.status.capitalized): \(reason)"
+            agentPrimaryBtn.setTitle("Details", for: .normal)
+            agentPrimaryBtn.setTitleColor(pal.textPrimary, for: .normal)
+            agentPrimaryBtn.isHidden = false
+            agentSecondaryBtn.isHidden = true
+            agentDismissBtn.isHidden = false
+        }
+        layoutAgentBannerFrame()
+    }
+
+    @objc private func tapAgentBannerPrimary() {
+        guard let job = bannerJob else { return }
+        if job.status == "succeeded" && !job.oldHeadSha.isEmpty {
+            compareTask?.cancel()
+            compareTask = Task { [weak self] in
+                await self?.activateComparison(against: job.oldHeadSha, directOnly: false, silentFallback: false)
+            }
+            return
+        }
+        tapOpenAgentJobs()
+    }
+
+    @objc private func tapAgentBannerSecondary() {
+        guard let reviewID = liveReviewID, let job = bannerJob else { return }
+        if job.isRunning {
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let updated = try await self.api.cancelEditJob(reviewId: reviewID, jobId: job.id)
+                    self.upsertJob(updated)
+                    self.bannerJob = updated
+                    self.updateAgentBanner()
+                } catch {
+                    let alert = UIAlertController(title: "Cancel Failed", message: error.localizedDescription, preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "OK", style: .default))
+                    self.present(alert, animated: true)
+                }
+            }
+            return
+        }
+        if job.revertible {
+            let alert = UIAlertController(
+                title: "Revert Agent Edit?",
+                message: "Restore \(job.branch) back to \(String(job.oldHeadSha.prefix(10))) and reopen the comment?",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Revert", style: .destructive) { [weak self] _ in
+                guard let self else { return }
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let reverted = try await self.api.revertEditJob(reviewId: reviewID, jobId: job.id)
+                        self.handleJobMutation(reverted)
+                    } catch {
+                        let errAlert = UIAlertController(title: "Revert Failed", message: error.localizedDescription, preferredStyle: .alert)
+                        errAlert.addAction(UIAlertAction(title: "OK", style: .default))
+                        self.present(errAlert, animated: true)
+                    }
+                }
+            })
+            present(alert, animated: true)
+        }
+    }
+
+    @objc private func tapAgentBannerDismiss() {
+        if let id = bannerJob?.id {
+            bannerDismissedJobID = id
+        }
+        updateAgentBanner()
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {

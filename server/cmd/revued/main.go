@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kcalvinalvin/revue/server/internal/agentedit"
 	"github.com/kcalvinalvin/revue/server/internal/api"
 	"github.com/kcalvinalvin/revue/server/internal/broker"
 	"github.com/kcalvinalvin/revue/server/internal/diff"
@@ -29,6 +30,9 @@ func main() {
 	tunablesPath := flag.String("tunables", "", "optional path to tunables JSON override")
 	allowedUser := flag.String("allowed-user", "", "required Tailscale-User-Login header (optional in local dev)")
 	tokenFile := flag.String("token-file", "", "optional path to bearer token file (mode 0600)")
+	agentBackend := flag.String("agent-backend", "agy", "default coding agent CLI for in-app commit edits (agy, claude, codex, opencode)")
+	agentModel := flag.String("agent-model", "", "optional default model override for the coding agent")
+	agentTimeout := flag.Duration("agent-timeout", 10*time.Minute, "timeout per in-app agent edit job")
 	flag.Parse()
 
 	var fix *diff.ReviewFixture
@@ -75,6 +79,17 @@ func main() {
 	lspBroker := broker.NewBroker(*stateDir, *shellsDir)
 	defer lspBroker.Close()
 
+	agentMgr, err := agentedit.NewManager(agentedit.Config{
+		StateDir:       *stateDir,
+		Reviews:        mgr,
+		DefaultBackend: *agentBackend,
+		DefaultModel:   *agentModel,
+		Timeout:        *agentTimeout,
+	})
+	if err != nil {
+		log.Fatalf("init agent editor: %v", err)
+	}
+
 	srv := api.NewServer(api.Config{
 		AllowedTailscaleUser: *allowedUser,
 		BearerToken:          token,
@@ -82,6 +97,7 @@ func main() {
 		Fixture:              fix,
 		Reviews:              mgr,
 		Broker:               lspBroker,
+		AgentEdits:           agentMgr,
 		HeartbeatInterval:    15 * time.Second,
 	})
 
@@ -90,7 +106,7 @@ func main() {
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	fmt.Printf("revued (Stage 2) listening on http://%s (state=%s, scan=%s)\n", *listen, *stateDir, *scanRootsCSV)
+	fmt.Printf("revued (Stage 2+Edit) listening on http://%s (state=%s, scan=%s, agent=%s)\n", *listen, *stateDir, *scanRootsCSV, agentMgr.DefaultBackend())
 	log.Fatal(httpSrv.ListenAndServe())
 }
 

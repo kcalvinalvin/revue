@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kcalvinalvin/revue/server/internal/agentedit"
 	"github.com/kcalvinalvin/revue/server/internal/broker"
 	"github.com/kcalvinalvin/revue/server/internal/diff"
 	"github.com/kcalvinalvin/revue/server/internal/outbound"
@@ -35,6 +36,7 @@ type Config struct {
 	Fixture              *diff.ReviewFixture
 	Reviews              *review.Manager
 	Broker               *broker.Broker
+	AgentEdits           *agentedit.Manager
 	HeartbeatInterval    time.Duration
 }
 
@@ -85,6 +87,23 @@ func NewServer(cfg Config) *Server {
 	s.mux.HandleFunc("POST /v1/reviews/{id}/ask", s.handleAsk)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/decide", s.handleDecide)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/push", s.handlePush)
+
+	// Stage 3 line comments & live agent commit editing endpoints
+	s.mux.HandleFunc("GET /v1/agent/backends", s.handleListAgentBackends)
+	s.mux.HandleFunc("GET /v1/reviews/{id}/comments", s.handleListComments)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/comments", s.handleCreateComment)
+	s.mux.HandleFunc("DELETE /v1/reviews/{id}/comments/{commentId}", s.handleDeleteComment)
+	s.mux.HandleFunc("GET /v1/reviews/{id}/edits", s.handleListEdits)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/edits", s.handleStartEdit)
+	s.mux.HandleFunc("GET /v1/reviews/{id}/edits/{jobId}", s.handleGetEdit)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/edits/{jobId}/cancel", s.handleCancelEdit)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/edits/{jobId}/revert", s.handleRevertEdit)
+
+	if s.cfg.AgentEdits != nil {
+		s.cfg.AgentEdits.SetEventHandler(func(kind, msg string) {
+			s.Publish(kind, msg)
+		})
+	}
 	return s
 }
 
@@ -380,13 +399,174 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "pushed", "output": out})
 }
 
+func (s *Server) handleListAgentBackends(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"defaultBackend": "agy",
+			"backends":       agentedit.ListBackends("agy", ""),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"defaultBackend": s.cfg.AgentEdits.DefaultBackend(),
+		"backends":       s.cfg.AgentEdits.Backends(),
+	})
+}
+
+func (s *Server) handleListComments(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	commitSHA := r.URL.Query().Get("commitSha")
+	comments, err := s.cfg.Reviews.ListComments(r.Context(), id, commitSHA)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	if comments == nil {
+		comments = []review.LineComment{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"comments": comments})
+}
+
+func (s *Server) handleCreateComment(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	var req review.CreateCommentInput
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	comment, err := s.cfg.Reviews.CreateComment(r.Context(), id, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	s.Publish("comment_created", id+":"+comment.ID)
+	writeJSON(w, http.StatusCreated, comment)
+}
+
+func (s *Server) handleDeleteComment(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	commentID := r.PathValue("commentId")
+	if err := s.cfg.Reviews.DeleteComment(r.Context(), id, commentID); err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	s.Publish("comment_deleted", id+":"+commentID)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": commentID})
+}
+
+func (s *Server) handleListEdits(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"jobs": []any{}})
+		return
+	}
+	id := r.PathValue("id")
+	jobs, err := s.cfg.AgentEdits.ListJobs(r.Context(), id)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	if jobs == nil {
+		jobs = []agentedit.Job{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+}
+
+func (s *Server) handleStartEdit(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	var req agentedit.StartEditRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	job, err := s.cfg.AgentEdits.StartEdit(r.Context(), id, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *Server) handleGetEdit(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	jobID := r.PathValue("jobId")
+	job, err := s.cfg.AgentEdits.GetJob(r.Context(), id, jobID)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleCancelEdit(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	jobID := r.PathValue("jobId")
+	job, err := s.cfg.AgentEdits.CancelJob(r.Context(), id, jobID)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleRevertEdit(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	jobID := r.PathValue("jobId")
+	job, err := s.cfg.AgentEdits.RevertJob(r.Context(), id, jobID)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
 func writeReviewError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, review.ErrReviewNotFound):
+	case errors.Is(err, review.ErrReviewNotFound),
+		errors.Is(err, review.ErrCommentNotFound),
+		errors.Is(err, agentedit.ErrJobNotFound):
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, review.ErrSensitiveRefused), errors.Is(err, outbound.ErrPushHostDenied):
 		http.Error(w, err.Error(), http.StatusForbidden)
-	case errors.Is(err, review.ErrHeadMoved), errors.Is(err, review.ErrCommitNotInBranch), errors.Is(err, review.ErrNotAllApproved):
+	case errors.Is(err, review.ErrHeadMoved),
+		errors.Is(err, review.ErrCommitNotInBranch),
+		errors.Is(err, review.ErrNotAllApproved),
+		errors.Is(err, review.ErrCommentRunning),
+		errors.Is(err, agentedit.ErrEditInProgress),
+		errors.Is(err, agentedit.ErrWorktreeDirty),
+		errors.Is(err, agentedit.ErrNotRevertible),
+		errors.Is(err, agentedit.ErrNotCancellable),
+		errors.Is(err, agentedit.ErrMergeCommitTarget),
+		errors.Is(err, agentedit.ErrMergeCommitInRange),
+		errors.Is(err, agentedit.ErrDetachedHead),
+		errors.Is(err, agentedit.ErrRebaseConflict):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		http.Error(w, err.Error(), http.StatusBadRequest)

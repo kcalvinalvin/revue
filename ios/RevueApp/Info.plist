@@ -24,6 +24,10 @@
     <false/>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Revue uses the microphone to dictate line comments and code edit instructions for your coding agent.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Revue transcribes your spoken review comments into text so your coding agent can edit the selected commit.</string>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>

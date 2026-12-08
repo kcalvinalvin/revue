@@ -147,4 +147,151 @@ final class RevueAPIClient: Sendable {
         let resp = try await decode(PushResp.self, from: req)
         return resp.output ?? resp.status
     }
+
+    // MARK: - Line Comments & Live Agent Commit Editing
+
+    func listAgentBackends() async throws -> AgentBackendsResponse {
+        let req = URLRequest(url: try makeURL("/v1/agent/backends"), timeoutInterval: 10)
+        return try await decode(AgentBackendsResponse.self, from: req)
+    }
+
+    func listComments(reviewId: String, commitSha: String? = nil) async throws -> [LineComment] {
+        var query: [URLQueryItem] = []
+        if let commitSha, !commitSha.isEmpty {
+            query.append(URLQueryItem(name: "commitSha", value: commitSha))
+        }
+        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/comments", query: query), timeoutInterval: 15)
+        let resp = try await decode(LineCommentsResponse.self, from: req)
+        return resp.comments
+    }
+
+    func createComment(
+        reviewId: String,
+        anchor: LineCommentAnchor,
+        body: String
+    ) async throws -> LineComment {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/comments"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct CreateCommentBody: Encodable {
+            let commitSha: String
+            let filePath: String
+            let line: Int
+            let oldLine: Int?
+            let newLine: Int?
+            let side: String
+            let lineText: String?
+            let tokenText: String?
+            let body: String
+        }
+        req.httpBody = try JSONEncoder().encode(CreateCommentBody(
+            commitSha: anchor.commitSha,
+            filePath: anchor.filePath,
+            line: anchor.line,
+            oldLine: anchor.oldLine,
+            newLine: anchor.newLine,
+            side: anchor.side,
+            lineText: anchor.lineText,
+            tokenText: anchor.tokenText,
+            body: body
+        ))
+        return try await decode(LineComment.self, from: req)
+    }
+
+    func deleteComment(reviewId: String, commentId: String) async throws {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/comments/\(commentId)"), timeoutInterval: 15)
+        req.httpMethod = "DELETE"
+        let (data, response) = try await URLSession.shared.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw RevueAPIError(message: "Delete comment failed (HTTP \(http.statusCode)): \(msg)")
+        }
+    }
+
+    func listEditJobs(reviewId: String) async throws -> [AgentEditJob] {
+        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/edits"), timeoutInterval: 15)
+        let resp = try await decode(AgentEditJobsResponse.self, from: req)
+        return resp.jobs
+    }
+
+    func startInlineEdit(
+        reviewId: String,
+        expectedHeadSha: String,
+        backend: String?,
+        anchor: LineCommentAnchor,
+        instruction: String
+    ) async throws -> AgentEditJob {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/edits"), timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct InlineEditBody: Encodable {
+            let commitSha: String
+            let expectedHeadSha: String
+            let backend: String?
+            let filePath: String
+            let line: Int
+            let oldLine: Int?
+            let newLine: Int?
+            let side: String
+            let lineText: String?
+            let tokenText: String?
+            let instruction: String
+        }
+        req.httpBody = try JSONEncoder().encode(InlineEditBody(
+            commitSha: anchor.commitSha,
+            expectedHeadSha: expectedHeadSha,
+            backend: backend,
+            filePath: anchor.filePath,
+            line: anchor.line,
+            oldLine: anchor.oldLine,
+            newLine: anchor.newLine,
+            side: anchor.side,
+            lineText: anchor.lineText,
+            tokenText: anchor.tokenText,
+            instruction: instruction
+        ))
+        return try await decode(AgentEditJob.self, from: req)
+    }
+
+    func startBatchEdit(
+        reviewId: String,
+        commitSha: String,
+        expectedHeadSha: String,
+        backend: String?,
+        commentIds: [String]
+    ) async throws -> AgentEditJob {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/edits"), timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct BatchEditBody: Encodable {
+            let commitSha: String
+            let expectedHeadSha: String
+            let backend: String?
+            let commentIds: [String]
+        }
+        req.httpBody = try JSONEncoder().encode(BatchEditBody(
+            commitSha: commitSha,
+            expectedHeadSha: expectedHeadSha,
+            backend: backend,
+            commentIds: commentIds
+        ))
+        return try await decode(AgentEditJob.self, from: req)
+    }
+
+    func getEditJob(reviewId: String, jobId: String) async throws -> AgentEditJob {
+        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/edits/\(jobId)"), timeoutInterval: 15)
+        return try await decode(AgentEditJob.self, from: req)
+    }
+
+    func cancelEditJob(reviewId: String, jobId: String) async throws -> AgentEditJob {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/edits/\(jobId)/cancel"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        return try await decode(AgentEditJob.self, from: req)
+    }
+
+    func revertEditJob(reviewId: String, jobId: String) async throws -> AgentEditJob {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/edits/\(jobId)/revert"), timeoutInterval: 30)
+        req.httpMethod = "POST"
+        return try await decode(AgentEditJob.self, from: req)
+    }
 }

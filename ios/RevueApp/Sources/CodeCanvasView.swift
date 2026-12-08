@@ -66,6 +66,7 @@ private final class CodeRowLayer: CALayer {
     var palette: ThemePalette = .molokai
     var pickedTokenID: String?
     var siblingTokenText: String?
+    var hasCommentMarker: Bool = false
     var isStickyOverlay: Bool = false
 
     override init() {
@@ -120,6 +121,17 @@ private final class CodeRowLayer: CALayer {
         // Gutter background separator
         ctx.setFillColor(palette.chromeBackground.withAlphaComponent(0.35).cgColor)
         ctx.fill(CGRect(x: 0, y: 0, width: gutterWidth, height: bounds.height))
+
+        // Crisp left-edge gutter bar marking lines with active comments or running edits
+        if hasCommentMarker {
+            let barH = max(8.0, bounds.height * 0.68)
+            let barY = (bounds.height - barH) * 0.5
+            let barRect = CGRect(x: 2.0, y: barY, width: 3.5, height: barH)
+            let barPath = CGPath(roundedRect: barRect, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
+            ctx.addPath(barPath)
+            ctx.setFillColor(palette.pickHighlightStroke.cgColor)
+            ctx.fillPath()
+        }
 
         // Subtle bottom divider on file headers (stronger on sticky pinned headers)
         if case .fileHeader = row.kind {
@@ -358,6 +370,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     private var gutterWidth: CGFloat = 44
     private var pickedTokenID: String?
     private var siblingTokenText: String?
+    private var commentedRows: Set<Int> = []
 
     private var activeLayers: [Int: CodeRowLayer] = [:]
     private var recyclePool: [CodeRowLayer] = []
@@ -451,6 +464,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         gutterWidth: CGFloat,
         readingLineY: CGFloat,
         pickedToken: RenderToken?,
+        commentedRows: Set<Int> = [],
         stickyHeadersEnabled: Bool = true,
         targetScrollOffsetY: CGFloat? = nil
     ) {
@@ -492,9 +506,11 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
 
         let newPickedID = pickedToken?.id
         let newSiblingText = (pickedToken?.answerable == true) ? pickedToken?.text : nil
+        let commentsChanged = (commentedRows != self.commentedRows)
         let highlightChanged = (newPickedID != pickedTokenID) || (newSiblingText != siblingTokenText)
         self.pickedTokenID = newPickedID
         self.siblingTokenText = newSiblingText
+        self.commentedRows = commentedRows
 
         let totalHeight = CGFloat(map.totalHeightPt)
         contentSize = CGSize(width: bounds.width, height: max(bounds.height, totalHeight + 160))
@@ -522,10 +538,11 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             || prevGutterWidth != gutterWidth {
             clearAllRowLayers()
             stickyHeaderLayer.row = nil
-        } else if highlightChanged {
-            for (_, layer) in activeLayers {
+        } else if highlightChanged || commentsChanged {
+            for (rowIdx, layer) in activeLayers {
                 layer.pickedTokenID = pickedTokenID
                 layer.siblingTokenText = siblingTokenText
+                layer.hasCommentMarker = commentedRows.contains(rowIdx)
                 layer.setNeedsDisplay()
             }
         }
@@ -614,7 +631,8 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             let row = map.rows[idx]
             let frame = CGRect(x: 0, y: CGFloat(map.rowTopY(idx)), width: bounds.width, height: CGFloat(row.heightPt))
             if let existing = activeLayers[idx] {
-                if existing.frame != frame || existing.row != row {
+                let wantComment = commentedRows.contains(idx)
+                if existing.frame != frame || existing.row != row || existing.hasCommentMarker != wantComment {
                     existing.contentsScale = scale
                     existing.frame = frame
                     existing.row = row
@@ -625,6 +643,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
                     existing.palette = palette
                     existing.pickedTokenID = pickedTokenID
                     existing.siblingTokenText = siblingTokenText
+                    existing.hasCommentMarker = wantComment
                     existing.setNeedsDisplay()
                 }
                 continue
@@ -640,6 +659,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             layer.palette = palette
             layer.pickedTokenID = pickedTokenID
             layer.siblingTokenText = siblingTokenText
+            layer.hasCommentMarker = commentedRows.contains(idx)
             layer.isStickyOverlay = false
             rowsContainer.layer.addSublayer(layer)
             layer.setNeedsDisplay()

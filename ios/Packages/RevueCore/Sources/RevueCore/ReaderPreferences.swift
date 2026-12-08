@@ -12,17 +12,24 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
     /// When true, text size adjustments (including pinch-to-zoom) automatically save as the new default.
     public var autoSaveFontSize: Bool
 
+    /// Optional preferred coding agent backend (`agy`, `claude`, `codex`, `opencode`), or `nil` for server default.
+    public var preferredAgentBackend: String?
+
     public init(
         defaultFontSizePt: Int? = nil,
-        autoSaveFontSize: Bool = true
+        autoSaveFontSize: Bool = true,
+        preferredAgentBackend: String? = nil
     ) {
         self.defaultFontSizePt = defaultFontSizePt.map { Self.clampFontSize($0) }
         self.autoSaveFontSize = autoSaveFontSize
+        let trimmed = preferredAgentBackend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.preferredAgentBackend = (trimmed?.isEmpty == false) ? trimmed : nil
     }
 
     public static let `default` = ReaderPreferences(
         defaultFontSizePt: nil,
-        autoSaveFontSize: true
+        autoSaveFontSize: true,
+        preferredAgentBackend: nil
     )
 
     public static func clampFontSize(

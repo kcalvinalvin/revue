@@ -5,6 +5,7 @@ import RevueCore
 enum ReaderPreferencesStore {
     static let defaultFontSizeKey = "revue.defaultFontSizePt"
     static let autoSaveFontSizeKey = "revue.autoSaveFontSize"
+    static let preferredAgentBackendKey = "revue.preferredAgentBackend"
 
     static func load(from defaults: UserDefaults = .standard) -> ReaderPreferences {
         let savedSize: Int?
@@ -21,9 +22,12 @@ enum ReaderPreferencesStore {
             autoSave = true
         }
 
+        let backend = defaults.string(forKey: preferredAgentBackendKey)
+
         return ReaderPreferences(
             defaultFontSizePt: savedSize,
-            autoSaveFontSize: autoSave
+            autoSaveFontSize: autoSave,
+            preferredAgentBackend: backend
         )
     }
 
@@ -34,5 +38,10 @@ enum ReaderPreferencesStore {
             defaults.removeObject(forKey: defaultFontSizeKey)
         }
         defaults.set(preferences.autoSaveFontSize, forKey: autoSaveFontSizeKey)
+        if let backend = preferences.preferredAgentBackend, !backend.isEmpty {
+            defaults.set(backend, forKey: preferredAgentBackendKey)
+        } else {
+            defaults.removeObject(forKey: preferredAgentBackendKey)
+        }
     }
 }

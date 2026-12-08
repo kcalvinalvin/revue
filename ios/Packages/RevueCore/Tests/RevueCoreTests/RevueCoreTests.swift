@@ -1284,6 +1284,125 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertNil(openMap.stickyFileHeader(forScrollY: openMap.rowTopY(commit2RowIdx) + 5))
     }
 
+    func testAgentEditModelsDecodeNullFieldsAndAnchorExtraction() throws {
+        let jobJSON = """
+        {
+          "id": "edit_abc123",
+          "reviewId": "rev_1",
+          "repoPath": "/repo",
+          "branch": "feat/x",
+          "backend": "agy",
+          "targetSha": "11111111112222222222",
+          "targetShortSha": "1111111111",
+          "targetSubject": "feat: verify block",
+          "oldHeadSha": "33333333334444444444",
+          "status": "running",
+          "progress": null,
+          "commentIds": null,
+          "comments": null,
+          "revertible": false,
+          "createdAt": "2026-12-08T00:00:00Z",
+          "updatedAt": "2026-12-08T00:00:01Z"
+        }
+        """
+        let job = try JSONDecoder().decode(AgentEditJob.self, from: Data(jobJSON.utf8))
+        XCTAssertEqual(job.backend, "agy")
+        XCTAssertTrue(job.isRunning)
+        XCTAssertEqual(job.progress, [])
+        XCTAssertEqual(job.comments, [])
+
+        let lines = [
+            DiffLine(kind: "context", oldNo: 10, newNo: 10, text: "func VerifyHeader(h *BlockHeader) error {", spans: [
+                SyntaxSpan(start: 5, end: 17, kind: "func", answerable: true),
+                SyntaxSpan(start: 21, end: 32, kind: "type", answerable: true),
+            ]),
+            DiffLine(kind: "del", oldNo: 11, newNo: nil, text: "\tif h.Nonce == 0 { return errOld }", spans: nil),
+            DiffLine(kind: "add", oldNo: nil, newNo: 11, text: "\tif h.Timestamp.After(maxAllowedTime) { return ErrTimeTooNew }", spans: [
+                SyntaxSpan(start: 6, end: 15, kind: "ident", answerable: true),
+                SyntaxSpan(start: 22, end: 36, kind: "ident", answerable: true),
+                SyntaxSpan(start: 47, end: 60, kind: "ident", answerable: true),
+            ]),
+        ]
+        let commit = Commit(
+            sha: "abcdef0123456789",
+            shortSha: "abcdef0123",
+            subject: "check header timestamp",
+            body: "",
+            author: "calvin",
+            authoredAt: "2026-12-08",
+            files: [DiffFile(
+                path: "blockchain/validate.go",
+                oldPath: nil,
+                change: "modified",
+                language: "go",
+                notes: nil,
+                added: 1,
+                deleted: 1,
+                hunks: [DiffHunk(oldStart: 10, oldCount: 2, newStart: 10, newCount: 2, section: "VerifyHeader", lines: lines)]
+            )]
+        )
+        let map = DisplayMap.build(commit: commit, metrics: GridMetrics(codeWidthPt: 640, fontSizePt: 15, tabWidth: 4))
+
+        let addRow = try XCTUnwrap(map.rows.first(where: {
+            if case .code(_, _, _, "add") = $0.kind { return true }
+            return false
+        }))
+        let addAnchor = try XCTUnwrap(LineCommentAnchor.fromDiffRow(rowIndex: addRow.index, tokenText: "maxAllowedTime", in: map, commit: commit))
+        XCTAssertEqual(addAnchor.filePath, "blockchain/validate.go")
+        XCTAssertEqual(addAnchor.line, 11)
+        XCTAssertEqual(addAnchor.side, "new")
+        XCTAssertEqual(addAnchor.tokenText, "maxAllowedTime")
+        XCTAssertEqual(addAnchor.contextLines.count, 3)
+        XCTAssertTrue(addAnchor.contextualIdentifiers.contains("maxAllowedTime"))
+        XCTAssertTrue(addAnchor.contextualIdentifiers.contains("VerifyHeader"))
+        XCTAssertTrue(addAnchor.contextualIdentifiers.contains("validate.go"))
+
+        let delRow = try XCTUnwrap(map.rows.first(where: {
+            if case .code(_, _, _, "del") = $0.kind { return true }
+            return false
+        }))
+        let delAnchor = try XCTUnwrap(LineCommentAnchor.fromDiffRow(rowIndex: delRow.index, in: map, commit: commit))
+        XCTAssertEqual(delAnchor.side, "old")
+        XCTAssertEqual(delAnchor.oldLine, 11)
+        XCTAssertNil(delAnchor.newLine)
+
+        let openComment = LineComment(
+            id: "cmt_1",
+            reviewId: "rev_1",
+            commitSha: commit.sha,
+            commitKey: "k1",
+            filePath: "blockchain/validate.go",
+            line: 11,
+            oldLine: nil,
+            newLine: 11,
+            side: "new",
+            lineText: addAnchor.lineText,
+            tokenText: "maxAllowedTime",
+            body: "Use adjustedTime instead",
+            status: "open",
+            createdAt: "2026-12-08T00:00:00Z",
+            updatedAt: "2026-12-08T00:00:00Z"
+        )
+        let appliedComment = LineComment(
+            id: "cmt_2",
+            reviewId: "rev_1",
+            commitSha: commit.sha,
+            commitKey: "k1",
+            filePath: "blockchain/validate.go",
+            line: 10,
+            oldLine: 10,
+            newLine: 10,
+            side: "context",
+            body: "Already applied",
+            status: "applied",
+            createdAt: "2026-12-08T00:00:00Z",
+            updatedAt: "2026-12-08T00:00:00Z"
+        )
+        let marked = map.commentedRowIndices(for: [openComment, appliedComment], in: commit)
+        XCTAssertTrue(marked.contains(addRow.index))
+        XCTAssertFalse(marked.contains(where: { map.rows[$0].newNo == 10 }))
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -1307,5 +1426,6 @@ final class RevueCoreTests: XCTestCase {
         ("testCollapseAllExpandAllAndPerScopePersistence", testCollapseAllExpandAllAndPerScopePersistence),
         ("testStickyFileHeaderLayoutAndScrollAnchoringOnCollapse", testStickyFileHeaderLayoutAndScrollAnchoringOnCollapse),
         ("testRangeDiffPerFileCollapseAndStickyHeader", testRangeDiffPerFileCollapseAndStickyHeader),
+        ("testAgentEditModelsDecodeNullFieldsAndAnchorExtraction", testAgentEditModelsDecodeNullFieldsAndAnchorExtraction),
     ]
 }
