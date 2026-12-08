@@ -1,7 +1,9 @@
 import XCTest
 
-/// Experiment A1 XCUITest: opens the bundled btcd fixture from the Inbox, verifies left-hand rail
-/// and Core Text CodeCanvasView, taps a code token, steps Next/Back, and attaches a screenshot.
+/// XCUITest verifying the redesigned full-width iPadOS reader:
+/// opens the bundled btcd fixture, confirms no permanent side rail by default,
+/// verifies top bar + docked bottom toolbar, taps a code token to inspect the
+/// self-contained Peek card, opens the slide-over Navigator drawer, and steps commits.
 final class RevueUITests: XCTestCase {
     @MainActor
     func testStage1TapAndScreenshot() throws {
@@ -15,10 +17,13 @@ final class RevueUITests: XCTestCase {
         let canvas = app.scrollViews["revue.codeCanvas"]
         XCTAssertTrue(canvas.waitForExistence(timeout: 5), "CodeCanvasView should appear")
 
-        let nextButton = app.buttons["revue.rail.next"]
-        let backButton = app.buttons["revue.rail.back"]
-        XCTAssertTrue(nextButton.exists, "Left-hand rail Next button should exist")
-        XCTAssertTrue(backButton.exists, "Left-hand rail Back button should exist")
+        let navButton = app.buttons["revue.topBar.navigator"]
+        let nextCommitButton = app.buttons["revue.toolbar.nextCommit"]
+        let filesButton = app.buttons["revue.toolbar.files"]
+        XCTAssertTrue(navButton.exists, "Top-bar Navigator button should exist")
+        XCTAssertTrue(nextCommitButton.exists, "Bottom toolbar next commit button should exist")
+        XCTAssertTrue(filesButton.exists, "Bottom toolbar Files button should exist")
+        XCTAssertFalse(app.buttons["revue.rail.next"].exists, "Legacy permanent side rail should be hidden by default")
 
         let codeTap = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.35))
         codeTap.tap()
@@ -29,7 +34,16 @@ final class RevueUITests: XCTestCase {
         attachment.lifetime = .keepAlways
         add(attachment)
 
-        nextButton.tap()
-        backButton.tap()
+        let closePeek = app.buttons["revue.peek.close"]
+        if closePeek.waitForExistence(timeout: 2) {
+            closePeek.tap()
+        }
+
+        navButton.tap()
+        let closeNav = app.buttons["revue.navigator.close"]
+        XCTAssertTrue(closeNav.waitForExistence(timeout: 3), "Slide-over Navigator drawer should open")
+        closeNav.tap()
+
+        nextCommitButton.tap()
     }
 }

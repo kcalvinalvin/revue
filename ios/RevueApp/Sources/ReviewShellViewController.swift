@@ -57,14 +57,14 @@ private struct ActiveComparison: Sendable {
     }
 }
 
-/// Full-screen Stage 2 native iPadOS reader:
-/// - Recycled opaque Core Text CodeCanvasView
-/// - Left-hand thumb rail default (Home, Prev, Back, Next, rest pad, Map)
-/// - Live LSP Peek (hover + definition snippet), `Go` dive stack, `Refs` stepping, Whole-file toggle
-/// - Dedicated code-free Yes/No tap decision card + Two-tap Push Confirm
-/// - Deferred system edge gestures + auto-hidden home indicator (A17)
+/// Full-screen native iPadOS code review reader:
+/// - Recycled opaque Core Text CodeCanvasView spanning full width by default
+/// - Unified top bar + slide-over Commits & Files Navigator drawer + contextual Dive/Compare sub-bar
+/// - Stable 3-zone docked bottom toolbar (Commit stepper, Files/Whole/Compare, Edits + optional Yes/No)
+/// - Self-contained LSP Peek card with embedded action bar + live agent commit editing
+/// - Optional one-handed thumb paging rail & reading guide line toggled in `Aa` Display settings
 @MainActor
-final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
+final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIGestureRecognizerDelegate {
     private let target: SelectedReviewTarget
     private let api: RevueAPIClient
     private let onDismissToInbox: (() -> Void)?
@@ -112,28 +112,76 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     // Chrome containers
     private let topBar = UIView()
+    private let topBarDivider = UIView()
     private let inboxButton = UIButton(type: .system)
+    private let navigatorButton = UIButton(type: .system)
+    private let commitTitleControl = UIControl()
+    private let commitStatusDot = UIView()
     private let scopeLabel = UILabel()
+    private let commitTitleChevron = UIImageView()
     private let textSizeButton = UIButton(type: .system)
-    private let diagButton = UIButton(type: .system)
 
+    // Contextual sub-bar (visible only in Dive / Whole-File or Compare Mode)
+    private let contextSubBar = UIView()
+    private let contextSubBarDivider = UIView()
+    private let diveBackButton = UIButton(type: .system)
+    private let diveDiffButton = UIButton(type: .system)
+    private let divePathLabel = UILabel()
+    private let compareModeControl = UISegmentedControl()
+    private let compareTargetButton = UIButton(type: .system)
+    private let compareDoneButton = UIButton(type: .system)
+    private var compareModeHasRange = false
+
+    // Optional one-handed thumb paging rail (hidden by default; toggleable in Aa Display popover)
     private let railView = UIView()
+    private let railDivider = UIView()
     private let mapButton = UIButton(type: .system)
-    private let homeButton = UIButton(type: .system)
     private let prevButton = UIButton(type: .system)
     private let backButton = UIButton(type: .system)
     private let nextButton = UIButton(type: .system)
-    private let restPadView = UILabel()
 
     private let codeCanvas = CodeCanvasView()
 
+    // Draft B: Native docked 3-zone bottom toolbar (never morphs on Peek / Compare)
     private let stripView = UIView()
-    private let stripStack = UIStackView()
+    private let stripDivider = UIView()
+    private let commitStepperBox = UIView()
+    private let prevCommitToolbarBtn = UIButton(type: .system)
+    private let commitCounterToolbarBtn = UIButton(type: .system)
+    private let nextCommitToolbarBtn = UIButton(type: .system)
+    private let centerToolsStack = UIStackView()
+    private let filesToolbarBtn = UIButton(type: .system)
+    private let wholeFileToolbarBtn = UIButton(type: .system)
+    private let compareToolbarBtn = UIButton(type: .system)
+    private let rightToolsStack = UIStackView()
+    private let editsToolbarBtn = UIButton(type: .system)
+    private let rejectToolbarBtn = UIButton(type: .system)
+    private let approveToolbarBtn = UIButton(type: .system)
+    private let pushToolbarBtn = UIButton(type: .system)
 
+    // Self-contained Peek card (actions live directly in the card footer)
     private let peekPane = UIView()
     private let peekHeadButton = UIButton(type: .system)
+    private let peekCloseButton = UIButton(type: .system)
     private let peekSourceLabel = UILabel()
     private let peekBodyText = UITextView()
+    private let peekActionDivider = UIView()
+    private let peekActionScroll = UIScrollView()
+    private let peekActionStack = UIStackView()
+
+    // Slide-over Navigator drawer (Commits + Files)
+    private let navigatorBackdrop = UIView()
+    private let navigatorContainer = UIView()
+    private var navigatorHostVC: UIHostingController<ReviewNavigatorView>?
+    private var isNavigatorOpen = false
+    private var navigatorActiveTab: NavigatorTab = .commits
+    private var leftEdgePanGesture: UIScreenEdgePanGestureRecognizer?
+
+    // Transient Undo toast above bottom toolbar
+    private let undoToastView = UIView()
+    private let undoToastLabel = UILabel()
+    private let undoToastButton = UIButton(type: .system)
+    private var undoToastTask: Task<Void, Never>?
 
     private let decisionCard = UIView()
     private let decisionTitleLabel = UILabel()
@@ -147,6 +195,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     private let pushStartButton = UIButton(type: .system)
     private let pushConfirmButton = UIButton(type: .system)
     private let pushStatusLabel = UILabel()
+    private let pushBackToCodeButton = UIButton(type: .system)
 
     private let loadingOverlay = UIActivityIndicatorView(style: .large)
 
@@ -174,7 +223,18 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         self.preferences = loadedPreferences
         self.tunables = initialTunables
         self.state = ReviewState(commitCount: 1, tunables: initialTunables)
-        self.layoutMetrics = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: initialTunables)
+        self.layoutMetrics = LayoutMetrics.compute(
+            sceneWidth: 756,
+            sceneHeight: 1158,
+            tunables: initialTunables,
+            safeAreaTop: 24,
+            safeAreaBottom: 20,
+            topBarHeight: 46,
+            subBarHeight: 0,
+            bottomBarHeight: 52,
+            showRail: loadedPreferences.showThumbRail,
+            fullWidthBars: true
+        )
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -187,13 +247,64 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         self.preferences = loadedPreferences
         self.tunables = initialTunables
         self.state = ReviewState(commitCount: 1, tunables: initialTunables)
-        self.layoutMetrics = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: initialTunables)
+        self.layoutMetrics = LayoutMetrics.compute(
+            sceneWidth: 756,
+            sceneHeight: 1158,
+            tunables: initialTunables,
+            safeAreaTop: 24,
+            safeAreaBottom: 20,
+            topBarHeight: 46,
+            subBarHeight: 0,
+            bottomBarHeight: 52,
+            showRail: loadedPreferences.showThumbRail,
+            fullWidthBars: true
+        )
         super.init(nibName: nil, bundle: nil)
     }
 
     // MARK: - iPadOS 27 System Edge Gesture Deferral (A17)
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
+
+    private func expectedSubBarHeight() -> Double {
+        (!diveStack.isEmpty || activeComparison != nil) ? 40.0 : 0.0
+    }
+
+    private func computeCurrentLayoutMetrics(width: Double, height: Double) -> LayoutMetrics {
+        let topSafe = max(20.0, Double(view.safeAreaInsets.top))
+        let bottomSafe = Double(view.safeAreaInsets.bottom)
+        return LayoutMetrics.compute(
+            sceneWidth: width,
+            sceneHeight: height,
+            tunables: tunables,
+            safeAreaTop: topSafe,
+            safeAreaBottom: bottomSafe,
+            topBarHeight: 46.0,
+            subBarHeight: expectedSubBarHeight(),
+            bottomBarHeight: 52.0,
+            showRail: preferences.showThumbRail,
+            fullWidthBars: true
+        )
+    }
+
+    private func syncLayoutMetricsIfNeeded() {
+        let w = Double(view.bounds.width)
+        let h = Double(view.bounds.height)
+        guard w > 100 && h > 100 else { return }
+        let updated = computeCurrentLayoutMetrics(width: w, height: h)
+        if updated != layoutMetrics {
+            let widthChanged = abs(updated.codeRect.width - layoutMetrics.codeRect.width) > 0.5
+            layoutMetrics = updated
+            applyLayoutFrames()
+            if widthChanged {
+                if state.pane != .closed {
+                    state.pane = .closed
+                    triggerLivePeekIfNeeded()
+                }
+                rebuildDisplayMap()
+            }
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -211,13 +322,18 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         }
     }
 
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        view.setNeedsLayout()
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let w = Double(view.bounds.width)
         let h = Double(view.bounds.height)
         guard w > 100 && h > 100 else { return }
 
-        let newLayout = LayoutMetrics.compute(sceneWidth: w, sceneHeight: h, tunables: tunables)
+        let newLayout = computeCurrentLayoutMetrics(width: w, height: h)
         let widthChanged = abs(newLayout.codeRect.width - layoutMetrics.codeRect.width) > 0.5
         layoutMetrics = newLayout
 
@@ -234,7 +350,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     private func loadLiveReview(id: String) async {
         defer { loadingOverlay.stopAnimating() }
-        // Also pull live tunables if reachable, preserving saved local text size preferences
+        // Also pull live tunables if reachable, preserving saved local preferences
         if let remoteTunables = try? await api.fetchTunables() {
             serverTunables = remoteTunables
             preferences = ReaderPreferencesStore.load()
@@ -242,7 +358,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             let w = Double(view.bounds.width)
             let h = Double(view.bounds.height)
             if w > 100 && h > 100 {
-                layoutMetrics = LayoutMetrics.compute(sceneWidth: w, sceneHeight: h, tunables: tunables)
+                layoutMetrics = computeCurrentLayoutMetrics(width: w, height: h)
                 applyLayoutFrames()
             }
             applyThemeToChrome()
@@ -303,87 +419,241 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     private func buildUI() {
         let pal = ThemePalette.forName(tunables.theme)
+        overrideUserInterfaceStyle = (tunables.theme.lowercased() == "light") ? .light : .dark
         view.backgroundColor = pal.background
 
-        // Top bar (Inbox + scope row + Stage 1 Lab)
+        // MARK: Top Bar
         topBar.backgroundColor = pal.chromeBackground
-        inboxButton.setTitle("Inbox", for: .normal)
-        inboxButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        topBarDivider.backgroundColor = pal.border.withAlphaComponent(0.55)
+        topBar.addSubview(topBarDivider)
+
+        var inboxCfg = UIButton.Configuration.plain()
+        inboxCfg.title = "Inbox"
+        inboxCfg.image = UIImage(systemName: "chevron.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+        inboxCfg.imagePadding = 3
+        inboxCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 6)
+        inboxCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+            return out
+        }
+        inboxButton.configuration = inboxCfg
+        inboxButton.updateConfiguration()
         inboxButton.tintColor = pal.typeColor
         inboxButton.accessibilityIdentifier = "revue.inboxButton"
         inboxButton.addTarget(self, action: #selector(tapInbox), for: .touchUpInside)
         topBar.addSubview(inboxButton)
 
+        configureTopIconButton(
+            navigatorButton,
+            symbolName: "sidebar.left",
+            id: "revue.topBar.navigator",
+            action: #selector(tapToggleNavigator)
+        )
+        navigatorButton.accessibilityLabel = "Commits and Files"
+        topBar.addSubview(navigatorButton)
+
+        commitTitleControl.backgroundColor = pal.railButtonBackground.withAlphaComponent(0.85)
+        commitTitleControl.layer.cornerRadius = 9
+        commitTitleControl.layer.borderWidth = 1
+        commitTitleControl.layer.borderColor = pal.border.withAlphaComponent(0.5).cgColor
+        commitTitleControl.accessibilityIdentifier = "revue.topBar.commitPill"
+        commitTitleControl.addTarget(self, action: #selector(tapCommitTitlePill), for: .touchUpInside)
+        topBar.addSubview(commitTitleControl)
+
+        commitStatusDot.layer.cornerRadius = 3.5
+        commitStatusDot.isHidden = true
+        commitStatusDot.isUserInteractionEnabled = false
+        commitTitleControl.addSubview(commitStatusDot)
+
         scopeLabel.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .medium)
         scopeLabel.textColor = pal.textPrimary
-        scopeLabel.lineBreakMode = .byTruncatingMiddle
+        scopeLabel.lineBreakMode = .byTruncatingTail
+        scopeLabel.isUserInteractionEnabled = false
         scopeLabel.accessibilityIdentifier = "revue.scopeLabel"
-        topBar.addSubview(scopeLabel)
+        commitTitleControl.addSubview(scopeLabel)
 
-        textSizeButton.setTitle("\(state.fontSizePt)pt", for: .normal)
-        textSizeButton.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
-        textSizeButton.tintColor = pal.textMuted
+        commitTitleChevron.image = UIImage(systemName: "chevron.down", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
+        commitTitleChevron.tintColor = pal.textMuted
+        commitTitleChevron.contentMode = .scaleAspectFit
+        commitTitleChevron.isUserInteractionEnabled = false
+        commitTitleControl.addSubview(commitTitleChevron)
+
+        textSizeButton.setTitle("Aa", for: .normal)
+        textSizeButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        textSizeButton.setTitleColor(pal.textPrimary, for: .normal)
+        textSizeButton.backgroundColor = pal.railButtonBackground
+        textSizeButton.layer.cornerRadius = 8
         textSizeButton.accessibilityIdentifier = "revue.textSizeButton"
+        textSizeButton.accessibilityLabel = "Display Settings"
         textSizeButton.addTarget(self, action: #selector(openTextSizePopover), for: .touchUpInside)
         topBar.addSubview(textSizeButton)
-
-        diagButton.setTitle("Lab", for: .normal)
-        diagButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
-        diagButton.tintColor = pal.textMuted
-        diagButton.accessibilityIdentifier = "revue.stage1LabButton"
-        diagButton.addTarget(self, action: #selector(openStage1Lab), for: .touchUpInside)
-        topBar.addSubview(diagButton)
         view.addSubview(topBar)
 
-        // Code canvas
+        // MARK: Contextual Sub-Bar (Dive / Compare)
+        contextSubBar.isHidden = true
+        contextSubBar.accessibilityIdentifier = "revue.contextSubBar"
+        contextSubBarDivider.backgroundColor = pal.border.withAlphaComponent(0.55)
+        contextSubBar.addSubview(contextSubBarDivider)
+
+        configureSubBarPillButton(
+            diveBackButton,
+            title: "Back",
+            symbol: "chevron.left",
+            id: "revue.subbar.diveBack",
+            action: #selector(tapDiveBack)
+        )
+        contextSubBar.addSubview(diveBackButton)
+
+        configureSubBarPillButton(
+            diveDiffButton,
+            title: "Diff",
+            symbol: "arrow.uturn.backward",
+            id: "revue.subbar.diveDiff",
+            action: #selector(tapReturnToDiffFromDive)
+        )
+        contextSubBar.addSubview(diveDiffButton)
+
+        divePathLabel.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+        divePathLabel.textColor = pal.textPrimary
+        divePathLabel.lineBreakMode = .byTruncatingMiddle
+        contextSubBar.addSubview(divePathLabel)
+
+        compareModeControl.addTarget(self, action: #selector(compareModeSegmentChanged(_:)), for: .valueChanged)
+        compareModeControl.accessibilityIdentifier = "revue.subbar.compareMode"
+        contextSubBar.addSubview(compareModeControl)
+
+        configureSubBarPillButton(
+            compareTargetButton,
+            title: "Target",
+            symbol: "chevron.down",
+            id: "revue.subbar.compareTarget",
+            action: #selector(tapOpenComparePicker)
+        )
+        contextSubBar.addSubview(compareTargetButton)
+
+        configureSubBarPillButton(
+            compareDoneButton,
+            title: "Done",
+            symbol: nil,
+            id: "revue.subbar.compareDone",
+            action: #selector(tapExitCompare)
+        )
+        contextSubBar.addSubview(compareDoneButton)
+        view.addSubview(contextSubBar)
+
+        // MARK: Code Canvas
         codeCanvas.canvasDelegate = self
         view.addSubview(codeCanvas)
 
-        // Left-hand thumb rail (default)
+        // MARK: Optional One-Hand Thumb Rail (hidden by default)
         railView.backgroundColor = pal.chromeBackground
+        railView.isHidden = !preferences.showThumbRail
         railView.accessibilityIdentifier = "revue.rail"
+        railDivider.backgroundColor = pal.border.withAlphaComponent(0.5)
+        railView.addSubview(railDivider)
         view.addSubview(railView)
 
-        configureRailButton(mapButton, title: "Map", id: "revue.rail.map", action: #selector(tapMap(_:)))
-        configureRailButton(homeButton, title: "Home", id: "revue.rail.home", action: #selector(tapHome(_:)))
-        configureRailButton(prevButton, title: "Prev", id: "revue.rail.prev", action: #selector(tapPrev(_:)))
-        configureRailButton(backButton, title: "Back", id: "revue.rail.back", action: #selector(tapBack(_:)))
-        configureRailButton(nextButton, title: "Next", id: "revue.rail.next", action: #selector(tapNext(_:)))
+        configureRailButton(mapButton, title: "List", symbol: "sidebar.left", id: "revue.rail.map", action: #selector(tapMap(_:)))
+        configureRailButton(prevButton, title: "Up", symbol: "chevron.up", id: "revue.rail.prev", action: #selector(tapPrev(_:)))
+        configureRailButton(backButton, title: "Back", symbol: "arrow.uturn.left", id: "revue.rail.back", action: #selector(tapBack(_:)))
+        configureRailButton(nextButton, title: "Next", symbol: "chevron.down", id: "revue.rail.next", action: #selector(tapNext(_:)))
         nextButton.backgroundColor = pal.typeColor.withAlphaComponent(0.22)
 
-        restPadView.text = "rest"
-        restPadView.textAlignment = .center
-        restPadView.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        restPadView.textColor = pal.textMuted
-        restPadView.layer.cornerRadius = 10
-        restPadView.layer.borderWidth = 1
-        restPadView.layer.borderColor = pal.border.withAlphaComponent(0.5).cgColor
-        railView.addSubview(restPadView)
-
-        // Bottom verb strip
+        // MARK: Draft B Docked 3-Zone Bottom Toolbar
         stripView.backgroundColor = pal.chromeBackground
         stripView.accessibilityIdentifier = "revue.strip"
-        stripStack.axis = .horizontal
-        stripStack.spacing = 8
-        stripStack.distribution = .fillEqually
-        stripView.addSubview(stripStack)
+        stripDivider.backgroundColor = pal.border.withAlphaComponent(0.55)
+        stripView.addSubview(stripDivider)
+
+        // Left zone: Commit Stepper
+        commitStepperBox.backgroundColor = pal.railButtonBackground
+        commitStepperBox.layer.cornerRadius = 10
+        stripView.addSubview(commitStepperBox)
+
+        configureStepperChevron(
+            prevCommitToolbarBtn,
+            symbol: "chevron.left",
+            id: "revue.toolbar.prevCommit",
+            action: #selector(tapPrevCommit)
+        )
+        commitStepperBox.addSubview(prevCommitToolbarBtn)
+
+        commitCounterToolbarBtn.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .bold)
+        commitCounterToolbarBtn.setTitleColor(pal.typeColor, for: .normal)
+        commitCounterToolbarBtn.accessibilityIdentifier = "revue.toolbar.commitCounter"
+        commitCounterToolbarBtn.addTarget(self, action: #selector(tapOpenNavigatorCommits), for: .touchUpInside)
+        commitStepperBox.addSubview(commitCounterToolbarBtn)
+
+        configureStepperChevron(
+            nextCommitToolbarBtn,
+            symbol: "chevron.right",
+            id: "revue.toolbar.nextCommit",
+            action: #selector(tapNextCommit)
+        )
+        commitStepperBox.addSubview(nextCommitToolbarBtn)
+
+        // Center zone: Files, Whole File / Diff, Compare
+        centerToolsStack.axis = .horizontal
+        centerToolsStack.spacing = 6
+        centerToolsStack.alignment = .fill
+        centerToolsStack.distribution = .fill
+        stripView.addSubview(centerToolsStack)
+
+        configureToolbarChip(filesToolbarBtn, id: "revue.toolbar.files", action: #selector(tapOpenNavigatorFiles))
+        configureToolbarChip(wholeFileToolbarBtn, id: "revue.toolbar.wholeFile", action: #selector(tapToolbarWholeOrDiff))
+        configureToolbarChip(compareToolbarBtn, id: "revue.toolbar.compare", action: #selector(tapOpenComparePicker))
+        centerToolsStack.addArrangedSubview(filesToolbarBtn)
+        centerToolsStack.addArrangedSubview(wholeFileToolbarBtn)
+        centerToolsStack.addArrangedSubview(compareToolbarBtn)
+
+        // Right zone: Edits + Optional Approve / Reject / Push
+        rightToolsStack.axis = .horizontal
+        rightToolsStack.spacing = 6
+        rightToolsStack.alignment = .fill
+        rightToolsStack.distribution = .fill
+        stripView.addSubview(rightToolsStack)
+
+        configureToolbarChip(editsToolbarBtn, id: "revue.toolbar.edits", action: #selector(tapOpenAgentJobs))
+        configureToolbarChip(rejectToolbarBtn, id: "revue.toolbar.reject", action: #selector(tapToolbarReject))
+        configureToolbarChip(approveToolbarBtn, id: "revue.toolbar.approve", action: #selector(tapToolbarApprove))
+        configureToolbarChip(pushToolbarBtn, id: "revue.toolbar.push", action: #selector(tapToolbarPush))
+        rightToolsStack.addArrangedSubview(editsToolbarBtn)
+        rightToolsStack.addArrangedSubview(rejectToolbarBtn)
+        rightToolsStack.addArrangedSubview(approveToolbarBtn)
+        rightToolsStack.addArrangedSubview(pushToolbarBtn)
         view.addSubview(stripView)
 
-        // On-demand peek pane (header is tappable -> dives like `Go`, interaction.md §4)
+        // MARK: Self-Contained Peek Pane (with embedded footer action bar + close button)
         peekPane.backgroundColor = pal.paneBackground
-        peekPane.layer.cornerRadius = 10
-        peekPane.layer.borderWidth = 1.5
-        peekPane.layer.borderColor = pal.pickHighlightStroke.cgColor
+        peekPane.layer.cornerRadius = 14
+        peekPane.layer.borderWidth = 1.25
+        peekPane.layer.borderColor = pal.pickHighlightStroke.withAlphaComponent(0.85).cgColor
+        peekPane.layer.shadowColor = UIColor.black.cgColor
+        peekPane.layer.shadowOpacity = 0.35
+        peekPane.layer.shadowRadius = 16
+        peekPane.layer.shadowOffset = CGSize(width: 0, height: 6)
         peekPane.isHidden = true
         peekPane.accessibilityIdentifier = "revue.peekPane"
 
         peekHeadButton.contentHorizontalAlignment = .left
-        peekHeadButton.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 17, weight: .bold)
+        peekHeadButton.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 16, weight: .bold)
         peekHeadButton.setTitleColor(pal.textPrimary, for: .normal)
         peekHeadButton.titleLabel?.lineBreakMode = .byTruncatingTail
         peekHeadButton.accessibilityIdentifier = "revue.peekHead"
         peekHeadButton.addTarget(self, action: #selector(tapGoDive), for: .touchUpInside)
         peekPane.addSubview(peekHeadButton)
+
+        peekCloseButton.setImage(
+            UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)),
+            for: .normal
+        )
+        peekCloseButton.tintColor = pal.textMuted
+        peekCloseButton.backgroundColor = pal.railButtonBackground
+        peekCloseButton.layer.cornerRadius = 14
+        peekCloseButton.accessibilityIdentifier = "revue.peek.close"
+        peekCloseButton.addTarget(self, action: #selector(tapClosePeek), for: .touchUpInside)
+        peekPane.addSubview(peekCloseButton)
 
         peekSourceLabel.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         peekSourceLabel.textColor = pal.typeColor
@@ -398,7 +668,45 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         peekBodyText.textContainerInset = UIEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
         peekBodyText.textContainer.lineFragmentPadding = 0
         peekPane.addSubview(peekBodyText)
+
+        peekActionDivider.backgroundColor = pal.border.withAlphaComponent(0.55)
+        peekPane.addSubview(peekActionDivider)
+
+        peekActionScroll.showsHorizontalScrollIndicator = false
+        peekActionScroll.alwaysBounceHorizontal = false
+        peekActionScroll.backgroundColor = .clear
+        peekPane.addSubview(peekActionScroll)
+
+        peekActionStack.axis = .horizontal
+        peekActionStack.spacing = 8
+        peekActionStack.alignment = .center
+        peekActionStack.distribution = .fill
+        peekActionScroll.addSubview(peekActionStack)
         view.addSubview(peekPane)
+
+        // MARK: Transient Undo Toast
+        undoToastView.backgroundColor = pal.paneBackground
+        undoToastView.layer.cornerRadius = 12
+        undoToastView.layer.borderWidth = 1
+        undoToastView.layer.borderColor = pal.border.cgColor
+        undoToastView.layer.shadowColor = UIColor.black.cgColor
+        undoToastView.layer.shadowOpacity = 0.3
+        undoToastView.layer.shadowRadius = 10
+        undoToastView.layer.shadowOffset = CGSize(width: 0, height: 4)
+        undoToastView.isHidden = true
+        undoToastView.accessibilityIdentifier = "revue.undoToast"
+
+        undoToastLabel.font = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .semibold)
+        undoToastLabel.textColor = pal.textPrimary
+        undoToastView.addSubview(undoToastLabel)
+
+        undoToastButton.setTitle("Undo", for: .normal)
+        undoToastButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .bold)
+        undoToastButton.setTitleColor(pal.typeColor, for: .normal)
+        undoToastButton.accessibilityIdentifier = "revue.undoToast.button"
+        undoToastButton.addTarget(self, action: #selector(tapUndo), for: .touchUpInside)
+        undoToastView.addSubview(undoToastButton)
+        view.addSubview(undoToastView)
 
         buildDecisionCard(palette: pal)
         view.addSubview(decisionCard)
@@ -413,6 +721,31 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         buildAgentBanner(palette: pal)
         view.addSubview(agentBanner)
 
+        // MARK: Slide-Over Navigator Drawer Overlay
+        navigatorBackdrop.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        navigatorBackdrop.alpha = 0
+        navigatorBackdrop.isHidden = true
+        let backdropTap = UITapGestureRecognizer(target: self, action: #selector(tapNavigatorBackdrop))
+        navigatorBackdrop.addGestureRecognizer(backdropTap)
+        view.addSubview(navigatorBackdrop)
+
+        navigatorContainer.backgroundColor = pal.paneBackground
+        navigatorContainer.layer.shadowColor = UIColor.black.cgColor
+        navigatorContainer.layer.shadowOpacity = 0.42
+        navigatorContainer.layer.shadowRadius = 20
+        navigatorContainer.layer.shadowOffset = CGSize(width: 6, height: 0)
+        navigatorContainer.isHidden = true
+        let closeSwipe = UISwipeGestureRecognizer(target: self, action: #selector(swipeCloseNavigator))
+        closeSwipe.direction = .left
+        navigatorContainer.addGestureRecognizer(closeSwipe)
+        view.addSubview(navigatorContainer)
+
+        let edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleLeftEdgeSwipe(_:)))
+        edgePan.edges = .left
+        edgePan.delegate = self
+        view.addGestureRecognizer(edgePan)
+        leftEdgePanGesture = edgePan
+
         edgeAuditBanner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.92)
         edgeAuditBanner.textColor = .black
         edgeAuditBanner.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .bold)
@@ -421,13 +754,106 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         view.addSubview(edgeAuditBanner)
     }
 
-    private func configureRailButton(_ btn: UIButton, title: String, id: String, action: Selector) {
+    private func configureTopIconButton(_ btn: UIButton, symbolName: String, id: String, action: Selector) {
         let pal = ThemePalette.forName(tunables.theme)
-        btn.setTitle(title, for: .normal)
-        btn.setTitleColor(pal.textPrimary, for: .normal)
-        btn.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
-        btn.titleLabel?.numberOfLines = 2
-        btn.titleLabel?.textAlignment = .center
+        btn.setImage(
+            UIImage(systemName: symbolName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)),
+            for: .normal
+        )
+        btn.tintColor = pal.textPrimary
+        btn.backgroundColor = pal.railButtonBackground
+        btn.layer.cornerRadius = 8
+        btn.accessibilityIdentifier = id
+        btn.addTarget(self, action: action, for: .touchUpInside)
+    }
+
+    private func configureSubBarPillButton(_ btn: UIButton, title: String, symbol: String?, id: String, action: Selector) {
+        let pal = ThemePalette.forName(tunables.theme)
+        var cfg = UIButton.Configuration.filled()
+        cfg.title = title
+        if let symbol {
+            cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
+            cfg.imagePadding = 4
+        }
+        cfg.cornerStyle = .medium
+        cfg.baseBackgroundColor = pal.railButtonBackground.withAlphaComponent(0.85)
+        cfg.baseForegroundColor = pal.textPrimary
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 9, bottom: 4, trailing: 9)
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = UIFont.systemFont(ofSize: 12, weight: .semibold)
+            return out
+        }
+        cfg.titleLineBreakMode = .byTruncatingMiddle
+        btn.configuration = cfg
+        btn.updateConfiguration()
+        btn.accessibilityIdentifier = id
+        btn.addTarget(self, action: action, for: .touchUpInside)
+    }
+
+    private func configureStepperChevron(_ btn: UIButton, symbol: String, id: String, action: Selector) {
+        let pal = ThemePalette.forName(tunables.theme)
+        btn.setImage(
+            UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)),
+            for: .normal
+        )
+        btn.tintColor = pal.textPrimary
+        btn.accessibilityIdentifier = id
+        btn.addTarget(self, action: action, for: .touchUpInside)
+    }
+
+    private func configureToolbarChip(_ btn: UIButton, id: String, action: Selector) {
+        var cfg = UIButton.Configuration.filled()
+        cfg.cornerStyle = .medium
+        cfg.imagePadding = 5
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+        btn.configuration = cfg
+        btn.accessibilityIdentifier = id
+        btn.addTarget(self, action: action, for: .touchUpInside)
+    }
+
+    private func styleToolbarChip(
+        _ btn: UIButton,
+        title: String?,
+        symbol: String,
+        background: UIColor,
+        foreground: UIColor,
+        bold: Bool = false
+    ) {
+        var cfg = btn.configuration ?? UIButton.Configuration.filled()
+        cfg.title = title
+        cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: bold ? .bold : .semibold))
+        cfg.imagePadding = (title?.isEmpty == false) ? 5 : 0
+        cfg.baseBackgroundColor = background
+        cfg.baseForegroundColor = foreground
+        cfg.contentInsets = (title?.isEmpty == false)
+            ? NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+            : NSDirectionalEdgeInsets(top: 6, leading: 9, bottom: 6, trailing: 9)
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = UIFont.systemFont(ofSize: 12.5, weight: bold ? .bold : .semibold)
+            return out
+        }
+        btn.configuration = cfg
+        btn.updateConfiguration()
+        btn.invalidateIntrinsicContentSize()
+    }
+
+    private func configureRailButton(_ btn: UIButton, title: String, symbol: String, id: String, action: Selector) {
+        let pal = ThemePalette.forName(tunables.theme)
+        var cfg = UIButton.Configuration.plain()
+        cfg.title = title
+        cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+        cfg.imagePlacement = .top
+        cfg.imagePadding = 3
+        cfg.baseForegroundColor = pal.textPrimary
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4)
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = UIFont.systemFont(ofSize: 11, weight: .semibold)
+            return out
+        }
+        btn.configuration = cfg
         btn.backgroundColor = pal.railButtonBackground
         btn.layer.cornerRadius = 10
         btn.accessibilityIdentifier = id
@@ -488,7 +914,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         pushTitleLabel.numberOfLines = 5
         pushCard.addSubview(pushTitleLabel)
 
-        pushStartButton.setTitle("1. Push Branch", for: .normal)
+        pushStartButton.setTitle("Push Branch", for: .normal)
         pushStartButton.setTitleColor(.white, for: .normal)
         pushStartButton.titleLabel?.font = UIFont.systemFont(ofSize: 18, weight: .bold)
         pushStartButton.backgroundColor = UIColor.systemBlue
@@ -496,7 +922,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         pushStartButton.addTarget(self, action: #selector(tapPushStart), for: .touchUpInside)
         pushCard.addSubview(pushStartButton)
 
-        pushConfirmButton.setTitle("2. Confirm Push (600ms, >=200pt)", for: .normal)
+        pushConfirmButton.setTitle("Confirm Push", for: .normal)
         pushConfirmButton.setTitleColor(.white, for: .normal)
         pushConfirmButton.titleLabel?.font = UIFont.systemFont(ofSize: 18, weight: .bold)
         pushConfirmButton.backgroundColor = UIColor.systemOrange
@@ -509,6 +935,13 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         pushStatusLabel.textColor = pal.textMuted
         pushStatusLabel.numberOfLines = 4
         pushCard.addSubview(pushStatusLabel)
+
+        pushBackToCodeButton.setTitle("Cancel", for: .normal)
+        pushBackToCodeButton.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        pushBackToCodeButton.tintColor = pal.typeColor
+        pushBackToCodeButton.accessibilityIdentifier = "revue.push.cancel"
+        pushBackToCodeButton.addTarget(self, action: #selector(tapReturnToCode), for: .touchUpInside)
+        pushCard.addSubview(pushBackToCodeButton)
     }
 
     private func buildAgentBanner(palette pal: ThemePalette) {
@@ -554,22 +987,62 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     private func applyLayoutFrames() {
         let m = layoutMetrics
-        let topChromeH = CGFloat(m.statusHeight + m.scopeHeight)
+        let hairline = 1.0 / max(1.0, traitCollection.displayScale)
 
-        railView.frame = CGRect(x: m.railRect.x, y: m.railRect.y, width: m.railRect.width, height: m.railRect.height)
+        // MARK: Top Bar Frame
+        topBar.frame = CGRect(x: m.topBarRect.x, y: m.topBarRect.y, width: m.topBarRect.width, height: m.topBarRect.height)
+        topBarDivider.frame = CGRect(x: 0, y: topBar.bounds.height - hairline, width: topBar.bounds.width, height: hairline)
 
-        let mainX = (tunables.railSide == .left) ? CGFloat(m.railRect.maxX) : 0
-        let mainW = CGFloat(m.sceneWidth - m.railRect.width - tunables.edgeInsetPt)
-        topBar.frame = CGRect(x: mainX, y: 0, width: mainW, height: topChromeH)
-        let inboxW: CGFloat = (onDismissToInbox != nil) ? 56 : 0
-        let diagW: CGFloat = 46
-        let textSizeW: CGFloat = 60
-        inboxButton.frame = CGRect(x: 6, y: CGFloat(m.statusHeight), width: inboxW, height: CGFloat(m.scopeHeight))
-        inboxButton.isHidden = (onDismissToInbox == nil)
-        scopeLabel.frame = CGRect(x: inboxW + 10, y: CGFloat(m.statusHeight), width: max(80, mainW - inboxW - textSizeW - diagW - 22), height: CGFloat(m.scopeHeight))
-        textSizeButton.frame = CGRect(x: mainW - diagW - textSizeW - 10, y: CGFloat(m.statusHeight), width: textSizeW, height: CGFloat(m.scopeHeight))
-        diagButton.frame = CGRect(x: mainW - diagW - 6, y: CGFloat(m.statusHeight), width: diagW, height: CGFloat(m.scopeHeight))
+        let rowY = CGFloat(m.statusHeight)
+        let rowH = CGFloat(m.scopeHeight)
+        let btnH: CGFloat = 32
+        let btnY = rowY + (rowH - btnH) * 0.5
+        let padX: CGFloat = 10
 
+        var leftX = padX
+        if onDismissToInbox != nil {
+            inboxButton.isHidden = false
+            let inboxW = max(68, ceil(inboxButton.sizeThatFits(CGSize(width: 112, height: btnH)).width))
+            inboxButton.frame = CGRect(x: leftX, y: btnY, width: inboxW, height: btnH)
+            leftX += inboxW + 6
+        } else {
+            inboxButton.isHidden = true
+        }
+
+        let navW: CGFloat = 36
+        navigatorButton.frame = CGRect(x: leftX, y: btnY, width: navW, height: btnH)
+        leftX += navW + 8
+
+        let displayW: CGFloat = 46
+        let rightEdge = topBar.bounds.width - padX - displayW
+        textSizeButton.frame = CGRect(x: rightEdge, y: btnY, width: displayW, height: btnH)
+
+        let pillX = leftX
+        let pillW = max(90, rightEdge - 8 - pillX)
+        commitTitleControl.frame = CGRect(x: pillX, y: btnY, width: pillW, height: btnH)
+
+        let dotSize: CGFloat = 7
+        let chevronW: CGFloat = 14
+        let labelStartX: CGFloat = commitStatusDot.isHidden ? 10 : (10 + dotSize + 7)
+        commitStatusDot.frame = CGRect(x: 10, y: (btnH - dotSize) * 0.5, width: dotSize, height: dotSize)
+        commitTitleChevron.frame = CGRect(x: pillW - chevronW - 8, y: (btnH - chevronW) * 0.5, width: chevronW, height: chevronW)
+        scopeLabel.frame = CGRect(
+            x: labelStartX,
+            y: 0,
+            width: max(20, pillW - labelStartX - chevronW - 14),
+            height: btnH
+        )
+
+        // MARK: Contextual Sub-Bar Frame
+        let hasSubBar = m.subBarRect.height > 0.5
+        contextSubBar.isHidden = !hasSubBar
+        contextSubBar.frame = CGRect(x: m.subBarRect.x, y: m.subBarRect.y, width: m.subBarRect.width, height: m.subBarRect.height)
+        contextSubBarDivider.frame = CGRect(x: 0, y: contextSubBar.bounds.height - hairline, width: contextSubBar.bounds.width, height: hairline)
+        if hasSubBar {
+            layoutContextSubBarContents()
+        }
+
+        // MARK: Code Canvas Frame
         codeCanvas.frame = CGRect(
             x: CGFloat(m.gutterRect.x),
             y: CGFloat(m.codeRect.y),
@@ -578,31 +1051,34 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         )
         loadingOverlay.center = codeCanvas.center
 
+        // MARK: Optional Thumb Rail Frame
+        let showRail = preferences.showThumbRail && m.railRect.width > 1
+        railView.isHidden = !showRail
+        if showRail {
+            railView.frame = CGRect(x: m.railRect.x, y: m.railRect.y, width: m.railRect.width, height: m.railRect.height)
+            let divX = (tunables.railSide == .left) ? (railView.bounds.width - hairline) : 0
+            railDivider.frame = CGRect(x: divX, y: 0, width: hairline, height: railView.bounds.height)
+
+            let keyW: CGFloat = max(48, railView.bounds.width - 12)
+            let keyX: CGFloat = (railView.bounds.width - keyW) * 0.5
+            let gap: CGFloat = 10
+            var y = railView.bounds.height - 24
+
+            y -= 76
+            nextButton.frame = CGRect(x: keyX, y: y, width: keyW, height: 76)
+            y -= (gap + 56)
+            backButton.frame = CGRect(x: keyX, y: y, width: keyW, height: 56)
+            y -= (gap + 56)
+            prevButton.frame = CGRect(x: keyX, y: y, width: keyW, height: 56)
+            mapButton.frame = CGRect(x: keyX, y: 12, width: keyW, height: 52)
+        }
+
+        // MARK: Draft B Docked 3-Zone Bottom Toolbar Frame
         stripView.frame = CGRect(x: m.stripRect.x, y: m.stripRect.y, width: m.stripRect.width, height: m.stripRect.height)
-        stripStack.frame = stripView.bounds.insetBy(dx: 8, dy: 6)
+        stripDivider.frame = CGRect(x: 0, y: 0, width: stripView.bounds.width, height: hairline)
+        layoutBottomToolbarContents()
 
-        // Rail cluster
-        let keyW: CGFloat = max(48, railView.bounds.width - 8)
-        let keyX: CGFloat = (railView.bounds.width - keyW) * 0.5
-        let gap: CGFloat = 8
-        var y = railView.bounds.height - CGFloat(tunables.railBottomEmptyPt)
-
-        y -= 60
-        restPadView.frame = CGRect(x: keyX, y: y, width: keyW, height: 60)
-        y -= (gap + 84)
-        nextButton.frame = CGRect(x: keyX, y: y, width: keyW, height: 84)
-        y -= (gap + 60)
-        backButton.frame = CGRect(x: keyX, y: y, width: keyW, height: 60)
-        y -= (gap + 60)
-        prevButton.frame = CGRect(x: keyX, y: y, width: keyW, height: 60)
-        y -= (gap + 60)
-        homeButton.frame = CGRect(x: keyX, y: y, width: keyW, height: 60)
-
-        let mapTop = max(CGFloat(m.statusHeight) + 8, 40)
-        let mapH = max(60, y - gap - mapTop)
-        mapButton.frame = CGRect(x: keyX, y: mapTop, width: keyW, height: min(140, mapH))
-
-        // Decision card
+        // MARK: Decision & Push Cards
         decisionCard.frame = codeCanvas.frame
         let pad: CGFloat = 28
         let cw = decisionCard.bounds.width - pad * 2
@@ -613,15 +1089,124 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         yesButton.frame = CGRect(x: decisionCard.bounds.width - pad - btnW, y: 280, width: btnW, height: 110)
         backToCodeButton.frame = CGRect(x: pad, y: 430, width: cw, height: 48)
 
-        // Push card
         pushCard.frame = codeCanvas.frame
         pushTitleLabel.frame = CGRect(x: pad, y: 48, width: cw, height: 130)
-        pushStartButton.frame = CGRect(x: pad, y: 200, width: min(320, cw), height: 76)
-        pushConfirmButton.frame = CGRect(x: pad, y: 490, width: min(360, cw), height: 76)
-        pushStatusLabel.frame = CGRect(x: pad, y: 586, width: cw, height: 96)
+        pushStartButton.frame = CGRect(x: pad, y: 200, width: min(320, cw), height: 68)
+        pushConfirmButton.frame = CGRect(x: pad, y: 470, width: min(320, cw), height: 68)
+        pushStatusLabel.frame = CGRect(x: pad, y: 554, width: cw, height: 72)
+        pushBackToCodeButton.frame = CGRect(x: pad, y: 290, width: 120, height: 44)
 
-        edgeAuditBanner.frame = CGRect(x: mainX, y: topChromeH, width: mainW, height: 28)
+        edgeAuditBanner.frame = CGRect(x: m.topBarRect.x, y: m.codeRect.y, width: m.topBarRect.width, height: 28)
         layoutAgentBannerFrame()
+        layoutUndoToastFrame()
+        layoutNavigatorDrawerFrames()
+    }
+
+    private func layoutContextSubBarContents() {
+        let w = contextSubBar.bounds.width
+        let h = contextSubBar.bounds.height
+        let padX: CGFloat = 10
+        let itemH: CGFloat = 28
+        let itemY = (h - itemH) * 0.5
+
+        if !diveStack.isEmpty {
+            compareModeControl.isHidden = true
+            compareTargetButton.isHidden = true
+            compareDoneButton.isHidden = true
+
+            diveBackButton.isHidden = false
+            let backW = max(72, diveBackButton.sizeThatFits(CGSize(width: 140, height: itemH)).width)
+            diveBackButton.frame = CGRect(x: padX, y: itemY, width: backW, height: itemH)
+
+            var leftX = padX + backW + 8
+            if diveStack.count > 1 {
+                diveDiffButton.isHidden = false
+                let diffW = max(62, diveDiffButton.sizeThatFits(CGSize(width: 120, height: itemH)).width)
+                diveDiffButton.frame = CGRect(x: leftX, y: itemY, width: diffW, height: itemH)
+                leftX += diffW + 8
+            } else {
+                diveDiffButton.isHidden = true
+            }
+
+            divePathLabel.isHidden = false
+            divePathLabel.frame = CGRect(x: leftX, y: 0, width: max(40, w - leftX - padX), height: h)
+        } else if activeComparison != nil {
+            diveBackButton.isHidden = true
+            diveDiffButton.isHidden = true
+            divePathLabel.isHidden = true
+
+            compareModeControl.isHidden = false
+            compareTargetButton.isHidden = false
+            compareDoneButton.isHidden = false
+
+            let doneW: CGFloat = 58
+            let doneX = w - padX - doneW
+            compareDoneButton.frame = CGRect(x: doneX, y: itemY, width: doneW, height: itemH)
+
+            let segW: CGFloat = min(250, max(150, w * 0.36))
+            compareModeControl.frame = CGRect(x: padX, y: itemY, width: segW, height: itemH)
+
+            let targetMaxW = max(70, doneX - 8 - (padX + segW + 8))
+            let targetFitW = compareTargetButton.sizeThatFits(CGSize(width: targetMaxW, height: itemH)).width
+            let targetW = min(targetMaxW, max(76, targetFitW))
+            compareTargetButton.frame = CGRect(x: doneX - 8 - targetW, y: itemY, width: targetW, height: itemH)
+        }
+    }
+
+    private func layoutBottomToolbarContents() {
+        let w = stripView.bounds.width
+        let barContentH = max(44, stripView.bounds.height - CGFloat(layoutMetrics.safeAreaBottom))
+        let itemH: CGFloat = 34
+        let itemY = (barContentH - itemH) * 0.5
+        let padX: CGFloat = 12
+
+        // Left Zone: Commit Stepper
+        let chevW: CGFloat = 32
+        let counterW: CGFloat = 62
+        let stepperW = chevW * 2 + counterW
+        commitStepperBox.frame = CGRect(x: padX, y: itemY, width: stepperW, height: itemH)
+        prevCommitToolbarBtn.frame = CGRect(x: 0, y: 0, width: chevW, height: itemH)
+        commitCounterToolbarBtn.frame = CGRect(x: chevW, y: 0, width: counterW, height: itemH)
+        nextCommitToolbarBtn.frame = CGRect(x: chevW + counterW, y: 0, width: chevW, height: itemH)
+
+        // Right Zone: Edits + Optional Approve / Reject / Push
+        rightToolsStack.layoutIfNeeded()
+        let rightSize = rightToolsStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        let rightW = rightToolsStack.arrangedSubviews.allSatisfy(\.isHidden) ? 0 : min(w * 0.45, rightSize.width)
+        rightToolsStack.frame = CGRect(x: w - padX - rightW, y: itemY, width: rightW, height: itemH)
+
+        // Center Zone: Files, Whole File / Diff, Compare
+        centerToolsStack.layoutIfNeeded()
+        let centerSize = centerToolsStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        let minCenterX = padX + stepperW + 10
+        let maxCenterRight = (rightW > 0 ? (w - padX - rightW - 10) : (w - padX))
+        let availCenterW = max(0, maxCenterRight - minCenterX)
+        let centerW = min(availCenterW, centerSize.width)
+        let idealCenterX = (w - centerW) * 0.5
+        let clampedCenterX = max(minCenterX, min(maxCenterRight - centerW, idealCenterX))
+        centerToolsStack.frame = CGRect(x: clampedCenterX, y: itemY, width: centerW, height: itemH)
+    }
+
+    private func layoutUndoToastFrame() {
+        guard !undoToastView.isHidden else { return }
+        let w = min(340, view.bounds.width - 24)
+        let h: CGFloat = 40
+        let x = (view.bounds.width - w) * 0.5
+        let y = stripView.frame.minY - h - 10
+        undoToastView.frame = CGRect(x: x, y: y, width: w, height: h)
+        let undoW: CGFloat = 60
+        undoToastButton.frame = CGRect(x: w - undoW - 8, y: 4, width: undoW, height: h - 8)
+        undoToastLabel.frame = CGRect(x: 14, y: 4, width: max(40, w - undoW - 26), height: h - 8)
+    }
+
+    private func layoutNavigatorDrawerFrames() {
+        let topY = CGFloat(layoutMetrics.statusHeight)
+        let h = max(120, view.bounds.height - topY)
+        navigatorBackdrop.frame = CGRect(x: 0, y: topY, width: view.bounds.width, height: h)
+        let drawerW = min(340, max(280, view.bounds.width * 0.44))
+        let drawerX: CGFloat = isNavigatorOpen ? 0 : -drawerW
+        navigatorContainer.frame = CGRect(x: drawerX, y: topY, width: drawerW, height: h)
+        navigatorHostVC?.view.frame = navigatorContainer.bounds
     }
 
     private func layoutAgentBannerFrame() {
@@ -823,64 +1408,85 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     }
 
     private func refreshAllUI(targetScrollY: Double? = nil) {
+        syncLayoutMetricsIfNeeded()
         guard let fixture, let map = displayMap else { return }
+        let pal = ThemePalette.forName(tunables.theme)
         let fallbackCommit = fixture.commits[min(state.commitIndex, fixture.commits.count - 1)]
         let currentCommit = activeDisplayCommit() ?? fallbackCommit
 
+        // MARK: Top Bar Commit Pill & Status Dot
+        var dotDecision: CommitDecision = .undecided
         if let dive = diveStack.last {
-            scopeLabel.text = "dive (\(diveStack.count)) • \(dive.filePath) @ \(String(dive.sha.prefix(8)))"
-            stripView.backgroundColor = UIColor(red: 0.25, green: 0.19, blue: 0.08, alpha: 1.0) // amber tint off diff
+            scopeLabel.text = "\(dive.filePath) • \(String(dive.sha.prefix(8)))"
         } else if let cmp = activeComparison {
-            stripView.backgroundColor = UIColor(red: 0.14, green: 0.16, blue: 0.28, alpha: 1.0) // cool indigo tint in compare mode
             let r = cmp.response
             let targetLabel = formatCompareTargetLabel(r)
             switch cmp.subMode {
             case .netDiff:
                 let moved = r.baseMovedCommits > 0 ? " • +\(r.baseMovedCommits) base" : ""
-                scopeLabel.text = "DIFF vs \(targetLabel) • +\(r.summary.netAdded) -\(r.summary.netDeleted) (\(r.summary.netFiles)f)\(moved)"
+                scopeLabel.text = "Net diff vs \(targetLabel) • +\(r.summary.netAdded) -\(r.summary.netDeleted)\(moved)"
             case .perCommit:
-                let list = cmp.visibleEntries
                 if let entry = cmp.currentEntry {
-                    let decMark: String
                     if let idx = branchCommitIndex(forSHA: entry.commit.sha) {
-                        switch state.decisions[idx] ?? .undecided {
-                        case .yes: decMark = " [YES]"
-                        case .no: decMark = " [NO]"
-                        case .undecided: decMark = ""
-                        }
-                    } else {
-                        decMark = ""
+                        dotDecision = state.decisions[idx] ?? .undecided
                     }
-                    scopeLabel.text = "vs \(r.againstShortSha) • \(cmp.entryIndex + 1)/\(list.count) [\(entry.status.uppercased())]\(decMark) • \(entry.commit.shortSha) • \(entry.commit.subject)"
+                    scopeLabel.text = "[\(entry.status.uppercased())] \(entry.commit.shortSha) • \(entry.commit.subject)"
                 } else {
                     scopeLabel.text = "vs \(targetLabel) • no changed commits"
                 }
             case .rangeDiff:
-                scopeLabel.text = "RANGE-DIFF vs \(targetLabel) • \(r.summary.reworked) reworked, \(r.summary.new) new, \(r.summary.unchanged) same"
+                scopeLabel.text = "range-diff vs \(targetLabel) • \(r.summary.reworked) reworked, \(r.summary.new) new"
             }
         } else {
-            stripView.backgroundColor = ThemePalette.forName(tunables.theme).chromeBackground
-            let decisionMark: String
-            switch state.decisions[state.commitIndex] ?? .undecided {
-            case .yes: decisionMark = " [YES]"
-            case .no: decisionMark = " [NO]"
-            case .undecided: decisionMark = ""
-            }
-            scopeLabel.text = "commit \(state.commitIndex + 1)/\(fixture.commits.count)\(decisionMark) • \(currentCommit.shortSha) • \(currentCommit.subject)"
+            dotDecision = state.decisions[state.commitIndex] ?? .undecided
+            scopeLabel.text = "\(currentCommit.shortSha) • \(currentCommit.subject)"
         }
-        updateTextSizeButtonAppearance()
 
-        // Next button label
-        let maxScroll = max(0, map.totalHeightPt - layoutMetrics.codeRect.height)
-        if state.screen != .code {
-            nextButton.setTitle("—", for: .normal)
-        } else if !diveStack.isEmpty {
-            nextButton.setTitle("Page\nDown", for: .normal)
-        } else if state.scrollY >= maxScroll - 2.0 {
-            nextButton.setTitle(isCurrentViewDecidable() ? "Decide" : "End", for: .normal)
-        } else {
-            let remainingRows = max(1, Int(ceil((maxScroll - state.scrollY) / map.metrics.rowHeightPt)))
-            nextButton.setTitle("Next\n(\(remainingRows)r)", for: .normal)
+        switch dotDecision {
+        case .yes:
+            commitStatusDot.isHidden = false
+            commitStatusDot.backgroundColor = .systemGreen
+        case .no:
+            commitStatusDot.isHidden = false
+            commitStatusDot.backgroundColor = .systemRed
+        case .undecided:
+            commitStatusDot.isHidden = true
+        }
+        // Re-layout commit pill label padding when dot visibility changes
+        let pillW = commitTitleControl.bounds.width
+        let pillH = commitTitleControl.bounds.height
+        if pillW > 20 && pillH > 10 {
+            let dotSize: CGFloat = 7
+            let chevronW: CGFloat = 14
+            let labelStartX: CGFloat = commitStatusDot.isHidden ? 10 : (10 + dotSize + 7)
+            scopeLabel.frame = CGRect(
+                x: labelStartX,
+                y: 0,
+                width: max(20, pillW - labelStartX - chevronW - 14),
+                height: pillH
+            )
+        }
+
+        updateTextSizeButtonAppearance()
+        updateContextSubBar()
+
+        // Optional thumb rail Next button label
+        if preferences.showThumbRail {
+            let maxScroll = max(0, map.totalHeightPt - layoutMetrics.codeRect.height)
+            let nextTitle: String
+            if state.screen != .code {
+                nextTitle = "—"
+            } else if !diveStack.isEmpty {
+                nextTitle = "Down"
+            } else if state.scrollY >= maxScroll - 2.0 {
+                nextTitle = (preferences.showDecisionControls && isCurrentViewDecidable()) ? "Decide" : "End"
+            } else {
+                let remainingRows = max(1, Int(ceil((maxScroll - state.scrollY) / map.metrics.rowHeightPt)))
+                nextTitle = "\(remainingRows)r"
+            }
+            var cfg = nextButton.configuration ?? UIButton.Configuration.plain()
+            cfg.title = nextTitle
+            nextButton.configuration = cfg
         }
 
         let pickedToken: RenderToken?
@@ -903,6 +1509,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             pickedToken: pickedToken,
             commentedRows: commentedRows,
             stickyHeadersEnabled: diveStack.isEmpty && tunables.readingLineMode != .top,
+            showReadingLine: preferences.showReadingGuide || preferences.showThumbRail,
             targetScrollOffsetY: targetScrollY.map { CGFloat($0) }
         )
 
@@ -919,10 +1526,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             let deleted = currentCommit.files.reduce(0) { $0 + $1.deleted }
             if let cmp = activeComparison, let entry = cmp.currentEntry {
                 decisionTitleLabel.text = "Interdiff [\(entry.status.uppercased())]: \(entry.commit.subject)"
-                decisionStatsLabel.text = "\(entry.commit.shortSha) vs \(cmp.response.againstShortSha) • \(entry.commit.files.count) files (+\(added) / -\(deleted))\nTap Yes or No below (armed after \(tunables.decisionArmDelayMs) ms)."
+                decisionStatsLabel.text = "\(entry.commit.shortSha) vs \(cmp.response.againstShortSha) • \(entry.commit.files.count) files (+\(added) / -\(deleted))"
             } else {
                 decisionTitleLabel.text = "Commit \(state.commitIndex + 1) of \(fixture.commits.count): \(currentCommit.subject)"
-                decisionStatsLabel.text = "\(currentCommit.shortSha) • \(currentCommit.files.count) files (+\(added) / -\(deleted))\nTap Yes or No below (armed after \(tunables.decisionArmDelayMs) ms)."
+                decisionStatsLabel.text = "\(currentCommit.shortSha) • \(currentCommit.files.count) files (+\(added) / -\(deleted))"
             }
         case let .pushCard(pressedAt, _):
             peekPane.isHidden = true
@@ -933,10 +1540,100 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             let rewriteWarning = (liveDetail?.push?.rewrites == true) ? "\nWARNING: force pushes over remote branch" : ""
             pushTitleLabel.text = "All \(fixture.commits.count) commits approved!\nRepo: \(fixture.repoName) (\(branch))\nHead: \(fixture.headSha.prefix(12))\nHost: \(host)\(rewriteWarning)"
             pushConfirmButton.isHidden = (pressedAt == nil)
+            if pressedAt == nil {
+                pushStatusLabel.text = "Tap Push Branch, then confirm below."
+            } else {
+                pushStatusLabel.text = "Tap Confirm Push below to execute."
+            }
         }
 
-        rebuildStripSlots()
+        stripView.backgroundColor = pal.chromeBackground
+        updateBottomToolbar()
         updateAgentBanner()
+        if isNavigatorOpen {
+            refreshNavigatorDrawerContent()
+        }
+    }
+
+    private func updateContextSubBar() {
+        let isLight = tunables.theme.lowercased() == "light"
+        let pal = ThemePalette.forName(tunables.theme)
+
+        if let dive = diveStack.last {
+            contextSubBar.isHidden = false
+            contextSubBar.backgroundColor = isLight
+                ? UIColor(red: 0.98, green: 0.94, blue: 0.84, alpha: 1.0)
+                : UIColor(red: 0.21, green: 0.17, blue: 0.09, alpha: 1.0)
+
+            var backCfg = diveBackButton.configuration ?? UIButton.Configuration.filled()
+            backCfg.title = diveStack.count > 1 ? "Back" : "Diff"
+            backCfg.baseForegroundColor = pal.textPrimary
+            backCfg.baseBackgroundColor = pal.railButtonBackground.withAlphaComponent(0.9)
+            diveBackButton.configuration = backCfg
+            diveBackButton.updateConfiguration()
+
+            var diffCfg = diveDiffButton.configuration ?? UIButton.Configuration.filled()
+            diffCfg.baseForegroundColor = pal.typeColor
+            diffCfg.baseBackgroundColor = pal.typeColor.withAlphaComponent(0.18)
+            diveDiffButton.configuration = diffCfg
+            diveDiffButton.updateConfiguration()
+
+            let depthTag = diveStack.count > 1 ? " (\(diveStack.count))" : ""
+            divePathLabel.text = "\(dive.filePath) @ \(String(dive.sha.prefix(8)))\(depthTag)"
+            divePathLabel.textColor = pal.textPrimary
+            layoutContextSubBarContents()
+        } else if let cmp = activeComparison {
+            contextSubBar.isHidden = false
+            contextSubBar.backgroundColor = isLight
+                ? UIColor(red: 0.90, green: 0.92, blue: 0.99, alpha: 1.0)
+                : UIColor(red: 0.14, green: 0.16, blue: 0.27, alpha: 1.0)
+
+            let r = cmp.response
+            let hasRange = (r.rangeDiffText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            let changedCount = r.summary.changedCommitCount
+            let commitsTitle = changedCount > 0 ? "Commits (\(changedCount))" : "Commits"
+
+            if compareModeControl.numberOfSegments == 0 || compareModeHasRange != hasRange {
+                compareModeControl.removeAllSegments()
+                compareModeControl.insertSegment(withTitle: "Net", at: 0, animated: false)
+                compareModeControl.insertSegment(withTitle: commitsTitle, at: 1, animated: false)
+                if hasRange {
+                    compareModeControl.insertSegment(withTitle: "Range", at: 2, animated: false)
+                }
+                compareModeHasRange = hasRange
+            } else {
+                compareModeControl.setTitle(commitsTitle, forSegmentAt: 1)
+            }
+
+            switch cmp.subMode {
+            case .netDiff:
+                compareModeControl.selectedSegmentIndex = 0
+            case .perCommit:
+                compareModeControl.selectedSegmentIndex = 1
+            case .rangeDiff:
+                compareModeControl.selectedSegmentIndex = hasRange ? 2 : 0
+            }
+
+            let targetLabel = formatCompareTargetLabel(r)
+            var targetCfg = compareTargetButton.configuration ?? UIButton.Configuration.filled()
+            targetCfg.title = "vs \(targetLabel)"
+            targetCfg.titleLineBreakMode = .byTruncatingMiddle
+            targetCfg.baseForegroundColor = pal.textPrimary
+            targetCfg.baseBackgroundColor = pal.railButtonBackground.withAlphaComponent(0.9)
+            compareTargetButton.configuration = targetCfg
+            compareTargetButton.updateConfiguration()
+
+            var doneCfg = compareDoneButton.configuration ?? UIButton.Configuration.filled()
+            doneCfg.title = "Done"
+            doneCfg.baseForegroundColor = pal.textPrimary
+            doneCfg.baseBackgroundColor = pal.railButtonBackground.withAlphaComponent(0.9)
+            compareDoneButton.configuration = doneCfg
+            compareDoneButton.updateConfiguration()
+
+            layoutContextSubBarContents()
+        } else {
+            contextSubBar.isHidden = true
+        }
     }
 
     private func setPeekHeader(_ attributedTitle: NSAttributedString) {
@@ -1037,10 +1734,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                         contentKey: "fixture:\(tok.id)"
                     )
                 } else {
-                    peekSourceLabel.text = "no answer, text only • \(filePath):\(tok.lineNo)"
-                    setPeekBody(PeekDocument.plain("Use Copy.", style: .muted), contentKey: "copy:\(tok.id)")
+                    peekSourceLabel.text = "text only • \(filePath):\(tok.lineNo)"
+                    setPeekBody(PeekDocument.plain("Use Copy or Fix below.", style: .muted), contentKey: "copy:\(tok.id)")
                 }
             }
+            rebuildPeekActionBar()
             positionPeekPane(avoidingContentY: pick.primaryGlyphRect.minY, rowHeight: map.metrics.rowHeightPt)
 
         case let .line(rowIndex, lineNo):
@@ -1053,9 +1751,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             let lineAnchor = resolveAnchorForSelectedLine(rowIndex: rowIndex, tokenText: nil)
             let existingNotes = lineAnchor.map { commentsMatching(anchor: $0) } ?? []
             if existingNotes.isEmpty {
-                peekSourceLabel.text = liveReviewID != nil ? "Picked from gutter • tap Fix to edit with agent" : "Picked from gutter"
+                peekSourceLabel.text = liveReviewID != nil ? "Selected line • tap Fix to edit with agent" : "Selected line"
             } else {
-                peekSourceLabel.text = "Picked from gutter • \(existingNotes.count) queued note\(existingNotes.count == 1 ? "" : "s")"
+                peekSourceLabel.text = "Selected line • \(existingNotes.count) queued note\(existingNotes.count == 1 ? "" : "s")"
             }
             var docLines: [PeekLine]
             if rowIndex < map.rows.count {
@@ -1074,167 +1772,300 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             }
             let noteSig = existingNotes.map { "\($0.id):\($0.status)" }.joined(separator: ",")
             setPeekBody(PeekDocument(lines: docLines), contentKey: "line:\(rowIndex):\(lineNo):\(noteSig)")
+            rebuildPeekActionBar()
             positionPeekPane(avoidingContentY: map.rowTopY(rowIndex), rowHeight: map.metrics.rowHeightPt)
         }
     }
 
-    private func positionPeekPane(avoidingContentY contentY: Double, rowHeight: Double) {
-        let localY = CGFloat(contentY) - codeCanvas.contentOffset.y
-        let paneH: CGFloat = min(280, codeCanvas.bounds.height * 0.44)
-        let safeMargin = CGFloat(rowHeight * 2.2)
-        let paneX = codeCanvas.frame.minX + 10
-        let paneW = codeCanvas.frame.width - 20
-
-        let paneTopMin = codeCanvas.frame.minY + (agentBanner.isHidden ? 8 : 52)
-        let paneY: CGFloat
-        if localY >= CGFloat(layoutMetrics.readingLineY) - 8 {
-            paneY = max(paneTopMin, codeCanvas.frame.minY + CGFloat(layoutMetrics.readingLineY) - paneH - 12)
-        } else if localY > codeCanvas.bounds.height * 0.5 {
-            paneY = paneTopMin
-        } else {
-            let below = codeCanvas.frame.minY + localY + safeMargin
-            paneY = min(codeCanvas.frame.maxY - paneH - 8, max(paneTopMin, below))
-        }
-
-        peekPane.frame = CGRect(x: paneX, y: paneY, width: paneW, height: paneH)
-        let innerW = paneW - 24
-        peekHeadButton.frame = CGRect(x: 12, y: 8, width: innerW, height: 28)
-        peekSourceLabel.frame = CGRect(x: 12, y: 36, width: innerW, height: 18)
-        peekBodyText.frame = CGRect(x: 12, y: 56, width: innerW, height: max(40, paneH - 64))
-    }
-
-    private func rebuildStripSlots() {
-        for v in stripStack.arrangedSubviews {
-            stripStack.removeArrangedSubview(v)
+    private func rebuildPeekActionBar() {
+        for v in peekActionStack.arrangedSubviews {
+            peekActionStack.removeArrangedSubview(v)
             v.removeFromSuperview()
         }
 
-        var slots: [(title: String, id: String, selector: Selector, accent: Bool)] = []
+        var actions: [(title: String, symbol: String?, id: String, selector: Selector, accent: Bool)] = []
         switch state.pane {
         case .closed:
-            let queueCount = queuedCommentCountForCurrentCommit()
-            let editsTitle: String
-            if bannerJob?.isRunning == true {
-                editsTitle = "Editing..."
-            } else if queueCount > 0 {
-                editsTitle = "Queue \(queueCount)"
-            } else {
-                editsTitle = "Edits"
-            }
-
-            if !diveStack.isEmpty {
-                slots = [
-                    ("Diff", "revue.strip.returnDiff", #selector(tapHome(_:)), false),
-                    ("Back", "revue.strip.back", #selector(tapBack(_:)), false),
-                    ("Theme", "revue.strip.theme", #selector(tapToggleTheme), false),
-                ]
-                if liveReviewID != nil {
-                    slots.insert((editsTitle, "revue.strip.agentJobs", #selector(tapOpenAgentJobs), queueCount > 0 || bannerJob?.isRunning == true), at: 1)
-                }
-            } else if let cmp = activeComparison {
-                let changedCount = cmp.response.summary.changedCommitCount
-                let commitsTitle = changedCount > 0 ? "Commits \(changedCount)" : "Commits"
-                switch cmp.subMode {
-                case .netDiff:
-                    slots = [
-                        ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile), false),
-                        (commitsTitle, "revue.strip.compareCommits", #selector(tapComparePerCommit), false),
-                        ("Range", "revue.strip.compareRange", #selector(tapCompareRangeDiff), false),
-                        ("Target", "revue.strip.compareTarget", #selector(tapOpenComparePicker), false),
-                        ("Full", "revue.strip.compareExit", #selector(tapExitCompare), false),
-                    ]
-                case .perCommit:
-                    slots = [
-                        ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile), false),
-                        ("Net", "revue.strip.compareNet", #selector(tapCompareNetDiff), false),
-                        ("Prev Cmt", "revue.strip.prevCommit", #selector(tapPrevCommit), false),
-                        ("Next Cmt", "revue.strip.nextCommit", #selector(tapNextCommit), false),
-                        ("Target", "revue.strip.compareTarget", #selector(tapOpenComparePicker), false),
-                        ("Full", "revue.strip.compareExit", #selector(tapExitCompare), false),
-                    ]
-                    if state.lastDecidedCommit != nil {
-                        slots.append(("Undo", "revue.strip.undo", #selector(tapUndo), false))
-                    }
-                case .rangeDiff:
-                    slots = [
-                        ("Net", "revue.strip.compareNet", #selector(tapCompareNetDiff), false),
-                        (commitsTitle, "revue.strip.compareCommits", #selector(tapComparePerCommit), false),
-                        ("Target", "revue.strip.compareTarget", #selector(tapOpenComparePicker), false),
-                        ("Full", "revue.strip.compareExit", #selector(tapExitCompare), false),
-                    ]
-                }
-            } else {
-                slots = [
-                    ("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile), false),
-                    ("Diff vs", "revue.strip.compare", #selector(tapOpenComparePicker), false),
-                    ("Prev Cmt", "revue.strip.prevCommit", #selector(tapPrevCommit), false),
-                    ("Next Cmt", "revue.strip.nextCommit", #selector(tapNextCommit), false),
-                    ("Rail", "revue.strip.flipRail", #selector(tapFlipRail), false),
-                    ("Theme", "revue.strip.theme", #selector(tapToggleTheme), false),
-                ]
-                if liveReviewID != nil {
-                    slots.insert((editsTitle, "revue.strip.agentJobs", #selector(tapOpenAgentJobs), queueCount > 0 || bannerJob?.isRunning == true), at: 1)
-                }
-                if state.lastDecidedCommit != nil || liveReviewID == nil {
-                    slots.append(("Undo", "revue.strip.undo", #selector(tapUndo), false))
-                }
-            }
+            return
         case let .token(pick):
             if showingRefsInPane, let refs = currentRefs, (refs.sites?.isEmpty == false) {
-                slots = [
-                    ("Prev Ref", "revue.strip.prevRef", #selector(tapPrevRef), false),
-                    ("Next Ref", "revue.strip.nextRef", #selector(tapNextRef), false),
-                    ("Go Site", "revue.strip.goRef", #selector(tapGoCurrentRef), false),
-                    ("Def", "revue.strip.backToDef", #selector(tapShowDefInPane), false),
-                    ("Close", "revue.strip.close", #selector(tapBack(_:)), false),
+                actions = [
+                    ("Prev", "chevron.left", "revue.peek.prevRef", #selector(tapPrevRef), false),
+                    ("Next", "chevron.right", "revue.peek.nextRef", #selector(tapNextRef), false),
+                    ("Go", "arrow.up.right", "revue.peek.goRef", #selector(tapGoCurrentRef), true),
+                    ("Def", "doc.text.magnifyingglass", "revue.peek.backToDef", #selector(tapShowDefInPane), false),
                 ]
             } else {
                 if currentPeek?.definition?.inRepo == true {
-                    slots.append(("Go", "revue.strip.go", #selector(tapGoDive), false))
+                    actions.append(("Go to Def", "arrow.up.right", "revue.peek.go", #selector(tapGoDive), true))
                 }
                 if liveReviewID != nil && pick.primary.answerable {
-                    let refsTitle = currentRefs.map { "Refs \($0.count)" } ?? "Refs"
-                    slots.append((refsTitle, "revue.strip.refs", #selector(tapRefs), false))
+                    let refsTitle = currentRefs.map { "Refs (\($0.count))" } ?? "Refs"
+                    actions.append((refsTitle, "list.bullet.rectangle", "revue.peek.refs", #selector(tapRefs), false))
                 }
                 if liveReviewID != nil && canEditCurrentView() {
-                    slots.append(("Fix", "revue.strip.fixToken", #selector(tapFixSelectedLine), true))
+                    actions.append(("Fix Line", "sparkles", "revue.peek.fixToken", #selector(tapFixSelectedLine), true))
                 }
-                slots.append(("Copy", "revue.strip.copy", #selector(tapCopy), false))
+                actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false))
                 if let alt = pick.secondary {
-                    slots.append(("or: \(alt.text)", "revue.strip.orChip", #selector(tapOrChip), false))
+                    actions.append(("or: \(alt.text)", nil, "revue.peek.orChip", #selector(tapOrChip), false))
                 }
-                slots.append(("Close", "revue.strip.close", #selector(tapBack(_:)), false))
             }
         case let .line(rowIndex, _):
             if liveReviewID != nil && canEditCurrentView() {
-                slots.append(("Fix", "revue.strip.fixLine", #selector(tapFixSelectedLine), true))
+                actions.append(("Fix Line", "sparkles", "revue.peek.fixLine", #selector(tapFixSelectedLine), true))
             }
             if diveStack.isEmpty,
                let map = displayMap,
                let fi = map.fileIndex(forRowIndex: rowIndex),
                map.collapsibleFileIndices.contains(fi) {
-                let title = map.collapsedFiles.contains(fi) ? "Expand" : "Collapse"
-                slots.append((title, "revue.strip.toggleCollapseFile", #selector(tapToggleCurrentLineFileCollapse), false))
+                let isCollapsed = map.collapsedFiles.contains(fi)
+                actions.append((
+                    isCollapsed ? "Expand File" : "Collapse File",
+                    isCollapsed ? "chevron.down" : "chevron.right",
+                    "revue.peek.toggleCollapseFile",
+                    #selector(tapToggleCurrentLineFileCollapse),
+                    false
+                ))
             }
             if let commit = activeDisplayCommit(), !commit.files.isEmpty, !activeCommitSHA().isEmpty {
-                slots.append(("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile), false))
+                actions.append(("Whole File", "doc.plaintext", "revue.peek.wholeFile", #selector(tapOpenWholeFile), false))
             }
-            slots.append(("Copy", "revue.strip.copy", #selector(tapCopy), false))
-            slots.append(("Close", "revue.strip.close", #selector(tapBack(_:)), false))
+            actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false))
         }
 
         let pal = ThemePalette.forName(tunables.theme)
-        for slot in slots {
+        for item in actions {
             let btn = UIButton(type: .system)
-            btn.setTitle(slot.title, for: .normal)
-            btn.setTitleColor(slot.accent ? pal.typeColor : pal.textPrimary, for: .normal)
-            btn.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: slot.accent ? .bold : .semibold)
-            btn.backgroundColor = slot.accent ? pal.typeColor.withAlphaComponent(0.22) : pal.railButtonBackground
-            btn.layer.cornerRadius = 10
-            btn.accessibilityIdentifier = slot.id
-            btn.addTarget(self, action: slot.selector, for: .touchUpInside)
-            stripStack.addArrangedSubview(btn)
+            var cfg = UIButton.Configuration.filled()
+            cfg.title = item.title
+            if let sym = item.symbol {
+                cfg.image = UIImage(systemName: sym, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold))
+                cfg.imagePadding = 5
+            }
+            cfg.cornerStyle = .medium
+            cfg.baseBackgroundColor = item.accent ? pal.typeColor.withAlphaComponent(0.22) : pal.railButtonBackground
+            cfg.baseForegroundColor = item.accent ? pal.typeColor : pal.textPrimary
+            cfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+            cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var out = incoming
+                out.font = UIFont.systemFont(ofSize: 12.5, weight: item.accent ? .bold : .semibold)
+                return out
+            }
+            btn.configuration = cfg
+            btn.updateConfiguration()
+            btn.accessibilityIdentifier = item.id
+            btn.addTarget(self, action: item.selector, for: .touchUpInside)
+            peekActionStack.addArrangedSubview(btn)
         }
+    }
+
+    private func positionPeekPane(avoidingContentY contentY: Double, rowHeight: Double) {
+        let localY = CGFloat(contentY) - codeCanvas.contentOffset.y
+        let footerH: CGFloat = 44
+        let paneH: CGFloat = min(312, max(190, codeCanvas.bounds.height * 0.45))
+        let safeMargin = CGFloat(rowHeight * 2.2)
+        let paneX = codeCanvas.frame.minX + 12
+        let paneW = codeCanvas.frame.width - 24
+
+        let paneTopMin = codeCanvas.frame.minY + (agentBanner.isHidden ? 8 : 54)
+        let paneBottomMax = codeCanvas.frame.maxY - 8
+        let paneY: CGFloat
+        if localY > codeCanvas.bounds.height * 0.48 {
+            let above = codeCanvas.frame.minY + localY - paneH - 12
+            paneY = max(paneTopMin, min(paneBottomMax - paneH, above))
+        } else {
+            let below = codeCanvas.frame.minY + localY + safeMargin
+            paneY = min(paneBottomMax - paneH, max(paneTopMin, below))
+        }
+
+        let hairline = 1.0 / max(1.0, traitCollection.displayScale)
+        peekPane.frame = CGRect(x: paneX, y: paneY, width: paneW, height: paneH)
+        let closeSize: CGFloat = 28
+        peekCloseButton.frame = CGRect(x: paneW - closeSize - 10, y: 10, width: closeSize, height: closeSize)
+        peekHeadButton.frame = CGRect(x: 12, y: 10, width: max(60, paneW - closeSize - 28), height: 26)
+        peekSourceLabel.frame = CGRect(x: 12, y: 36, width: max(60, paneW - 24), height: 18)
+
+        let dividerY = paneH - footerH
+        peekBodyText.frame = CGRect(x: 12, y: 56, width: max(60, paneW - 24), height: max(40, dividerY - 60))
+        peekActionDivider.frame = CGRect(x: 0, y: dividerY, width: paneW, height: hairline)
+        peekActionScroll.frame = CGRect(x: 0, y: dividerY + hairline, width: paneW, height: footerH - hairline)
+
+        peekActionStack.layoutIfNeeded()
+        let stackSize = peekActionStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        let contentW = max(paneW - 20, stackSize.width)
+        peekActionStack.frame = CGRect(x: 10, y: 0, width: stackSize.width, height: peekActionScroll.bounds.height)
+        peekActionScroll.contentSize = CGSize(width: contentW + 20, height: peekActionScroll.bounds.height)
+    }
+
+    private func updateBottomToolbar() {
+        let pal = ThemePalette.forName(tunables.theme)
+        let effectiveBarW = stripView.bounds.width > 0 ? stripView.bounds.width : CGFloat(layoutMetrics.stripRect.width)
+        let compactLabels = effectiveBarW < 620
+        let compactDecisionLabels = compactLabels || (preferences.showDecisionControls && effectiveBarW < 780)
+
+        // MARK: Left Zone — Commit Stepper
+        var canPrev = false
+        var canNext = false
+        let counterTitle: String
+        if let cmp = activeComparison {
+            switch cmp.subMode {
+            case .netDiff:
+                counterTitle = "Net"
+            case .rangeDiff:
+                counterTitle = "Range"
+            case .perCommit:
+                let total = max(1, cmp.visibleEntries.count)
+                let idx = min(cmp.entryIndex, total - 1)
+                counterTitle = "\(idx + 1)/\(total)"
+                canPrev = idx > 0
+                canNext = idx + 1 < total
+            }
+        } else if let fixture, !fixture.commits.isEmpty {
+            let total = fixture.commits.count
+            let idx = min(state.commitIndex, total - 1)
+            counterTitle = "\(idx + 1)/\(total)"
+            canPrev = idx > 0
+            canNext = idx + 1 < total
+        } else {
+            counterTitle = "1/1"
+        }
+
+        prevCommitToolbarBtn.isEnabled = canPrev && diveStack.isEmpty
+        prevCommitToolbarBtn.alpha = prevCommitToolbarBtn.isEnabled ? 1.0 : 0.35
+        prevCommitToolbarBtn.tintColor = pal.textPrimary
+        nextCommitToolbarBtn.isEnabled = canNext && diveStack.isEmpty
+        nextCommitToolbarBtn.alpha = nextCommitToolbarBtn.isEnabled ? 1.0 : 0.35
+        nextCommitToolbarBtn.tintColor = pal.textPrimary
+        commitCounterToolbarBtn.setTitle(counterTitle, for: .normal)
+        commitCounterToolbarBtn.setTitleColor(pal.typeColor, for: .normal)
+
+        // MARK: Center Zone — Files, Whole File / Diff, Compare
+        let fileCount = activeDisplayCommit()?.files.count ?? 0
+        let showFileCount = !compactDecisionLabels && fileCount > 0
+        let filesTitle: String? = compactLabels ? nil : (showFileCount ? "Files (\(fileCount))" : "Files")
+        styleToolbarChip(
+            filesToolbarBtn,
+            title: filesTitle,
+            symbol: "doc.on.doc",
+            background: pal.railButtonBackground,
+            foreground: pal.textPrimary
+        )
+        filesToolbarBtn.isEnabled = fileCount > 0
+        filesToolbarBtn.alpha = fileCount > 0 ? 1.0 : 0.4
+
+        if !diveStack.isEmpty {
+            styleToolbarChip(
+                wholeFileToolbarBtn,
+                title: compactLabels ? nil : "Diff",
+                symbol: "arrow.uturn.backward",
+                background: pal.typeColor.withAlphaComponent(0.22),
+                foreground: pal.typeColor,
+                bold: true
+            )
+            wholeFileToolbarBtn.isEnabled = true
+            wholeFileToolbarBtn.alpha = 1.0
+        } else {
+            let canOpenFile = (liveReviewID != nil) && (activeDisplayCommit()?.files.isEmpty == false) && !activeCommitSHA().isEmpty
+            styleToolbarChip(
+                wholeFileToolbarBtn,
+                title: compactLabels ? nil : "Whole",
+                symbol: "doc.plaintext",
+                background: pal.railButtonBackground,
+                foreground: pal.textPrimary
+            )
+            wholeFileToolbarBtn.isEnabled = canOpenFile
+            wholeFileToolbarBtn.alpha = canOpenFile ? 1.0 : 0.4
+        }
+
+        let compareActive = (activeComparison != nil)
+        let compareBg = compareActive ? UIColor.systemIndigo.withAlphaComponent(0.28) : pal.railButtonBackground
+        let compareFg = compareActive ? UIColor.systemIndigo : pal.textPrimary
+        styleToolbarChip(
+            compareToolbarBtn,
+            title: compactLabels ? nil : "Compare",
+            symbol: "arrow.left.arrow.right",
+            background: compareBg,
+            foreground: compareFg,
+            bold: compareActive
+        )
+
+        // MARK: Right Zone — Agent Edits + Optional Approve / Reject / Push
+        if liveReviewID != nil {
+            editsToolbarBtn.isHidden = false
+            let queueCount = queuedCommentCountForCurrentCommit()
+            let isEditing = (bannerJob?.isRunning == true)
+            let editsTitle: String?
+            if compactLabels {
+                editsTitle = queueCount > 0 ? "\(queueCount)" : nil
+            } else if isEditing {
+                editsTitle = "Editing…"
+            } else if queueCount > 0 {
+                editsTitle = "Queue \(queueCount)"
+            } else {
+                editsTitle = "Edits"
+            }
+            let highlight = isEditing || queueCount > 0
+            styleToolbarChip(
+                editsToolbarBtn,
+                title: editsTitle,
+                symbol: "sparkles",
+                background: highlight ? pal.typeColor.withAlphaComponent(0.22) : pal.railButtonBackground,
+                foreground: highlight ? pal.typeColor : pal.textPrimary,
+                bold: highlight
+            )
+        } else {
+            editsToolbarBtn.isHidden = true
+        }
+
+        let showDecisions = preferences.showDecisionControls && isCurrentViewDecidable()
+        rejectToolbarBtn.isHidden = !showDecisions
+        approveToolbarBtn.isHidden = !showDecisions
+        if showDecisions {
+            let curDec = currentCommitDecision()
+            let isNo = (curDec == .no)
+            let isYes = (curDec == .yes)
+            styleToolbarChip(
+                rejectToolbarBtn,
+                title: compactDecisionLabels ? nil : "No",
+                symbol: "xmark",
+                background: isNo ? UIColor.systemRed.withAlphaComponent(0.32) : pal.railButtonBackground,
+                foreground: isNo ? UIColor.systemRed : pal.textMuted,
+                bold: isNo
+            )
+            styleToolbarChip(
+                approveToolbarBtn,
+                title: compactDecisionLabels ? nil : "Yes",
+                symbol: "checkmark",
+                background: isYes ? UIColor.systemGreen.withAlphaComponent(0.28) : pal.railButtonBackground,
+                foreground: isYes ? UIColor.systemGreen : pal.textMuted,
+                bold: isYes
+            )
+        }
+
+        let showPush = preferences.showDecisionControls && state.allCommitsApproved && diveStack.isEmpty
+        pushToolbarBtn.isHidden = !showPush
+        if showPush {
+            styleToolbarChip(
+                pushToolbarBtn,
+                title: compactLabels ? nil : "Push",
+                symbol: "arrow.up.circle.fill",
+                background: UIColor.systemGreen.withAlphaComponent(0.26),
+                foreground: UIColor.systemGreen,
+                bold: true
+            )
+        }
+
+        layoutBottomToolbarContents()
+    }
+
+    private func currentCommitDecision() -> CommitDecision {
+        if let cmp = activeComparison, case .perCommit = cmp.subMode,
+           let entry = cmp.currentEntry,
+           let idx = branchCommitIndex(forSHA: entry.commit.sha) {
+            return state.decisions[idx] ?? .undecided
+        }
+        return state.decisions[state.commitIndex] ?? .undecided
     }
 
     private func activeFilePath(for tok: RenderToken, in commit: Commit) -> String {
@@ -1330,6 +2161,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 self.diveStack.append(DiveFrame(title: path, filePath: path, sha: sha, fileContent: fc, savedScrollY: priorScroll))
                 self.state.pane = .closed
                 self.state.screen = .code
+                self.syncLayoutMetricsIfNeeded()
                 self.rebuildDisplayMap()
                 if let map = self.displayMap, let rowIdx = map.rowIndex(forLineNo: line) {
                     let targetY = max(0, map.rowTopY(rowIdx) - self.layoutMetrics.readingLineY)
@@ -1358,6 +2190,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             isPinchEvent = true
         } else {
             isPinchEvent = false
+        }
+        let isDirectDecision: Bool
+        if case .toggleCommitDecision = event {
+            isDirectDecision = true
+        } else {
+            isDirectDecision = false
         }
 
         // Special handling for Back / Home / Next while inside a `Go` dive stack or Compare Mode
@@ -1389,10 +2227,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 refreshAllUI()
                 return
             }
-            if key == .next && diveStack.isEmpty && state.screen == .code && activeComparison != nil {
+            if key == .next && diveStack.isEmpty && state.screen == .code {
                 let maxScroll = max(0, map.totalHeightPt - layoutMetrics.codeRect.height)
                 if state.scrollY >= maxScroll - 2.0 {
-                    if !isCurrentViewDecidable() {
+                    if !preferences.showDecisionControls || !isCurrentViewDecidable() {
                         state.pane = .closed
                         refreshAllUI()
                         return
@@ -1468,7 +2306,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             return
         case let .decisionRecorded(idx, dec):
             persistDecision(commitIndex: idx, decision: dec.rawValue)
-            if var cmp = activeComparison, case .perCommit = cmp.subMode, !state.allCommitsApproved {
+            if isDirectDecision {
+                showUndoToast(commitIndex: idx, decision: dec)
+            } else if var cmp = activeComparison, case .perCommit = cmp.subMode, !state.allCommitsApproved {
                 if cmp.entryIndex + 1 < cmp.visibleEntries.count {
                     cmp.entryIndex += 1
                     activeComparison = cmp
@@ -1487,7 +2327,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             }
         case let .decisionUndone(idx):
             persistDecision(commitIndex: idx, decision: "undo")
-            if var cmp = activeComparison,
+            hideUndoToast()
+            if !isDirectDecision,
+               var cmp = activeComparison,
                case .perCommit = cmp.subMode,
                let fixture,
                idx >= 0 && idx < fixture.commits.count {
@@ -1506,7 +2348,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         case .pushConfirmed:
             executePush()
         case .openMap:
-            openCommitPicker()
+            presentNavigator(tab: .commits)
         }
         refreshAllUI()
     }
@@ -1602,12 +2444,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         editPollTask?.cancel()
         peekTask?.cancel()
         compareTask?.cancel()
+        undoToastTask?.cancel()
         onDismissToInbox?()
     }
     @objc private func railKeyTouchDown(_ sender: UIButton) { railKeyDownAt[ObjectIdentifier(sender)] = CACurrentMediaTime() }
     @objc private func railKeyTouchCancel(_ sender: UIButton) { railKeyDownAt.removeValue(forKey: ObjectIdentifier(sender)) }
     @objc private func tapMap(_ sender: UIButton) { dispatch(.tapRailKey(.map, pressDurationMs: consumeRailPressMs(for: sender), nowMs: nowMs())) }
-    @objc private func tapHome(_ sender: UIButton) { dispatch(.tapRailKey(.home, pressDurationMs: consumeRailPressMs(for: sender), nowMs: nowMs())) }
     @objc private func tapPrev(_ sender: UIButton) { dispatch(.tapRailKey(.prev, pressDurationMs: consumeRailPressMs(for: sender), nowMs: nowMs())) }
     @objc private func tapBack(_ sender: UIButton) { dispatch(.tapRailKey(.back, pressDurationMs: consumeRailPressMs(for: sender), nowMs: nowMs())) }
     @objc private func tapNext(_ sender: UIButton) { dispatch(.tapRailKey(.next, pressDurationMs: consumeRailPressMs(for: sender), nowMs: nowMs())) }
@@ -1616,6 +2458,164 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     @objc private func tapUndo() { dispatch(.tapUndoDecision) }
     @objc private func tapDecisionYes() { dispatch(.tapDecisionButton(decision: .yes, nowMs: nowMs())) }
     @objc private func tapDecisionNo() { dispatch(.tapDecisionButton(decision: .no, nowMs: nowMs())) }
+
+    @objc private func tapClosePeek() {
+        guard state.pane != .closed else { return }
+        state.pane = .closed
+        triggerLivePeekIfNeeded()
+        refreshAllUI()
+    }
+
+    @objc private func tapToggleNavigator() {
+        if isNavigatorOpen {
+            dismissNavigator(animated: true)
+        } else {
+            presentNavigator(tab: navigatorActiveTab)
+        }
+    }
+
+    @objc private func tapCommitTitlePill() {
+        presentNavigator(tab: .commits)
+    }
+
+    @objc private func tapOpenNavigatorCommits() {
+        presentNavigator(tab: .commits)
+    }
+
+    @objc private func tapOpenNavigatorFiles() {
+        presentNavigator(tab: .files)
+    }
+
+    @objc private func tapNavigatorBackdrop() {
+        dismissNavigator(animated: true)
+    }
+
+    @objc private func swipeCloseNavigator() {
+        dismissNavigator(animated: true)
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === leftEdgePanGesture {
+            return !preferences.showThumbRail && !isNavigatorOpen && !edgeAuditEnabled && state.screen == .code
+        }
+        return true
+    }
+
+    @objc private func handleLeftEdgeSwipe(_ gr: UIScreenEdgePanGestureRecognizer) {
+        guard gr.state == .began,
+              !preferences.showThumbRail,
+              !isNavigatorOpen,
+              !edgeAuditEnabled,
+              state.screen == .code else {
+            return
+        }
+        presentNavigator(tab: navigatorActiveTab)
+    }
+
+    @objc private func tapDiveBack() {
+        guard !diveStack.isEmpty else { return }
+        let popped = diveStack.removeLast()
+        state.pane = .closed
+        state.screen = .code
+        triggerLivePeekIfNeeded()
+        syncLayoutMetricsIfNeeded()
+        rebuildDisplayMap()
+        let restoreY = diveStack.isEmpty ? savedDiffScrollY : popped.savedScrollY
+        state.scrollY = restoreY
+        refreshAllUI(targetScrollY: restoreY)
+    }
+
+    @objc private func tapReturnToDiffFromDive() {
+        guard !diveStack.isEmpty else { return }
+        diveStack.removeAll()
+        state.pane = .closed
+        state.screen = .code
+        triggerLivePeekIfNeeded()
+        syncLayoutMetricsIfNeeded()
+        rebuildDisplayMap()
+        state.scrollY = savedDiffScrollY
+        refreshAllUI(targetScrollY: savedDiffScrollY)
+    }
+
+    @objc private func tapToolbarWholeOrDiff() {
+        if !diveStack.isEmpty {
+            tapReturnToDiffFromDive()
+        } else {
+            tapOpenWholeFile()
+        }
+    }
+
+    @objc private func compareModeSegmentChanged(_ sender: UISegmentedControl) {
+        switch sender.selectedSegmentIndex {
+        case 0:
+            tapCompareNetDiff()
+        case 1:
+            tapComparePerCommit()
+        case 2:
+            if compareModeHasRange {
+                tapCompareRangeDiff()
+            }
+        default:
+            break
+        }
+    }
+
+    @objc private func tapToolbarReject() {
+        syncCommitIndexForCompareDecisionIfNeeded()
+        dispatch(.toggleCommitDecision(decision: .no))
+    }
+
+    @objc private func tapToolbarApprove() {
+        syncCommitIndexForCompareDecisionIfNeeded()
+        dispatch(.toggleCommitDecision(decision: .yes))
+    }
+
+    @objc private func tapToolbarPush() {
+        dispatch(.openPushCard)
+    }
+
+    private func syncCommitIndexForCompareDecisionIfNeeded() {
+        if let cmp = activeComparison,
+           case .perCommit = cmp.subMode,
+           let entry = cmp.currentEntry,
+           let realIdx = branchCommitIndex(forSHA: entry.commit.sha) {
+            state.commitIndex = realIdx
+        }
+    }
+
+    private func showUndoToast(commitIndex: Int, decision: CommitDecision) {
+        undoToastTask?.cancel()
+        let shortSha = (fixture != nil && commitIndex < fixture!.commits.count)
+            ? fixture!.commits[commitIndex].shortSha
+            : "commit"
+        let verb = (decision == .yes) ? "Approved" : "Rejected"
+        undoToastLabel.text = "\(verb) \(shortSha)"
+        undoToastView.isHidden = false
+        undoToastView.alpha = 0
+        view.bringSubviewToFront(undoToastView)
+        layoutUndoToastFrame()
+        UIView.animate(withDuration: 0.18) {
+            self.undoToastView.alpha = 1
+        }
+        undoToastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            self?.hideUndoToast()
+        }
+    }
+
+    private func hideUndoToast() {
+        undoToastTask?.cancel()
+        undoToastTask = nil
+        guard !undoToastView.isHidden else { return }
+        UIView.animate(withDuration: 0.16, animations: {
+            self.undoToastView.alpha = 0
+        }, completion: { _ in
+            if self.undoToastView.alpha < 0.05 {
+                self.undoToastView.isHidden = true
+            }
+        })
+    }
 
     @objc private func tapGoDive() {
         if showingRefsInPane {
@@ -1690,8 +2690,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     @objc private func tapOpenWholeFile() {
         guard let commit = activeDisplayCommit(), let map = displayMap, !commit.files.isEmpty else { return }
-        // Pick file currently at the reading line
-        let probeY = Double(codeCanvas.contentOffset.y) + layoutMetrics.readingLineY
+        let probeOffset = (preferences.showReadingGuide || preferences.showThumbRail)
+            ? layoutMetrics.readingLineY
+            : min(120.0, layoutMetrics.codeRect.height * 0.25)
+        let probeY = Double(codeCanvas.contentOffset.y) + probeOffset
         if let rowIdx = map.rowIndex(atY: probeY) {
             let row = map.rows[rowIdx]
             let targetFileIdx: Int
@@ -1926,17 +2928,6 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         exitCompareMode()
     }
 
-    @objc private func tapFlipRail() {
-        tunables.railSide = (tunables.railSide == .left) ? .right : .left
-        view.setNeedsLayout()
-    }
-
-    @objc private func tapToggleTheme() {
-        tunables.theme = (tunables.theme == "molokai") ? "light" : "molokai"
-        applyThemeToChrome()
-        refreshAllUI()
-    }
-
     @objc private func tapCopy() {
         let text: String?
         switch state.pane {
@@ -1951,28 +2942,68 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     private func applyThemeToChrome() {
         let pal = ThemePalette.forName(tunables.theme)
+        let style: UIUserInterfaceStyle = (tunables.theme.lowercased() == "light") ? .light : .dark
+        overrideUserInterfaceStyle = style
         view.backgroundColor = pal.background
+
         topBar.backgroundColor = pal.chromeBackground
+        topBarDivider.backgroundColor = pal.border.withAlphaComponent(0.55)
+        inboxButton.tintColor = pal.typeColor
+        navigatorButton.tintColor = pal.textPrimary
+        navigatorButton.backgroundColor = pal.railButtonBackground
+        commitTitleControl.backgroundColor = pal.railButtonBackground.withAlphaComponent(0.85)
+        commitTitleControl.layer.borderColor = pal.border.withAlphaComponent(0.5).cgColor
         scopeLabel.textColor = pal.textPrimary
+        commitTitleChevron.tintColor = pal.textMuted
+        textSizeButton.backgroundColor = pal.railButtonBackground
+
+        contextSubBarDivider.backgroundColor = pal.border.withAlphaComponent(0.55)
+
         railView.backgroundColor = pal.chromeBackground
+        railDivider.backgroundColor = pal.border.withAlphaComponent(0.5)
+        for btn in [mapButton, prevButton, backButton] {
+            btn.backgroundColor = pal.railButtonBackground
+            var cfg = btn.configuration ?? UIButton.Configuration.plain()
+            cfg.baseForegroundColor = pal.textPrimary
+            btn.configuration = cfg
+        }
+        nextButton.backgroundColor = pal.typeColor.withAlphaComponent(0.22)
+        var nextCfg = nextButton.configuration ?? UIButton.Configuration.plain()
+        nextCfg.baseForegroundColor = pal.textPrimary
+        nextButton.configuration = nextCfg
+
         stripView.backgroundColor = pal.chromeBackground
+        stripDivider.backgroundColor = pal.border.withAlphaComponent(0.55)
+        commitStepperBox.backgroundColor = pal.railButtonBackground
+
         peekPane.backgroundColor = pal.paneBackground
-        peekPane.layer.borderColor = pal.pickHighlightStroke.cgColor
+        peekPane.layer.borderColor = pal.pickHighlightStroke.withAlphaComponent(0.85).cgColor
+        peekCloseButton.tintColor = pal.textMuted
+        peekCloseButton.backgroundColor = pal.railButtonBackground
         peekSourceLabel.textColor = pal.typeColor
+        peekActionDivider.backgroundColor = pal.border.withAlphaComponent(0.55)
         if state.pane == .closed {
             peekBodyText.textColor = pal.textPrimary
         }
+
+        undoToastView.backgroundColor = pal.paneBackground
+        undoToastView.layer.borderColor = pal.border.cgColor
+        undoToastLabel.textColor = pal.textPrimary
+        undoToastButton.setTitleColor(pal.typeColor, for: .normal)
+
+        navigatorContainer.backgroundColor = pal.paneBackground
+        navigatorHostVC?.overrideUserInterfaceStyle = (tunables.theme.lowercased() == "light") ? .light : .dark
+
         decisionCard.backgroundColor = pal.background
         decisionTitleLabel.textColor = pal.textPrimary
         decisionStatsLabel.textColor = pal.textMuted
         backToCodeButton.tintColor = pal.typeColor
+
         pushCard.backgroundColor = pal.background
         pushTitleLabel.textColor = pal.textPrimary
-        for btn in [mapButton, homeButton, prevButton, backButton] {
-            btn.backgroundColor = pal.railButtonBackground
-            btn.setTitleColor(pal.textPrimary, for: .normal)
-        }
-        nextButton.setTitleColor(pal.textPrimary, for: .normal)
+        pushStatusLabel.textColor = pal.textMuted
+        pushBackToCodeButton.tintColor = pal.typeColor
+
         agentBanner.backgroundColor = pal.paneBackground
         agentBannerLabel.textColor = pal.textPrimary
         agentSpinner.color = pal.typeColor
@@ -1981,7 +3012,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             btn.backgroundColor = pal.railButtonBackground
             btn.setTitleColor(pal.textPrimary, for: .normal)
         }
+
         updateTextSizeButtonAppearance()
+        updateContextSubBar()
+        updateBottomToolbar()
         updateAgentBanner()
     }
 
@@ -1989,8 +3023,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         let pal = ThemePalette.forName(tunables.theme)
         let effectiveDefault = preferences.effectiveFontSize(for: serverTunables)
         let isUnsaved = (state.fontSizePt != effectiveDefault)
-        textSizeButton.setTitle(isUnsaved ? "\(state.fontSizePt)pt*" : "\(state.fontSizePt)pt", for: .normal)
-        textSizeButton.tintColor = isUnsaved ? pal.typeColor : pal.textMuted
+        textSizeButton.setTitle("Aa", for: .normal)
+        textSizeButton.setTitleColor(isUnsaved ? pal.typeColor : pal.textPrimary, for: .normal)
     }
 
     private func saveDefaultFontSizePreference(_ savedPt: Int?) {
@@ -2003,7 +3037,22 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         tunables = preferences.applying(to: updated)
     }
 
+    private func currentScopeHasExpandedContext() -> Bool {
+        guard let ctx = currentDiffContext(),
+              let perFile = contextExpansionsByScope[ctx.scopeKey] else {
+            return false
+        }
+        return perFile.values.contains(where: { $0.hasRevealedContext })
+    }
+
     @objc private func openTextSizePopover() {
+        let map = displayMap
+        let collapsibleCount = (diveStack.isEmpty && state.screen == .code) ? (map?.collapsibleFileIndices.count ?? 0) : 0
+        let collapsedCount = (diveStack.isEmpty && state.screen == .code && map != nil)
+            ? map!.collapsedFiles.intersection(map!.collapsibleFileIndices).count
+            : 0
+        let hasExpanded = diveStack.isEmpty && currentScopeHasExpandedContext()
+
         let popoverView = TextSizePopoverView(
             currentFontSizePt: state.fontSizePt,
             savedDefaultFontSizePt: preferences.defaultFontSizePt,
@@ -2012,6 +3061,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             minFontSizePt: tunables.minFontSizePt,
             maxFontSizePt: tunables.maxFontSizePt,
             serverDefaultFontSizePt: serverTunables.fontSizePt,
+            currentTheme: tunables.theme,
+            showDecisionControls: preferences.showDecisionControls,
+            showReadingGuide: preferences.showReadingGuide,
+            showThumbRail: preferences.showThumbRail,
+            railSide: tunables.railSide,
+            collapsibleFileCount: collapsibleCount,
+            collapsedFileCount: collapsedCount,
+            hasExpandedContext: hasExpanded,
             onPreviewFontSize: { [weak self] targetPt in
                 guard let self else { return 0 }
                 self.dispatch(.setFontSize(pt: targetPt))
@@ -2027,46 +3084,73 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 self.preferences.autoSaveFontSize = enabled
                 ReaderPreferencesStore.save(self.preferences)
                 self.refreshAllUI()
+            },
+            onSetTheme: { [weak self] newTheme in
+                guard let self else { return }
+                let normalized = ReaderPreferences.normalizeTheme(newTheme) ?? "molokai"
+                self.preferences.preferredTheme = normalized
+                ReaderPreferencesStore.save(self.preferences)
+                self.tunables.theme = normalized
+                self.applyThemeToChrome()
+                self.presentedViewController?.overrideUserInterfaceStyle = (normalized == "light") ? .light : .dark
+                self.refreshAllUI()
+            },
+            onSetShowDecisionControls: { [weak self] enabled in
+                guard let self else { return }
+                self.preferences.showDecisionControls = enabled
+                ReaderPreferencesStore.save(self.preferences)
+                self.refreshAllUI()
+            },
+            onSetShowReadingGuide: { [weak self] enabled in
+                guard let self else { return }
+                self.preferences.showReadingGuide = enabled
+                ReaderPreferencesStore.save(self.preferences)
+                self.refreshAllUI()
+            },
+            onSetShowThumbRail: { [weak self] enabled in
+                guard let self else { return 0 }
+                self.preferences.showThumbRail = enabled
+                ReaderPreferencesStore.save(self.preferences)
+                self.syncLayoutMetricsIfNeeded()
+                self.view.setNeedsLayout()
+                self.refreshAllUI()
+                return self.displayMap?.metrics.columns ?? self.currentMetrics().columns
+            },
+            onSetRailSide: { [weak self] side in
+                guard let self else { return }
+                self.preferences.preferredRailSide = side
+                ReaderPreferencesStore.save(self.preferences)
+                self.tunables.railSide = side
+                self.view.setNeedsLayout()
+                self.refreshAllUI()
+            },
+            onCollapseAllFiles: { [weak self] collapsed in
+                self?.dispatch(.setAllFilesCollapsed(collapsed: collapsed))
+            },
+            onResetExpandedContext: { [weak self] in
+                self?.resetExpandedContextForCurrentScope()
+            },
+            onOpenDiagnostics: { [weak self] in
+                guard let self else { return }
+                if self.presentedViewController != nil {
+                    self.dismiss(animated: true) { [weak self] in
+                        self?.openStage1Lab()
+                    }
+                } else {
+                    self.openStage1Lab()
+                }
             }
         )
         let host = UIHostingController(rootView: popoverView)
         host.overrideUserInterfaceStyle = (tunables.theme.lowercased() == "light") ? .light : .dark
         host.modalPresentationStyle = .popover
-        host.preferredContentSize = CGSize(width: 330, height: 390)
+        host.preferredContentSize = CGSize(width: 340, height: 560)
         if let pop = host.popoverPresentationController {
             pop.sourceView = textSizeButton
             pop.sourceRect = textSizeButton.bounds
             pop.permittedArrowDirections = .up
         }
         present(host, animated: true)
-    }
-
-    private func appendFileCollapseActions(to sheet: UIAlertController) {
-        guard diveStack.isEmpty,
-              state.screen == .code,
-              let map = displayMap,
-              !map.collapsibleFileIndices.isEmpty else { return }
-        let total = map.collapsibleFileIndices.count
-        let collapsedCount = map.collapsedFiles.intersection(map.collapsibleFileIndices).count
-        if collapsedCount < total {
-            let title = (total == 1) ? "Collapse File Diff" : "Collapse All Files (\(total))"
-            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
-                self?.dispatch(.setAllFilesCollapsed(collapsed: true))
-            })
-        }
-        if collapsedCount > 0 {
-            let title = (total == 1) ? "Expand File Diff" : "Expand All Files (\(collapsedCount) collapsed)"
-            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
-                self?.dispatch(.setAllFilesCollapsed(collapsed: false))
-            })
-        }
-        if let ctx = currentDiffContext(),
-           let perFile = contextExpansionsByScope[ctx.scopeKey],
-           perFile.values.contains(where: { $0.hasRevealedContext }) {
-            sheet.addAction(UIAlertAction(title: "Reset Expanded Context", style: .default) { [weak self] _ in
-                self?.resetExpandedContextForCurrentScope()
-            })
-        }
     }
 
     private func resetExpandedContextForCurrentScope() {
@@ -2305,107 +3389,301 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         }
     }
 
-    private func openCommitPicker() {
-        guard let fixture else { return }
+    // MARK: - Slide-Over Navigator Drawer (Commits & Files)
+
+    private func activeVisibleFileIndex() -> Int? {
+        guard diveStack.isEmpty, let map = displayMap else { return nil }
+        let probeY = Double(codeCanvas.contentOffset.y) + 24.0
+        guard let rowIdx = map.rowIndex(atY: probeY) else { return nil }
+        return map.fileIndex(forRowIndex: rowIdx)
+    }
+
+    private func buildNavigatorRootView(tab: NavigatorTab) -> ReviewNavigatorView {
+        let repoName = liveDetail?.repoName ?? fixture?.repoName ?? "revue"
+        let branchName = liveDetail?.branch ?? "HEAD"
+        let isLight = (tunables.theme.lowercased() == "light")
+
+        // Build commit items
+        var commitItems: [NavigatorCommitItem] = []
+        var compareHeader: NavigatorCompareHeader? = nil
+        var showingAllCompareEntries = false
+
         if let cmp = activeComparison {
             let r = cmp.response
-            let sheet = UIAlertController(
-                title: "Compare vs \(formatCompareTargetLabel(r))",
-                message: "\(r.relation) • +\(r.summary.netAdded) -\(r.summary.netDeleted) (\(r.summary.netFiles) files)",
-                preferredStyle: .actionSheet
+            let activeMode: String
+            switch cmp.subMode {
+            case .netDiff:
+                activeMode = "net"
+            case let .perCommit(show):
+                activeMode = "commits"
+                showingAllCompareEntries = show
+            case .rangeDiff:
+                activeMode = "range"
+            }
+            compareHeader = NavigatorCompareHeader(
+                targetLabel: formatCompareTargetLabel(r),
+                relation: r.relation,
+                unchangedCount: r.summary.unchanged,
+                showingUnchanged: showingAllCompareEntries,
+                activeMode: activeMode,
+                hasRangeDiff: (r.rangeDiffText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false),
+                netAdded: r.summary.netAdded,
+                netDeleted: r.summary.netDeleted,
+                netFiles: r.summary.netFiles
             )
-            if onDismissToInbox != nil {
-                sheet.addAction(UIAlertAction(title: "← Back to Inbox", style: .default) { [weak self] _ in
-                    self?.onDismissToInbox?()
-                })
-            }
-            if liveReviewID != nil {
-                sheet.addAction(UIAlertAction(title: "Agent Edits & Queue...", style: .default) { [weak self] _ in
-                    self?.tapOpenAgentJobs()
-                })
-            }
-            appendFileCollapseActions(to: sheet)
-            sheet.addAction(UIAlertAction(title: "Net Diff (+\(r.summary.netAdded) -\(r.summary.netDeleted))", style: .default) { [weak self] _ in
-                self?.setCompareSubMode(.netDiff)
-            })
-            if let rd = r.rangeDiffText, !rd.isEmpty {
-                sheet.addAction(UIAlertAction(title: "git range-diff", style: .default) { [weak self] _ in
-                    self?.setCompareSubMode(.rangeDiff)
-                })
-            }
-            let showingAll: Bool
-            if case let .perCommit(show) = cmp.subMode {
-                showingAll = show
+            let entriesToList: [CompareEntry]
+            if showingAllCompareEntries {
+                entriesToList = r.entries
             } else {
-                showingAll = false
-            }
-            if r.summary.unchanged > 0 {
-                let toggleLabel = showingAll
-                    ? "Hide Unchanged Commits (\(r.summary.unchanged))"
-                    : "Show All Commits (+\(r.summary.unchanged) unchanged)"
-                sheet.addAction(UIAlertAction(title: toggleLabel, style: .default) { [weak self] _ in
-                    self?.setCompareSubMode(.perCommit(showUnchanged: !showingAll), entryIndex: 0)
-                })
-            }
-            let entriesToList = showingAll ? r.entries : {
                 let changed = r.entries.filter { $0.status != "unchanged" }
-                return changed.isEmpty ? r.entries : changed
-            }()
+                entriesToList = changed.isEmpty ? r.entries : changed
+            }
             for (idx, entry) in entriesToList.enumerated() {
-                var decTag = ""
+                let dec: CommitDecision
                 if let realIdx = branchCommitIndex(forSHA: entry.commit.sha) {
-                    let dec = state.decisions[realIdx] ?? .undecided
-                    if dec != .undecided {
-                        decTag = " [\(dec.rawValue)]"
-                    }
+                    dec = state.decisions[realIdx] ?? .undecided
+                } else {
+                    dec = .undecided
                 }
-                let label = "\(idx + 1). [\(entry.status)]\(decTag) \(entry.commit.shortSha) \(entry.commit.subject)"
-                sheet.addAction(UIAlertAction(title: label, style: .default) { [weak self] _ in
-                    self?.setCompareSubMode(.perCommit(showUnchanged: showingAll), entryIndex: idx)
-                })
+                let added = entry.commit.files.reduce(0) { $0 + $1.added }
+                let deleted = entry.commit.files.reduce(0) { $0 + $1.deleted }
+                let cmtCount = reviewComments.filter { $0.isActionable && $0.commitSha == entry.commit.sha }.count
+                let selected: Bool
+                if case .perCommit = cmp.subMode {
+                    selected = (cmp.entryIndex == idx)
+                } else {
+                    selected = false
+                }
+                commitItems.append(NavigatorCommitItem(
+                    id: "cmp:\(idx):\(entry.commit.sha)",
+                    index: idx,
+                    shortSha: entry.commit.shortSha,
+                    subject: entry.commit.subject,
+                    fileCount: entry.commit.files.count,
+                    added: added,
+                    deleted: deleted,
+                    decision: dec,
+                    statusTag: entry.status,
+                    commentCount: cmtCount,
+                    isSelected: selected
+                ))
             }
-            sheet.addAction(UIAlertAction(title: "Change Target Commit...", style: .default) { [weak self] _ in
-                self?.tapOpenComparePicker()
-            })
-            sheet.addAction(UIAlertAction(title: "Exit Compare → Full Branch", style: .destructive) { [weak self] _ in
-                self?.exitCompareMode()
-            })
-            sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-            if let pop = sheet.popoverPresentationController {
-                pop.sourceView = mapButton
-                pop.sourceRect = mapButton.bounds
+        } else if let fixture {
+            for (idx, c) in fixture.commits.enumerated() {
+                let added = c.files.reduce(0) { $0 + $1.added }
+                let deleted = c.files.reduce(0) { $0 + $1.deleted }
+                let commitKey = currentBranchCommitMeta(forSha: c.sha)?.commitKey
+                let cmtCount = reviewComments.filter { item in
+                    guard item.isActionable else { return false }
+                    if item.commitSha == c.sha { return true }
+                    if let commitKey, !commitKey.isEmpty, item.commitKey == commitKey { return true }
+                    return false
+                }.count
+                commitItems.append(NavigatorCommitItem(
+                    id: "cmt:\(idx):\(c.sha)",
+                    index: idx,
+                    shortSha: c.shortSha,
+                    subject: c.subject,
+                    fileCount: c.files.count,
+                    added: added,
+                    deleted: deleted,
+                    decision: state.decisions[idx] ?? .undecided,
+                    statusTag: nil,
+                    commentCount: cmtCount,
+                    isSelected: (idx == state.commitIndex)
+                ))
             }
-            present(sheet, animated: true)
-            return
         }
 
-        let sheet = UIAlertController(title: "Commits (\(fixture.repoName))", message: nil, preferredStyle: .actionSheet)
-        if onDismissToInbox != nil {
-            sheet.addAction(UIAlertAction(title: "← Back to Inbox", style: .default) { [weak self] _ in
-                self?.onDismissToInbox?()
-            })
+        // Build file items for active display commit
+        var fileItems: [NavigatorFileItem] = []
+        let activeFileIdx = activeVisibleFileIndex()
+        let commitComments = commentsForCurrentCommit().filter(\.isActionable)
+        if let displayCommit = activeDisplayCommit() {
+            let scopeKey = currentDiffContext()?.scopeKey ?? displayCommit.sha
+            let collapsedSet = state.collapsedFiles(forScope: scopeKey)
+            let collapsibleSet = displayMap?.collapsibleFileIndices ?? []
+            for (fi, file) in displayCommit.files.enumerated() {
+                let cCount = commitComments.filter { $0.filePath == file.path }.count
+                let isCollapsible = diveStack.isEmpty && collapsibleSet.contains(fi)
+                fileItems.append(NavigatorFileItem(
+                    id: "file:\(fi):\(file.path)",
+                    fileIndex: fi,
+                    path: file.path,
+                    oldPath: file.oldPath,
+                    change: file.change,
+                    added: file.added,
+                    deleted: file.deleted,
+                    isCollapsed: collapsedSet.contains(fi),
+                    isCollapsible: isCollapsible,
+                    commentCount: cCount,
+                    isActive: (activeFileIdx == fi)
+                ))
+            }
         }
-        if liveReviewID != nil {
-            sheet.addAction(UIAlertAction(title: "Agent Edits & Queue...", style: .default) { [weak self] _ in
-                self?.tapOpenAgentJobs()
-            })
-            sheet.addAction(UIAlertAction(title: "Diff Against Existing Commit...", style: .default) { [weak self] _ in
+
+        let showUnchangedFlag = showingAllCompareEntries
+        return ReviewNavigatorView(
+            repoName: repoName,
+            branchName: branchName,
+            initialTab: tab,
+            commits: commitItems,
+            files: fileItems,
+            compareHeader: compareHeader,
+            hasExpandedContext: diveStack.isEmpty && currentScopeHasExpandedContext(),
+            showDecisionBadges: preferences.showDecisionControls,
+            canPush: state.allCommitsApproved && (liveReviewID != nil || preferences.showDecisionControls),
+            isLightTheme: isLight,
+            onSelectCommit: { [weak self] idx in
+                guard let self else { return }
+                if self.activeComparison != nil {
+                    self.setCompareSubMode(.perCommit(showUnchanged: showUnchangedFlag), entryIndex: idx)
+                } else {
+                    self.dispatch(.selectCommit(index: idx))
+                }
+            },
+            onSelectFile: { [weak self] fileIndex in
+                self?.jumpToFile(fileIndex: fileIndex)
+            },
+            onToggleFileCollapse: { [weak self] fileIndex in
+                self?.dispatch(.tapFileHeader(fileIndex: fileIndex, pressDurationMs: 0))
+            },
+            onCollapseAllFiles: { [weak self] collapsed in
+                self?.dispatch(.setAllFilesCollapsed(collapsed: collapsed))
+            },
+            onResetExpandedContext: { [weak self] in
+                self?.resetExpandedContextForCurrentScope()
+            },
+            onSelectCompareNet: { [weak self] in
+                self?.setCompareSubMode(.netDiff)
+            },
+            onSelectCompareRange: { [weak self] in
+                self?.setCompareSubMode(.rangeDiff)
+            },
+            onToggleShowUnchanged: { [weak self] in
+                self?.setCompareSubMode(.perCommit(showUnchanged: !showUnchangedFlag), entryIndex: 0)
+            },
+            onChangeCompareTarget: { [weak self] in
                 self?.tapOpenComparePicker()
+            },
+            onExitCompare: { [weak self] in
+                self?.exitCompareMode()
+            },
+            onOpenPush: { [weak self] in
+                self?.dispatch(.openPushCard)
+            },
+            onChangeTab: { [weak self] tab in
+                self?.navigatorActiveTab = tab
+            },
+            onClose: { [weak self] in
+                self?.dismissNavigator(animated: true)
+            }
+        )
+    }
+
+    private func refreshNavigatorDrawerContent() {
+        let rootView = buildNavigatorRootView(tab: navigatorActiveTab)
+        if let existing = navigatorHostVC {
+            existing.rootView = rootView
+            existing.overrideUserInterfaceStyle = (tunables.theme.lowercased() == "light") ? .light : .dark
+        } else {
+            let host = UIHostingController(rootView: rootView)
+            host.overrideUserInterfaceStyle = (tunables.theme.lowercased() == "light") ? .light : .dark
+            host.view.backgroundColor = .clear
+            addChild(host)
+            navigatorContainer.addSubview(host.view)
+            host.didMove(toParent: self)
+            navigatorHostVC = host
+        }
+        navigatorHostVC?.view.frame = navigatorContainer.bounds
+    }
+
+    private func presentNavigator(tab: NavigatorTab) {
+        navigatorActiveTab = tab
+        if state.pane != .closed {
+            state.pane = .closed
+            peekPane.isHidden = true
+            triggerLivePeekIfNeeded()
+        }
+        refreshNavigatorDrawerContent()
+
+        view.bringSubviewToFront(navigatorBackdrop)
+        view.bringSubviewToFront(navigatorContainer)
+        navigatorBackdrop.isHidden = false
+        navigatorContainer.isHidden = false
+
+        let topY = CGFloat(layoutMetrics.statusHeight)
+        let h = max(120, view.bounds.height - topY)
+        let drawerW = min(340, max(280, view.bounds.width * 0.44))
+        navigatorBackdrop.frame = CGRect(x: 0, y: topY, width: view.bounds.width, height: h)
+        if !isNavigatorOpen {
+            navigatorContainer.frame = CGRect(x: -drawerW, y: topY, width: drawerW, height: h)
+            navigatorHostVC?.view.frame = navigatorContainer.bounds
+        }
+        isNavigatorOpen = true
+
+        UIView.animate(
+            withDuration: 0.24,
+            delay: 0,
+            usingSpringWithDamping: 0.92,
+            initialSpringVelocity: 0.3,
+            options: [.curveEaseOut, .beginFromCurrentState]
+        ) {
+            self.navigatorBackdrop.alpha = 1
+            self.navigatorContainer.frame = CGRect(x: 0, y: topY, width: drawerW, height: h)
+            self.navigatorHostVC?.view.frame = self.navigatorContainer.bounds
+        }
+    }
+
+    private func dismissNavigator(animated: Bool) {
+        guard isNavigatorOpen || !navigatorContainer.isHidden else { return }
+        isNavigatorOpen = false
+        let topY = CGFloat(layoutMetrics.statusHeight)
+        let h = max(120, view.bounds.height - topY)
+        let drawerW = navigatorContainer.bounds.width > 0 ? navigatorContainer.bounds.width : 310
+
+        let finish: @MainActor () -> Void = {
+            self.navigatorBackdrop.isHidden = true
+            self.navigatorContainer.isHidden = true
+        }
+        if animated {
+            UIView.animate(withDuration: 0.2, delay: 0, options: [.curveEaseIn, .beginFromCurrentState], animations: {
+                self.navigatorBackdrop.alpha = 0
+                self.navigatorContainer.frame = CGRect(x: -drawerW, y: topY, width: drawerW, height: h)
+            }, completion: { _ in
+                if !self.isNavigatorOpen {
+                    finish()
+                }
             })
+        } else {
+            navigatorBackdrop.alpha = 0
+            navigatorContainer.frame = CGRect(x: -drawerW, y: topY, width: drawerW, height: h)
+            finish()
         }
-        appendFileCollapseActions(to: sheet)
-        for (idx, c) in fixture.commits.enumerated() {
-            let mark = (state.decisions[idx] ?? .undecided).rawValue
-            sheet.addAction(UIAlertAction(title: "\(idx + 1). [\(mark)] \(c.shortSha) \(c.subject)", style: .default) { [weak self] _ in
-                self?.dispatch(.selectCommit(index: idx))
-            })
+    }
+
+    private func jumpToFile(fileIndex: Int) {
+        state.screen = .code
+        state.pane = .closed
+        triggerLivePeekIfNeeded()
+        if !diveStack.isEmpty {
+            diveStack.removeAll()
+            syncLayoutMetricsIfNeeded()
+            rebuildDisplayMap()
         }
-        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        if let pop = sheet.popoverPresentationController {
-            pop.sourceView = mapButton
-            pop.sourceRect = mapButton.bounds
+        if let scopeKey = currentDiffContext()?.scopeKey,
+           state.isFileCollapsed(fileIndex, inScope: scopeKey) {
+            state.toggleFileCollapsed(fileIndex, inScope: scopeKey)
+            rebuildDisplayMap()
         }
-        present(sheet, animated: true)
+        guard let map = displayMap, let topY = map.fileHeaderTopY(forFileIndex: fileIndex) else {
+            refreshAllUI()
+            return
+        }
+        let maxScroll = max(0, map.totalHeightPt - layoutMetrics.codeRect.height)
+        let clampedY = max(0, min(maxScroll, topY))
+        state.scrollY = clampedY
+        refreshAllUI(targetScrollY: clampedY)
     }
 
     @objc private func openStage1Lab() {

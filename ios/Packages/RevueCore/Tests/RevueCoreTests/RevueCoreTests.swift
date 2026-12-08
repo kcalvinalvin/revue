@@ -1867,6 +1867,112 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(leadAnchored, 0, accuracy: 0.01)
     }
 
+    func testFullWidthDockLayoutAndOptionalRailWithSubBar() {
+        let t = Tunables.default
+        let full = LayoutMetrics.compute(
+            sceneWidth: 756,
+            sceneHeight: 1158,
+            tunables: t,
+            safeAreaTop: 24,
+            safeAreaBottom: 20,
+            topBarHeight: 46,
+            subBarHeight: 40,
+            bottomBarHeight: 52,
+            showRail: false,
+            fullWidthBars: true
+        )
+        XCTAssertEqual(full.railRect.width, 0, accuracy: 0.01)
+        XCTAssertEqual(full.topBarRect, Rect2D(x: 0, y: 0, width: 756, height: 70))
+        XCTAssertEqual(full.subBarRect, Rect2D(x: 0, y: 70, width: 756, height: 40))
+        XCTAssertEqual(full.gutterRect.minX, 0, accuracy: 0.01)
+        XCTAssertEqual(full.codeRect.minX, 44, accuracy: 0.01)
+        XCTAssertEqual(full.codeRect.width, 712, accuracy: 0.01)
+        XCTAssertEqual(full.codeRect.minY, 110, accuracy: 0.01)
+        XCTAssertEqual(full.stripRect, Rect2D(x: 0, y: 1086, width: 756, height: 72))
+        XCTAssertEqual(full.safeAreaBottom, 20, accuracy: 0.01)
+
+        // With optional thumb rail enabled in fullWidthBars mode, top & bottom bars stay full width (no bottom-left L-gap)
+        let withRail = LayoutMetrics.compute(
+            sceneWidth: 756,
+            sceneHeight: 1158,
+            tunables: t,
+            safeAreaTop: 24,
+            safeAreaBottom: 20,
+            topBarHeight: 46,
+            subBarHeight: 0,
+            bottomBarHeight: 52,
+            showRail: true,
+            fullWidthBars: true
+        )
+        XCTAssertEqual(withRail.topBarRect.width, 756, accuracy: 0.01)
+        XCTAssertEqual(withRail.stripRect.minX, 0, accuracy: 0.01)
+        XCTAssertEqual(withRail.stripRect.width, 756, accuracy: 0.01)
+        XCTAssertEqual(withRail.railRect.minY, 70, accuracy: 0.01)
+        XCTAssertEqual(withRail.railRect.maxY, withRail.stripRect.minY, accuracy: 0.01)
+        XCTAssertEqual(withRail.codeRect.width, 640, accuracy: 0.01)
+    }
+
+    func testExtendedReaderPreferencesAndDirectDecisionToggle() throws {
+        // Legacy JSON missing newly added chrome preferences decodes cleanly with safe defaults
+        let legacyJSON = #"{"defaultFontSizePt":13,"autoSaveFontSize":false,"preferredAgentBackend":"claude"}"#
+        let decodedLegacy = try JSONDecoder().decode(ReaderPreferences.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.defaultFontSizePt, 13)
+        XCTAssertFalse(decodedLegacy.autoSaveFontSize)
+        XCTAssertEqual(decodedLegacy.preferredAgentBackend, "claude")
+        XCTAssertNil(decodedLegacy.preferredTheme)
+        XCTAssertFalse(decodedLegacy.showThumbRail)
+        XCTAssertFalse(decodedLegacy.showReadingGuide)
+        XCTAssertFalse(decodedLegacy.showDecisionControls)
+
+        // Full preferences apply theme and railSide onto server tunables
+        let custom = ReaderPreferences(
+            defaultFontSizePt: 14,
+            autoSaveFontSize: true,
+            preferredAgentBackend: "agy",
+            preferredTheme: "light",
+            showThumbRail: true,
+            preferredRailSide: .right,
+            showReadingGuide: true,
+            showDecisionControls: true
+        )
+        let applied = custom.applying(to: .default)
+        XCTAssertEqual(applied.fontSizePt, 14)
+        XCTAssertEqual(applied.theme, "light")
+        XCTAssertEqual(applied.railSide, .right)
+
+        // Direct toolbar decision toggle does not hijack screen into full-screen decisionCard
+        let line = DiffLine(kind: "add", oldNo: nil, newNo: 1, text: "var x = 1", spans: nil)
+        let commit = Commit(
+            sha: "abc", shortSha: "abc", subject: "test", body: "", author: "a", authoredAt: "2026",
+            files: [DiffFile(path: "a.go", oldPath: nil, change: "added", language: "go", notes: nil, added: 1, deleted: 0,
+                             hunks: [DiffHunk(oldStart: 0, oldCount: 0, newStart: 1, newCount: 1, section: nil, lines: [line])])]
+        )
+        let layout = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: applied, showRail: false, fullWidthBars: true)
+        let map = DisplayMap.build(commit: commit, metrics: GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: 14, tabWidth: 4))
+        var state = ReviewState(commitCount: 1, tunables: applied)
+
+        // Cannot open push card before approval
+        XCTAssertEqual(GestureReducer.reduce(state: &state, event: .openPushCard, map: map, layout: layout, tunables: applied), .none)
+        XCTAssertEqual(state.screen, .code)
+
+        // Approve toggles on cleanly while staying on .code
+        let rec = GestureReducer.reduce(state: &state, event: .toggleCommitDecision(decision: .yes), map: map, layout: layout, tunables: applied)
+        XCTAssertEqual(rec, .decisionRecorded(commitIndex: 0, decision: .yes))
+        XCTAssertEqual(state.screen, .code)
+        XCTAssertTrue(state.allCommitsApproved)
+
+        // Now openPushCard transitions cleanly into two-tap Push card
+        _ = GestureReducer.reduce(state: &state, event: .openPushCard, map: map, layout: layout, tunables: applied)
+        XCTAssertEqual(state.screen, .pushCard(pushPressedAtMs: nil, pushButtonPoint: nil))
+
+        // Return to code and tap Yes again -> toggles back to undecided
+        _ = GestureReducer.reduce(state: &state, event: .tapReturnToCode, map: map, layout: layout, tunables: applied)
+        let undone = GestureReducer.reduce(state: &state, event: .toggleCommitDecision(decision: .yes), map: map, layout: layout, tunables: applied)
+        XCTAssertEqual(undone, .decisionUndone(commitIndex: 0))
+        XCTAssertEqual(state.decisions[0], .undecided)
+        XCTAssertFalse(state.allCommitsApproved)
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -1893,5 +1999,7 @@ final class RevueCoreTests: XCTestCase {
         ("testAgentEditModelsDecodeNullFieldsAndAnchorExtraction", testAgentEditModelsDecodeNullFieldsAndAnchorExtraction),
         ("testDiffContextExpansionLeadingInterHunkMergeAndTrailingEOF", testDiffContextExpansionLeadingInterHunkMergeAndTrailingEOF),
         ("testHunkContextTapGestureSafetyAndScrollAnchoring", testHunkContextTapGestureSafetyAndScrollAnchoring),
+        ("testFullWidthDockLayoutAndOptionalRailWithSubBar", testFullWidthDockLayoutAndOptionalRailWithSubBar),
+        ("testExtendedReaderPreferencesAndDirectDecisionToggle", testExtendedReaderPreferencesAndDirectDecisionToggle),
     ]
 }

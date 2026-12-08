@@ -462,6 +462,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     private let stickyHeaderLayer = CodeRowLayer()
     private var activeStickyHeader: StickyFileHeaderLayout?
     private var stickyHeadersEnabled: Bool = true
+    private var showReadingLine: Bool = false
     private var isConfiguring: Bool = false
     private let loupeView = UILabel()
 
@@ -506,6 +507,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         rowsContainer.isUserInteractionEnabled = false
 
         readingLineLayer.backgroundColor = palette.readingLineColor.cgColor
+        readingLineLayer.isHidden = true
         layer.addSublayer(readingLineLayer)
 
         stickyHeaderLayer.isStickyOverlay = true
@@ -549,6 +551,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         pickedToken: RenderToken?,
         commentedRows: Set<Int> = [],
         stickyHeadersEnabled: Bool = true,
+        showReadingLine: Bool = false,
         targetScrollOffsetY: CGFloat? = nil
     ) {
         let t0 = CACurrentMediaTime()
@@ -570,9 +573,11 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         self.tunables = tunables
         self.gutterWidth = gutterWidth
         self.stickyHeadersEnabled = stickyHeadersEnabled
+        self.showReadingLine = showReadingLine
         self.palette = ThemePalette.forName(tunables.theme)
         self.backgroundColor = palette.background
         self.readingLineLayer.backgroundColor = palette.readingLineColor.cgColor
+        self.readingLineLayer.isHidden = !showReadingLine
         self.loupeGesture?.minimumPressDuration = Double(max(100, tunables.loupeDelayMs)) / 1000.0
 
         let fontChanged = prevFontSize != map.metrics.fontSizePt || prevFontFamily != tunables.fontFamily
@@ -658,6 +663,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     }
 
     func updateReadingLine(y: CGFloat) {
+        guard showReadingLine else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         readingLineLayer.frame = CGRect(x: gutterWidth, y: contentOffset.y + y, width: max(0, bounds.width - gutterWidth), height: 1.5)

@@ -1,47 +1,96 @@
 import Foundation
 
-/// Layout geometry computed purely from scene bounds + Tunables (SPEC.md §2, left rail default).
+/// Layout geometry computed purely from scene bounds + Tunables.
 public struct LayoutMetrics: Equatable, Sendable {
     public let sceneWidth: Double
     public let sceneHeight: Double
     public let statusHeight: Double
     public let scopeHeight: Double
+    public let topBarRect: Rect2D
+    public let subBarRect: Rect2D
     public let railRect: Rect2D
     public let gutterRect: Rect2D
     public let codeRect: Rect2D
     public let stripRect: Rect2D
+    public let safeAreaBottom: Double
     public let readingLineY: Double // Relative to codeRect.minY
 
-    public static func compute(sceneWidth: Double, sceneHeight: Double, tunables: Tunables) -> LayoutMetrics {
-        let statusH = 32.0
-        let scopeH = 28.0
-        let topChrome = statusH + scopeH
-        let stripH = tunables.stripHeightPt
-        let railW = tunables.railWidthPt
+    public static func compute(
+        sceneWidth: Double,
+        sceneHeight: Double,
+        tunables: Tunables,
+        safeAreaTop: Double? = nil,
+        safeAreaBottom: Double = 0,
+        topBarHeight: Double? = nil,
+        subBarHeight: Double = 0,
+        bottomBarHeight: Double? = nil,
+        showRail: Bool = true,
+        fullWidthBars: Bool = false
+    ) -> LayoutMetrics {
+        let statusH = safeAreaTop ?? 32.0
+        let scopeH = topBarHeight ?? 28.0
+        let subH = max(0, subBarHeight)
+        let topBarH = statusH + scopeH
+        let topChrome = topBarH + subH
+        let bottomInset = max(0, safeAreaBottom)
+        let stripH = (bottomBarHeight ?? tunables.stripHeightPt) + bottomInset
+        let railW = showRail ? tunables.railWidthPt : 0.0
         let gutterW = tunables.gutterWidthPt
-        let inset = tunables.edgeInsetPt
+        let inset = showRail ? tunables.edgeInsetPt : 0.0
         let contentHeight = max(120, sceneHeight - topChrome - stripH)
 
+        let topBarRect: Rect2D
+        let subBarRect: Rect2D
         let railRect: Rect2D
         let gutterRect: Rect2D
         let codeRect: Rect2D
         let stripRect: Rect2D
 
-        switch tunables.railSide {
-        case .left:
-            // Left-hand holding default: [inset][rail 72][gutter 44][code remainder]
-            railRect = Rect2D(x: inset, y: 0, width: railW, height: sceneHeight)
-            let rightAreaX = inset + railW
-            let rightAreaW = max(200, sceneWidth - rightAreaX)
-            gutterRect = Rect2D(x: rightAreaX, y: topChrome, width: gutterW, height: contentHeight)
-            codeRect = Rect2D(x: rightAreaX + gutterW, y: topChrome, width: max(120, rightAreaW - gutterW), height: contentHeight)
-            stripRect = Rect2D(x: rightAreaX, y: topChrome + contentHeight, width: rightAreaW, height: stripH)
-        case .right:
-            let leftAreaW = max(200, sceneWidth - railW - inset)
-            railRect = Rect2D(x: sceneWidth - railW - inset, y: 0, width: railW, height: sceneHeight)
+        if !showRail {
+            topBarRect = Rect2D(x: 0, y: 0, width: sceneWidth, height: topBarH)
+            subBarRect = Rect2D(x: 0, y: topBarH, width: sceneWidth, height: subH)
+            railRect = Rect2D(x: 0, y: topChrome, width: 0, height: 0)
             gutterRect = Rect2D(x: 0, y: topChrome, width: gutterW, height: contentHeight)
-            codeRect = Rect2D(x: gutterW, y: topChrome, width: max(120, leftAreaW - gutterW), height: contentHeight)
-            stripRect = Rect2D(x: 0, y: topChrome + contentHeight, width: leftAreaW, height: stripH)
+            codeRect = Rect2D(x: gutterW, y: topChrome, width: max(120, sceneWidth - gutterW), height: contentHeight)
+            stripRect = Rect2D(x: 0, y: topChrome + contentHeight, width: sceneWidth, height: stripH)
+        } else if fullWidthBars {
+            topBarRect = Rect2D(x: 0, y: 0, width: sceneWidth, height: topBarH)
+            subBarRect = Rect2D(x: 0, y: topBarH, width: sceneWidth, height: subH)
+            stripRect = Rect2D(x: 0, y: topChrome + contentHeight, width: sceneWidth, height: stripH)
+            switch tunables.railSide {
+            case .left:
+                railRect = Rect2D(x: inset, y: topChrome, width: railW, height: contentHeight)
+                let rightAreaX = inset + railW
+                let rightAreaW = max(200, sceneWidth - rightAreaX)
+                gutterRect = Rect2D(x: rightAreaX, y: topChrome, width: gutterW, height: contentHeight)
+                codeRect = Rect2D(x: rightAreaX + gutterW, y: topChrome, width: max(120, rightAreaW - gutterW), height: contentHeight)
+            case .right:
+                let leftAreaW = max(200, sceneWidth - railW - inset)
+                railRect = Rect2D(x: sceneWidth - railW - inset, y: topChrome, width: railW, height: contentHeight)
+                gutterRect = Rect2D(x: 0, y: topChrome, width: gutterW, height: contentHeight)
+                codeRect = Rect2D(x: gutterW, y: topChrome, width: max(120, leftAreaW - gutterW), height: contentHeight)
+            }
+        } else {
+            switch tunables.railSide {
+            case .left:
+                // Legacy left-hand holding default: [inset][rail 72][gutter 44][code remainder]
+                railRect = Rect2D(x: inset, y: 0, width: railW, height: sceneHeight)
+                let rightAreaX = inset + railW
+                let rightAreaW = max(200, sceneWidth - rightAreaX)
+                topBarRect = Rect2D(x: rightAreaX, y: 0, width: rightAreaW, height: topBarH)
+                subBarRect = Rect2D(x: rightAreaX, y: topBarH, width: rightAreaW, height: subH)
+                gutterRect = Rect2D(x: rightAreaX, y: topChrome, width: gutterW, height: contentHeight)
+                codeRect = Rect2D(x: rightAreaX + gutterW, y: topChrome, width: max(120, rightAreaW - gutterW), height: contentHeight)
+                stripRect = Rect2D(x: rightAreaX, y: topChrome + contentHeight, width: rightAreaW, height: stripH)
+            case .right:
+                let leftAreaW = max(200, sceneWidth - railW - inset)
+                railRect = Rect2D(x: sceneWidth - railW - inset, y: 0, width: railW, height: sceneHeight)
+                topBarRect = Rect2D(x: 0, y: 0, width: leftAreaW, height: topBarH)
+                subBarRect = Rect2D(x: 0, y: topBarH, width: leftAreaW, height: subH)
+                gutterRect = Rect2D(x: 0, y: topChrome, width: gutterW, height: contentHeight)
+                codeRect = Rect2D(x: gutterW, y: topChrome, width: max(120, leftAreaW - gutterW), height: contentHeight)
+                stripRect = Rect2D(x: 0, y: topChrome + contentHeight, width: leftAreaW, height: stripH)
+            }
         }
 
         let readingLineY: Double
@@ -59,10 +108,13 @@ public struct LayoutMetrics: Equatable, Sendable {
             sceneHeight: sceneHeight,
             statusHeight: statusH,
             scopeHeight: scopeH,
+            topBarRect: topBarRect,
+            subBarRect: subBarRect,
             railRect: railRect,
             gutterRect: gutterRect,
             codeRect: codeRect,
             stripRect: stripRect,
+            safeAreaBottom: bottomInset,
             readingLineY: readingLineY
         )
     }
@@ -111,6 +163,8 @@ public enum ReducerEvent: Equatable, Sendable {
     case setFontSize(pt: Int)
     case scrollCode(offsetY: Double)
     case tapDecisionButton(decision: CommitDecision, nowMs: Int64)
+    case toggleCommitDecision(decision: CommitDecision)
+    case openPushCard
     case tapReturnToCode
     case tapUndoDecision
     case tapPushStart(point: Point2D, nowMs: Int64)
@@ -447,6 +501,29 @@ public enum GestureReducer {
                 state.screen = .code
             }
             return .decisionRecorded(commitIndex: decidedIdx, decision: decision)
+
+        case let .toggleCommitDecision(decision):
+            guard decision == .yes || decision == .no else { return .none }
+            let idx = state.commitIndex
+            let current = state.decisions[idx] ?? .undecided
+            state.pane = .closed
+            state.screen = .code
+            if current == decision {
+                state.decisions[idx] = .undecided
+                if state.lastDecidedCommit == idx {
+                    state.lastDecidedCommit = nil
+                }
+                return .decisionUndone(commitIndex: idx)
+            }
+            state.decisions[idx] = decision
+            state.lastDecidedCommit = idx
+            return .decisionRecorded(commitIndex: idx, decision: decision)
+
+        case .openPushCard:
+            guard state.allCommitsApproved else { return .none }
+            state.pane = .closed
+            state.screen = .pushCard(pushPressedAtMs: nil, pushButtonPoint: nil)
+            return .none
 
         case .tapReturnToCode:
             guard state.screen != .code else { return .none }

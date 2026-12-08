@@ -29,6 +29,11 @@ struct InboxView: View {
     @State private var draftHasExplicitFontSize: Bool = false
     @State private var draftAutoSaveFontSize: Bool = true
     @State private var draftAgentBackend: String = ""
+    @State private var draftTheme: String = "molokai"
+    @State private var draftShowDecisionControls: Bool = false
+    @State private var draftShowReadingGuide: Bool = false
+    @State private var draftShowThumbRail: Bool = false
+    @State private var draftRailSide: RailSide? = nil
     @State private var savedDefaultFontSizePt: Int? = ReaderPreferencesStore.load().defaultFontSizePt
 
     private static let fontSizePresets = [10, 11, 12, 13, 15]
@@ -284,6 +289,16 @@ struct InboxView: View {
                             Text("Used when you dictate or type a line edit inside Revue. You can also override the agent per edit in the composer.")
                         }
 
+                        Section("Reader Layout & Controls") {
+                            Picker("Theme", selection: $draftTheme) {
+                                Text("Molokai (Dark)").tag("molokai")
+                                Text("Light").tag("light")
+                            }
+                            Toggle("Show Approve / Reject buttons", isOn: $draftShowDecisionControls)
+                            Toggle("Show reading guide line", isOn: $draftShowReadingGuide)
+                            Toggle("Show one-hand paging rail", isOn: $draftShowThumbRail)
+                        }
+
                         Section("revued Tailscale Endpoint") {
                             TextField("https://nixos.capybara-banana.ts.net:9443", text: $draftServerURL)
                                 .textInputAutocapitalization(.never)
@@ -341,6 +356,11 @@ struct InboxView: View {
         draftHasExplicitFontSize = (prefs.defaultFontSizePt != nil)
         draftAutoSaveFontSize = prefs.autoSaveFontSize
         draftAgentBackend = prefs.preferredAgentBackend ?? ""
+        draftTheme = prefs.preferredTheme ?? Tunables.default.theme
+        draftShowDecisionControls = prefs.showDecisionControls
+        draftShowReadingGuide = prefs.showReadingGuide
+        draftShowThumbRail = prefs.showThumbRail
+        draftRailSide = prefs.preferredRailSide
     }
 
     private func saveSettingsDraft() {
@@ -354,7 +374,12 @@ struct InboxView: View {
         let updatedPreferences = ReaderPreferences(
             defaultFontSizePt: draftHasExplicitFontSize ? draftFontSizePt : nil,
             autoSaveFontSize: draftAutoSaveFontSize,
-            preferredAgentBackend: draftAgentBackend.isEmpty ? nil : draftAgentBackend
+            preferredAgentBackend: draftAgentBackend.isEmpty ? nil : draftAgentBackend,
+            preferredTheme: draftTheme,
+            showThumbRail: draftShowThumbRail,
+            preferredRailSide: draftRailSide,
+            showReadingGuide: draftShowReadingGuide,
+            showDecisionControls: draftShowDecisionControls
         )
         ReaderPreferencesStore.save(updatedPreferences)
         savedDefaultFontSizePt = updatedPreferences.defaultFontSizePt
