@@ -14,13 +14,41 @@ import (
 )
 
 var (
-	ErrNoAgentChanges     = errors.New("agent finished without making any file changes")
+	ErrNoAgentChanges     = errors.New("agent finished without making any file changes or commit message updates")
+	ErrNoMessageChanges   = errors.New("commit message is unchanged")
+	ErrEmptyCommitMessage = errors.New("commit message cannot be empty")
 	ErrWorktreeDirty      = errors.New("checked-out worktree has uncommitted changes; commit or stash them before editing")
 	ErrMergeCommitTarget  = errors.New("cannot edit a merge commit directly")
 	ErrMergeCommitInRange = errors.New("cannot rewrite an earlier commit because a descendant merge commit exists above it")
 	ErrDetachedHead       = errors.New("cannot edit commits on a detached HEAD; check out a branch first")
 	ErrRebaseConflict     = errors.New("rebasing descendant commits hit a merge conflict")
 )
+
+func normalizeCommitMessage(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.TrimRight(s, "\n")
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	return s + "\n"
+}
+
+// chooseCommitMsgFile picks a worktree-relative filename for commit message edits that does not
+// collide with any tracked or existing file in wtDir.
+func chooseCommitMsgFile(ctx context.Context, wtDir, jobID string) string {
+	candidates := []string{".revue-commit-msg", ".revue-commit-msg-" + jobID}
+	for _, name := range candidates {
+		tracked, err := gitRun(ctx, wtDir, nil, "ls-tree", "-r", "--name-only", "HEAD", "--", name)
+		if err == nil && strings.TrimSpace(tracked) != "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(wtDir, name)); err == nil {
+			continue
+		}
+		return name
+	}
+	return ".revue-commit-msg-" + jobID + "-edit"
+}
 
 type commitMeta struct {
 	SHA            string
@@ -207,8 +235,27 @@ func checkUntrackedCollisions(ctx context.Context, wtPath, oldHeadSHA, newHeadSH
 	return nil
 }
 
-// amendTargetCommit folds working-tree edits (or accidental agent commits) cleanly into targetSHA.
-func amendTargetCommit(ctx context.Context, wtDir string, meta commitMeta, env []string) (string, error) {
+// amendTargetCommit folds working-tree edits, commit-message edits (via msgFileName), or
+// accidental agent commits cleanly into targetSHA while preserving original author/date.
+func amendTargetCommit(ctx context.Context, wtDir string, meta commitMeta, env []string, msgFileName string) (string, error) {
+	origMsgNorm := normalizeCommitMessage(meta.Body)
+	var overrideMsg string
+	if msgFileName != "" {
+		msgPath := filepath.Join(wtDir, msgFileName)
+		if raw, err := os.ReadFile(msgPath); err == nil {
+			norm := normalizeCommitMessage(string(raw))
+			_ = os.Remove(msgPath)
+			if norm == "" {
+				return "", ErrEmptyCommitMessage
+			}
+			if norm != origMsgNorm {
+				overrideMsg = norm
+			}
+		} else if !os.IsNotExist(err) {
+			return "", fmt.Errorf("read %s: %w", msgFileName, err)
+		}
+	}
+
 	wtHead, err := gitRun(ctx, wtDir, nil, "rev-parse", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("read worktree HEAD: %w", err)
@@ -222,17 +269,29 @@ func amendTargetCommit(ctx context.Context, wtDir string, meta commitMeta, env [
 	hasWorktreeEdits := strings.TrimSpace(status) != ""
 
 	if wtHead == meta.SHA {
-		if !hasWorktreeEdits {
+		if !hasWorktreeEdits && overrideMsg == "" {
 			return "", ErrNoAgentChanges
 		}
-		if _, err := gitRun(ctx, wtDir, env, "add", "-A"); err != nil {
-			return "", fmt.Errorf("stage agent edits: %w", err)
+		hasStagedChanges := false
+		if hasWorktreeEdits {
+			if _, err := gitRun(ctx, wtDir, env, "add", "-A"); err != nil {
+				return "", fmt.Errorf("stage agent edits: %w", err)
+			}
+			if _, err := gitRun(ctx, wtDir, env, "diff", "--cached", "--quiet"); err != nil {
+				hasStagedChanges = true
+			}
 		}
-		if _, err := gitRun(ctx, wtDir, env, "diff", "--cached", "--quiet"); err == nil {
+		if !hasStagedChanges && overrideMsg == "" {
 			return "", ErrNoAgentChanges
 		}
-		if _, err := gitRun(ctx, wtDir, env, "-c", "commit.gpgsign=false", "commit", "--amend", "--no-edit"); err != nil {
-			return "", fmt.Errorf("amend target commit: %w", err)
+		if overrideMsg != "" {
+			if _, err := gitRunWithStdin(ctx, wtDir, env, overrideMsg, "-c", "commit.gpgsign=false", "commit", "--amend", "--allow-empty", "-F", "-"); err != nil {
+				return "", fmt.Errorf("amend target commit message: %w", err)
+			}
+		} else {
+			if _, err := gitRun(ctx, wtDir, env, "-c", "commit.gpgsign=false", "commit", "--amend", "--no-edit"); err != nil {
+				return "", fmt.Errorf("amend target commit: %w", err)
+			}
 		}
 		newSHA, err := gitRun(ctx, wtDir, nil, "rev-parse", "HEAD")
 		if err != nil {
@@ -242,6 +301,13 @@ func amendTargetCommit(ctx context.Context, wtDir string, meta commitMeta, env [
 	}
 
 	// Agent ran git commit / amend on its own inside the detached worktree.
+	// Ensure our temporary message channel file is never committed into the tree.
+	if msgFileName != "" {
+		if tracked, err := gitRun(ctx, wtDir, nil, "ls-tree", "-r", "--name-only", wtHead, "--", msgFileName); err == nil && strings.TrimSpace(tracked) != "" {
+			_, _ = gitRun(ctx, wtDir, env, "rm", "-f", "--ignore-unmatch", "--", msgFileName)
+		}
+	}
+
 	// Stage any remaining worktree edits, then ensure everything collapses cleanly into one amended commit.
 	if hasWorktreeEdits {
 		if _, err := gitRun(ctx, wtDir, env, "add", "-A"); err != nil {
@@ -264,9 +330,23 @@ func amendTargetCommit(ctx context.Context, wtDir string, meta commitMeta, env [
 	}
 
 	if sameParent {
-		// Agent amended directly; fold any remaining staged edits if present.
+		// Agent amended directly; fold remaining staged edits, message override, or author/date normalization.
+		hasStaged := false
 		if _, err := gitRun(ctx, wtDir, env, "diff", "--cached", "--quiet"); err != nil {
-			if _, err := gitRun(ctx, wtDir, env, "-c", "commit.gpgsign=false", "commit", "--amend", "--no-edit"); err != nil {
+			hasStaged = true
+		}
+		authorDrifted := wtMeta.AuthorName != meta.AuthorName ||
+			wtMeta.AuthorEmail != meta.AuthorEmail ||
+			wtMeta.AuthorDate != meta.AuthorDate
+		if hasStaged || overrideMsg != "" || authorDrifted {
+			finalMsg := overrideMsg
+			if finalMsg == "" {
+				finalMsg = normalizeCommitMessage(wtMeta.Body)
+			}
+			if finalMsg == "" {
+				return "", ErrEmptyCommitMessage
+			}
+			if _, err := gitRunWithStdin(ctx, wtDir, env, finalMsg, "-c", "commit.gpgsign=false", "commit", "--amend", "--allow-empty", "-F", "-"); err != nil {
 				return "", fmt.Errorf("amend agent commit: %w", err)
 			}
 		}
@@ -279,16 +359,32 @@ func amendTargetCommit(ctx context.Context, wtDir string, meta commitMeta, env [
 		if _, err := gitRun(ctx, wtDir, env, "reset", "--soft", meta.Parents[0]); err != nil {
 			return "", fmt.Errorf("squash agent commits: %w", err)
 		}
-		if _, err := gitRun(ctx, wtDir, env, "-c", "commit.gpgsign=false", "commit", "-C", meta.SHA); err != nil {
-			return "", fmt.Errorf("recreate target commit: %w", err)
+		if msgFileName != "" {
+			_, _ = gitRun(ctx, wtDir, env, "rm", "--cached", "--ignore-unmatch", "--", msgFileName)
+		}
+		if overrideMsg != "" {
+			if _, err := gitRunWithStdin(ctx, wtDir, env, overrideMsg, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-F", "-"); err != nil {
+				return "", fmt.Errorf("recreate target commit with updated message: %w", err)
+			}
+		} else {
+			if _, err := gitRun(ctx, wtDir, env, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-C", meta.SHA); err != nil {
+				return "", fmt.Errorf("recreate target commit: %w", err)
+			}
 		}
 	} else {
-		// Root commit with extra commits on top: create a single root tree commit with original message.
+		// Root commit with extra commits on top: create a single root tree commit.
+		if msgFileName != "" {
+			_, _ = gitRun(ctx, wtDir, env, "rm", "--cached", "--ignore-unmatch", "--", msgFileName)
+		}
 		treeSHA, err := gitRun(ctx, wtDir, env, "write-tree")
 		if err != nil {
 			return "", fmt.Errorf("write-tree for root commit: %w", err)
 		}
-		newRoot, err := gitRunWithStdin(ctx, wtDir, env, meta.Body, "commit-tree", strings.TrimSpace(treeSHA))
+		finalMsg := overrideMsg
+		if finalMsg == "" {
+			finalMsg = meta.Body
+		}
+		newRoot, err := gitRunWithStdin(ctx, wtDir, env, finalMsg, "commit-tree", strings.TrimSpace(treeSHA))
 		if err != nil {
 			return "", fmt.Errorf("commit-tree root: %w", err)
 		}
@@ -306,7 +402,7 @@ func amendTargetCommit(ctx context.Context, wtDir string, meta commitMeta, env [
 	oldTree, _ := gitRun(ctx, wtDir, nil, "rev-parse", meta.SHA+"^{tree}")
 	newTree, _ := gitRun(ctx, wtDir, nil, "rev-parse", newSHA+"^{tree}")
 	newMsg, _ := gitRun(ctx, wtDir, nil, "show", "-s", "--format=%B", newSHA)
-	if strings.TrimSpace(oldTree) == strings.TrimSpace(newTree) && newMsg == meta.Body {
+	if strings.TrimSpace(oldTree) == strings.TrimSpace(newTree) && normalizeCommitMessage(newMsg) == origMsgNorm {
 		return "", ErrNoAgentChanges
 	}
 	return newSHA, nil

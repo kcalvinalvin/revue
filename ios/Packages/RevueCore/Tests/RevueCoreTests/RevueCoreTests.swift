@@ -1973,6 +1973,164 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertFalse(state.allCommitsApproved)
     }
 
+    func testCommitMessageTapSelectionAnchorIdentifiersMarkersAndWrapping() {
+        let longBodyLine = "Furthermore, Forest.Undo does not verify prevRoots, so falling through to deserializeUndoBlock without validating the deleted leaf count would silently corrupt the forest."
+        let commitBody = """
+        emptyUndoBlock was previously defined as serializeUndoBlock(&utreexo.Proof{}, nil).
+
+        \(longBodyLine)
+        """
+        let codeLine = DiffLine(
+            kind: "add",
+            oldNo: nil,
+            newNo: 42,
+            text: "func fetchUndoBlock() error { return nil }",
+            spans: [SyntaxSpan(start: 5, end: 19, kind: "func", answerable: true)]
+        )
+        let commit = Commit(
+            sha: "1e72233e00000000000000000000000000000001",
+            shortSha: "1e72233e",
+            subject: "indexers: fix pruned flat undo sentinel collision",
+            body: commitBody,
+            author: "Calvin",
+            authoredAt: "2026-12-08",
+            files: [
+                DiffFile(
+                    path: "indexers/flatutreexoproofindex.go",
+                    oldPath: nil,
+                    change: "modified",
+                    language: "go",
+                    notes: nil,
+                    added: 1,
+                    deleted: 0,
+                    hunks: [
+                        DiffHunk(oldStart: 42, oldCount: 0, newStart: 42, newCount: 1, section: nil, lines: [codeLine])
+                    ]
+                )
+            ]
+        )
+
+        // Force narrow columns so `longBodyLine` wraps across multiple visual rows.
+        let metrics = GridMetrics(codeWidthPt: 340, fontSizePt: 14, tabWidth: 4)
+        let map = DisplayMap.build(commit: commit, metrics: metrics)
+
+        XCTAssertEqual(map.rows[0].kind, .commitHeader)
+        XCTAssertEqual(map.rows[0].commitMessageLine, 1)
+
+        // Line 1 = subject, line 2 = separator, line 3 = first body line, line 4 = blank, line 5 = longBodyLine.
+        let line5Rows = map.rows.filter { $0.commitMessageLine == 5 }
+        XCTAssertGreaterThanOrEqual(line5Rows.count, 2, "Expected long commit body line to wrap onto >= 2 rows")
+        XCTAssertFalse(line5Rows[0].isWrappedContinuation)
+        XCTAssertTrue(line5Rows[1].isWrappedContinuation)
+        XCTAssertEqual(map.rowIndex(forCommitMessageLine: 5), line5Rows[0].index)
+
+        // Tapping directly on the wrapped second visual segment of line 5 selects commit message line 5!
+        let layout = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: .default)
+        var state = ReviewState(commitCount: 1, tunables: .default)
+        let wrappedRow = line5Rows[1]
+        let tapPoint = Point2D(x: 90, y: map.rowTopY(wrappedRow.index) + wrappedRow.heightPt * 0.5)
+
+        // Resting touch longer than restThresholdMs must be ignored.
+        _ = GestureReducer.reduce(
+            state: &state,
+            event: .tapCode(point: tapPoint, pressDurationMs: Tunables.default.restThresholdMs + 100),
+            map: map,
+            layout: layout,
+            tunables: .default
+        )
+        XCTAssertEqual(state.pane, .closed)
+        XCTAssertEqual(state.screen, .code)
+
+        // Normal tap selects the commit message line; tapping it again closes the pane.
+        let effect = GestureReducer.reduce(
+            state: &state,
+            event: .tapCode(point: tapPoint, pressDurationMs: 60),
+            map: map,
+            layout: layout,
+            tunables: .default
+        )
+        XCTAssertEqual(effect, .none)
+        XCTAssertEqual(state.pane, .line(rowIndex: wrappedRow.index, lineNo: 5))
+        XCTAssertEqual(state.screen, .code)
+
+        _ = GestureReducer.reduce(
+            state: &state,
+            event: .tapCode(point: tapPoint, pressDurationMs: 60),
+            map: map,
+            layout: layout,
+            tunables: .default
+        )
+        XCTAssertEqual(state.pane, .closed)
+
+        // Anchor extraction from the wrapped continuation row must return the FULL unwrapped commit line & speech hints.
+        let anchor = LineCommentAnchor.fromDiffRow(rowIndex: wrappedRow.index, in: map, commit: commit)
+        XCTAssertNotNil(anchor)
+        XCTAssertTrue(anchor?.isCommitMessage == true)
+        XCTAssertEqual(anchor?.filePath, LineComment.commitMessageFilePath)
+        XCTAssertEqual(anchor?.side, LineComment.commitMessageSide)
+        XCTAssertEqual(anchor?.line, 5)
+        XCTAssertEqual(anchor?.lineText, longBodyLine)
+        XCTAssertEqual(anchor?.displayLocation, "Commit Message · Line 5")
+        XCTAssertTrue(anchor?.contextualIdentifiers.contains("Forest.Undo") == true)
+        XCTAssertTrue(anchor?.contextualIdentifiers.contains("prevRoots") == true)
+        XCTAssertTrue(anchor?.contextualIdentifiers.contains("emptyUndoBlock") == true)
+        XCTAssertTrue(anchor?.contextualIdentifiers.contains("fetchUndoBlock") == true)
+
+        // Active commit-message comment highlights ONLY the first non-wrapped row for line 5 (not continuations or code rows).
+        let msgComment = LineComment(
+            id: "cmt_msg1",
+            reviewId: "rev_1",
+            commitSha: commit.sha,
+            commitKey: "k1",
+            filePath: LineComment.commitMessageFilePath,
+            line: 5,
+            oldLine: nil,
+            newLine: 5,
+            side: LineComment.commitMessageSide,
+            lineText: longBodyLine,
+            tokenText: nil,
+            body: "Clarify prevRoots check",
+            status: "open",
+            createdAt: "2026-12-08T00:00:00Z",
+            updatedAt: "2026-12-08T00:00:00Z"
+        )
+        XCTAssertTrue(msgComment.isCommitMessage)
+        XCTAssertEqual(msgComment.displayLocation, "Commit Message:5")
+        let markers = map.commentedRowIndices(for: [msgComment], in: commit)
+        XCTAssertEqual(markers, Set([line5Rows[0].index]))
+
+        // Range-diff rows must never expose editable commitMessageLine metadata.
+        let rangeMap = DisplayMap.buildRangeDiff(
+            title: "git range-diff",
+            subtitle: "old -> new",
+            text: "1: abc ! 1: def subject\n    @@ Metadata @@",
+            metrics: metrics,
+            cacheKey: "range"
+        )
+        XCTAssertTrue(rangeMap.rows.allSatisfy { $0.commitMessageLine == nil })
+
+        // CommitMessageFormatter combines and wraps prose to 72 columns while preserving bullets/indents/trailers.
+        let combined = CommitMessageFormatter.combine(subject: "  fix: header  ", body: "\nBody line\n")
+        XCTAssertEqual(combined, "fix: header\n\nBody line")
+        XCTAssertEqual(CommitMessageFormatter.combine(subject: "fix: header", body: "   \n "), "fix: header")
+
+        let wrapped = CommitMessageFormatter.wrapBody(
+            """
+            \(longBodyLine)
+
+            - keep bullet line intact even if it happens to be slightly longer than seventy-two characters
+              indented code block stays untouched
+            Signed-off-by: Calvin Kim <calvin@kcalvinalvin.info>
+            """,
+            width: 72
+        )
+        let wrappedLines = wrapped.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        XCTAssertTrue(wrappedLines[0].count <= 72)
+        XCTAssertTrue(wrapped.contains("- keep bullet line intact"))
+        XCTAssertTrue(wrapped.contains("  indented code block stays untouched"))
+        XCTAssertTrue(wrapped.contains("Signed-off-by: Calvin Kim <calvin@kcalvinalvin.info>"))
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -2001,5 +2159,6 @@ final class RevueCoreTests: XCTestCase {
         ("testHunkContextTapGestureSafetyAndScrollAnchoring", testHunkContextTapGestureSafetyAndScrollAnchoring),
         ("testFullWidthDockLayoutAndOptionalRailWithSubBar", testFullWidthDockLayoutAndOptionalRailWithSubBar),
         ("testExtendedReaderPreferencesAndDirectDecisionToggle", testExtendedReaderPreferencesAndDirectDecisionToggle),
+        ("testCommitMessageTapSelectionAnchorIdentifiersMarkersAndWrapping", testCommitMessageTapSelectionAnchorIdentifiersMarkersAndWrapping),
     ]
 }

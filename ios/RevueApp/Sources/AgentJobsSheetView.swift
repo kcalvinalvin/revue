@@ -16,6 +16,7 @@ struct AgentJobsSheetView: View {
     let onOpenInterdiff: @MainActor (String) -> Void
     let onJobMutated: @MainActor (AgentEditJob) -> Void
     let onCommentsChanged: @MainActor ([LineComment]) -> Void
+    let onEditCommitMessage: (@MainActor () -> Void)?
 
     @Environment(\.dismiss) private var dismiss
 
@@ -39,7 +40,8 @@ struct AgentJobsSheetView: View {
         onStartedBatchEdit: @escaping @MainActor (AgentEditJob) -> Void,
         onOpenInterdiff: @escaping @MainActor (String) -> Void,
         onJobMutated: @escaping @MainActor (AgentEditJob) -> Void,
-        onCommentsChanged: @escaping @MainActor ([LineComment]) -> Void
+        onCommentsChanged: @escaping @MainActor ([LineComment]) -> Void,
+        onEditCommitMessage: (@MainActor () -> Void)? = nil
     ) {
         self.reviewId = reviewId
         self.repoName = repoName
@@ -54,6 +56,7 @@ struct AgentJobsSheetView: View {
         self.onOpenInterdiff = onOpenInterdiff
         self.onJobMutated = onJobMutated
         self.onCommentsChanged = onCommentsChanged
+        self.onEditCommitMessage = onEditCommitMessage
         _selectedBackend = State(initialValue: initialBackend.isEmpty ? "agy" : initialBackend)
     }
 
@@ -103,6 +106,19 @@ struct AgentJobsSheetView: View {
                         Text(errorMessage)
                             .font(.system(.footnote, design: .monospaced))
                             .foregroundStyle(.orange)
+                    }
+                }
+
+                if let onEditCommitMessage, !currentCommitSha.isEmpty {
+                    Section("Commit Message (\(currentCommitShortSha))") {
+                        Button {
+                            onEditCommitMessage()
+                        } label: {
+                            Label("Edit Commit Message Directly", systemImage: "pencil")
+                                .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                        }
+                        .disabled(hasRunningJob || busyActionID != nil)
+                        .accessibilityIdentifier("revue.jobs.editCommitMessageButton")
                     }
                 }
 
@@ -164,7 +180,7 @@ struct AgentJobsSheetView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else if jobs.isEmpty {
-                        Text("No agent edits yet. Tap any gutter line number or code token and choose Fix to edit a commit directly in Revue.")
+                        Text("No agent edits yet. Tap any commit message line, gutter line number, or code token to edit directly or with an agent.")
                             .font(.system(.footnote, design: .monospaced))
                             .foregroundStyle(.secondary)
                     } else {
@@ -204,9 +220,9 @@ struct AgentJobsSheetView: View {
     private func commentRow(_ cmt: LineComment) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Text("\(cmt.filePath):\(cmt.line)")
+                Text(cmt.displayLocation)
                     .font(.system(.caption, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(.cyan)
+                    .foregroundStyle(cmt.isCommitMessage ? .purple : .cyan)
                     .lineLimit(1)
                 Spacer()
                 Text(String(cmt.commitSha.prefix(8)))
@@ -269,7 +285,7 @@ struct AgentJobsSheetView: View {
 
             if !job.comments.isEmpty {
                 ForEach(job.comments) { c in
-                    Text("• \(c.filePath):\(c.line) — \(c.body)")
+                    Text("• \(c.displayLocation) — \(c.body)")
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.primary)
                         .lineLimit(3)

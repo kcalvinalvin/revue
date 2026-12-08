@@ -31,6 +31,20 @@ struct LineEditComposerView: View {
         "Nit: ",
     ]
 
+    private static let commitMessageQuickChips = [
+        "Clarify: ",
+        "Rewrite to say ",
+        "Remove sentence: ",
+        "Fix typo: ",
+        "Shorten subject to ",
+        "Explain why ",
+        "Match code changes: ",
+    ]
+
+    private var activeQuickChips: [String] {
+        anchor.isCommitMessage ? Self.commitMessageQuickChips : Self.quickChips
+    }
+
     init(
         anchor: LineCommentAnchor,
         existingLineComments: [LineComment],
@@ -105,7 +119,7 @@ struct LineEditComposerView: View {
             .safeAreaInset(edge: .bottom) {
                 actionBar
             }
-            .navigationTitle("Edit Line in Commit")
+            .navigationTitle(anchor.isCommitMessage ? "Edit Commit Message" : "Edit Line in Commit")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -132,7 +146,15 @@ struct LineEditComposerView: View {
                     .foregroundStyle(.cyan)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
 
-                if anchor.side == "old" {
+                if anchor.isCommitMessage {
+                    Text("COMMIT MSG")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.purple.opacity(0.22))
+                        .foregroundStyle(.purple)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                } else if anchor.side == "old" {
                     Text("DELETED LINE")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .padding(.horizontal, 6)
@@ -156,12 +178,12 @@ struct LineEditComposerView: View {
                 Spacer()
             }
 
-            Text("\(anchor.filePath):\(anchor.line)")
+            Text(anchor.displayLocation)
                 .font(.system(.subheadline, design: .monospaced).weight(.semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(2)
 
-            if !anchor.commitSubject.isEmpty {
+            if !anchor.commitSubject.isEmpty && !(anchor.isCommitMessage && anchor.line <= 1) {
                 Text(anchor.commitSubject)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -307,7 +329,9 @@ struct LineEditComposerView: View {
                     .accessibilityIdentifier("revue.composer.textEditor")
 
                 if instructionText.isEmpty {
-                    Text("Tap Dictate above or type what the agent should change on \(anchor.filePath):\(anchor.line)...")
+                    Text(anchor.isCommitMessage
+                         ? "Tap Dictate above or type how the agent should update this commit message..."
+                         : "Tap Dictate above or type what the agent should change on \(anchor.filePath):\(anchor.line)...")
                         .font(.system(.body))
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 12)
@@ -321,7 +345,7 @@ struct LineEditComposerView: View {
     private var quickChipStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(Self.quickChips, id: \.self) { chip in
+                ForEach(activeQuickChips, id: \.self) { chip in
                     Button(chip.trimmingCharacters(in: .whitespaces)) {
                         speech.stopRecording()
                         if instructionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -361,7 +385,7 @@ struct LineEditComposerView: View {
 
     private var existingCommentsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Existing Notes on Line \(anchor.line)")
+            Text(anchor.isCommitMessage ? "Existing Notes on Commit Message Line \(anchor.line)" : "Existing Notes on Line \(anchor.line)")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
             ForEach(existingLineComments) { c in
@@ -409,7 +433,7 @@ struct LineEditComposerView: View {
                     } else {
                         Image(systemName: "wand.and.stars")
                     }
-                    Text(isSubmitting ? "Starting..." : "Fix Commit Now")
+                    Text(isSubmitting ? "Starting..." : (anchor.isCommitMessage ? "Update with AI" : "Fix Commit Now"))
                         .font(.system(.subheadline, design: .rounded).weight(.bold))
                 }
                 .frame(maxWidth: .infinity)

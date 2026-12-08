@@ -44,6 +44,9 @@ public struct AgentBackendsResponse: Codable, Equatable, Sendable {
 }
 
 public struct LineComment: Codable, Equatable, Identifiable, Sendable {
+    public static let commitMessageFilePath = "COMMIT_MSG"
+    public static let commitMessageSide = "commit_message"
+
     public let id: String
     public let reviewId: String
     public let commitSha: String
@@ -103,6 +106,17 @@ public struct LineComment: Codable, Equatable, Identifiable, Sendable {
 
     public var isActive: Bool {
         status == "open" || status == "running" || status == "failed"
+    }
+
+    public var isCommitMessage: Bool {
+        side == Self.commitMessageSide
+    }
+
+    public var displayLocation: String {
+        if isCommitMessage {
+            return line <= 1 ? "Commit Subject" : "Commit Message:\(line)"
+        }
+        return "\(filePath):\(line)"
     }
 }
 
@@ -326,7 +340,55 @@ public struct LineCommentAnchor: Equatable, Sendable {
         self.contextualIdentifiers = contextualIdentifiers
     }
 
-    /// Resolves a `LineCommentAnchor` from a selected display row in a commit diff.
+    public var isCommitMessage: Bool {
+        side == LineComment.commitMessageSide
+    }
+
+    public var displayLocation: String {
+        if isCommitMessage {
+            return line <= 1 ? "Commit Subject" : "Commit Message · Line \(line)"
+        }
+        return "\(filePath):\(line)"
+    }
+
+    /// Resolves a `LineCommentAnchor` anchored to a specific 1-based line in `commit`'s commit message.
+    public static func fromCommitMessage(
+        commit: Commit,
+        line targetLine: Int = 1,
+        in map: DisplayMap? = nil
+    ) -> LineCommentAnchor {
+        let allLines = commit.commitMessageLines
+        let clampedLine = max(1, min(allLines.count, targetLine))
+        let lo = max(1, clampedLine - 2)
+        let hi = min(allLines.count, clampedLine + 2)
+        var snippet: [ContextSnippetLine] = []
+        for ln in lo...hi {
+            snippet.append(ContextSnippetLine(
+                id: "msg:\(ln)",
+                lineNo: ln,
+                kind: "context",
+                text: allLines[ln - 1],
+                isTarget: ln == clampedLine
+            ))
+        }
+        let identifiers = collectCommitMessageIdentifiers(commit: commit, in: map)
+        return LineCommentAnchor(
+            commitSha: commit.sha,
+            commitShortSha: commit.shortSha,
+            commitSubject: commit.subject,
+            filePath: LineComment.commitMessageFilePath,
+            line: clampedLine,
+            oldLine: nil,
+            newLine: clampedLine,
+            side: LineComment.commitMessageSide,
+            lineText: allLines[clampedLine - 1],
+            tokenText: nil,
+            contextLines: snippet,
+            contextualIdentifiers: identifiers
+        )
+    }
+
+    /// Resolves a `LineCommentAnchor` from a selected display row in a commit diff (code line or commit message line).
     public static func fromDiffRow(
         rowIndex: Int,
         tokenText: String? = nil,
@@ -335,6 +397,9 @@ public struct LineCommentAnchor: Equatable, Sendable {
     ) -> LineCommentAnchor? {
         guard rowIndex >= 0 && rowIndex < map.rows.count else { return nil }
         let row = map.rows[rowIndex]
+        if let msgLine = row.commitMessageLine {
+            return fromCommitMessage(commit: commit, line: msgLine, in: map)
+        }
         guard case let .code(fi, hi, li, diffKind) = row.kind,
               fi >= 0 && fi < commit.files.count,
               hi >= 0 && hi < commit.files[fi].hunks.count,
@@ -450,6 +515,68 @@ public struct LineCommentAnchor: Equatable, Sendable {
         )
     }
 
+    private static func collectCommitMessageIdentifiers(
+        commit: Commit,
+        in map: DisplayMap?
+    ) -> [String] {
+        var seen: Set<String> = []
+        var out: [String] = []
+        func add(_ s: String) {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2, trimmed.count <= 64, !seen.contains(trimmed) else { return }
+            seen.insert(trimmed)
+            out.append(trimmed)
+        }
+
+        // Extract code-like identifiers from commit subject & body (camelCase, snake_case, dotted symbols, etc.).
+        let fullText = commit.fullCommitMessage
+        var current = ""
+        func flushWord() {
+            guard !current.isEmpty else { return }
+            let word = current.trimmingCharacters(in: CharacterSet(charactersIn: "._"))
+            current = ""
+            guard word.count >= 2 else { return }
+            let hasUpperAfterFirst = word.dropFirst().contains(where: { $0.isUppercase })
+            let hasSep = word.contains("_") || word.contains(".")
+            let hasDigit = word.contains(where: { $0.isNumber })
+            if hasUpperAfterFirst || hasSep || hasDigit {
+                add(word)
+                if word.contains(".") {
+                    for part in word.split(separator: ".") {
+                        add(String(part))
+                    }
+                }
+            }
+        }
+        for ch in fullText {
+            if ch.isLetter || ch.isNumber || ch == "_" || ch == "." {
+                current.append(ch)
+            } else {
+                flushWord()
+            }
+        }
+        flushWord()
+
+        for file in commit.files {
+            let url = URL(fileURLWithPath: file.path)
+            add(url.lastPathComponent)
+            add(url.deletingPathExtension().lastPathComponent)
+            if out.count >= 80 { return out }
+        }
+
+        if let map {
+            for row in map.rows {
+                for tok in row.tokens {
+                    if tok.answerable || tok.spanKind == "type" || tok.spanKind == "func" || tok.spanKind == "ident" {
+                        add(tok.text)
+                        if out.count >= 80 { return out }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     private static func collectContextualIdentifiers(
         aroundRowIndex rowIndex: Int,
         in map: DisplayMap,
@@ -503,7 +630,13 @@ public extension DisplayMap {
         guard !active.isEmpty else { return [] }
 
         var targetsByPath: [String: Set<Int>] = [:]
+        var commitMsgLines: Set<Int> = []
         for c in active {
+            if c.isCommitMessage {
+                commitMsgLines.insert(c.line)
+                if let n = c.newLine, n > 0 { commitMsgLines.insert(n) }
+                continue
+            }
             var set = targetsByPath[c.filePath] ?? []
             set.insert(c.line)
             if let n = c.newLine, n > 0 { set.insert(n) }
@@ -514,6 +647,12 @@ public extension DisplayMap {
         var matched: Set<Int> = []
         for row in rows {
             guard !row.isWrappedContinuation else { continue }
+            if diveFilePath == nil, let msgLine = row.commitMessageLine {
+                if commitMsgLines.contains(msgLine) {
+                    matched.insert(row.index)
+                }
+                continue
+            }
             guard case let .code(fi, _, _, _) = row.kind else { continue }
             let path: String?
             if let diveFilePath {
@@ -531,5 +670,83 @@ public extension DisplayMap {
             }
         }
         return matched
+    }
+}
+
+/// Pure helpers for composing and wrapping Git commit messages cleanly.
+public enum CommitMessageFormatter {
+    /// Combines a single-line subject and optional body into a clean Git commit message string.
+    public static func combine(subject: String, body: String) -> String {
+        let cleanSubject = subject
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedBody = body
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: .newlines)
+        if normalizedBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return cleanSubject
+        }
+        return "\(cleanSubject)\n\n\(normalizedBody)"
+    }
+
+    /// Word-wraps prose paragraphs in a commit body to `width` columns while preserving
+    /// blank lines, indented blocks, bullet/numbered list items, and trailer lines.
+    public static func wrapBody(_ body: String, width: Int = 72) -> String {
+        let maxW = max(20, width)
+        let lines = body
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+
+        var out: [String] = []
+        var para: [String] = []
+
+        func flushParagraph() {
+            guard !para.isEmpty else { return }
+            let joined = para.joined(separator: " ")
+            let words = joined.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            para.removeAll(keepingCapacity: true)
+            guard !words.isEmpty else { return }
+            var current = words[0]
+            for w in words.dropFirst() {
+                if current.count + 1 + w.count <= maxW {
+                    current += " " + w
+                } else {
+                    out.append(current)
+                    current = w
+                }
+            }
+            out.append(current)
+        }
+
+        for raw in lines {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                flushParagraph()
+                out.append("")
+                continue
+            }
+            let isIndented = raw.hasPrefix(" ") || raw.hasPrefix("\t")
+            let isBullet = trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("> ")
+            let isTrailer = isCommitTrailerLine(trimmed)
+            if isIndented || isBullet || isTrailer {
+                flushParagraph()
+                out.append(raw)
+                continue
+            }
+            para.append(trimmed)
+        }
+        flushParagraph()
+        return out.joined(separator: "\n")
+    }
+
+    private static func isCommitTrailerLine(_ trimmed: String) -> Bool {
+        guard let colon = trimmed.firstIndex(of: ":") else { return false }
+        let key = trimmed[..<colon]
+        guard !key.isEmpty, key.count <= 32 else { return false }
+        guard key.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else { return false }
+        let afterColon = trimmed.index(after: colon)
+        return afterColon < trimmed.endIndex && trimmed[afterColon] == " "
     }
 }

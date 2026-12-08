@@ -183,3 +183,112 @@ func TestAgentEditHTTPLifecycle(t *testing.T) {
 		t.Fatalf("expected reverted status, got %s", job.Status)
 	}
 }
+
+func TestCommitMessageHTTPEndpoints(t *testing.T) {
+	repoDir := t.TempDir()
+	runGitTest(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoDir, "add", "calc.go")
+	runGitTest(t, repoDir, "commit", "-m", "init")
+	baseSHA := runGitTest(t, repoDir, "rev-parse", "HEAD")
+
+	runGitTest(t, repoDir, "checkout", "-b", "fix/msg")
+	if err := os.WriteFile(filepath.Join(repoDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b + 0 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoDir, "add", "calc.go")
+	runGitTest(t, repoDir, "commit", "-m", "calc: old subject\n\nOld body line.")
+	headSHA := runGitTest(t, repoDir, "rev-parse", "HEAD")
+
+	stateDir := t.TempDir()
+	revMgr, err := review.NewManager(stateDir, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := revMgr.Register(context.Background(), repoDir, "fix/msg", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	editMgr, err := agentedit.NewManager(agentedit.Config{
+		StateDir: stateDir,
+		Reviews:  revMgr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{
+		Reviews:    revMgr,
+		AgentEdits: editMgr,
+	})
+
+	// 1. Create a commit-message comment via POST /v1/reviews/{id}/comments
+	cmtBody, _ := json.Marshal(review.CreateCommentInput{
+		CommitSHA: headSHA,
+		FilePath:  review.CommitMessageFilePath,
+		Line:      3,
+		Side:      review.CommitMessageSide,
+		LineText:  "Old body line.",
+		Body:      "Explain why zero is added",
+	})
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/reviews/"+reg.ID+"/comments", bytes.NewReader(cmtBody)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST commit-message comment: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var cmt review.LineComment
+	if err := json.Unmarshal(rec.Body.Bytes(), &cmt); err != nil {
+		t.Fatal(err)
+	}
+	if !cmt.IsCommitMessage() || cmt.FilePath != review.CommitMessageFilePath || cmt.Line != 3 {
+		t.Fatalf("unexpected commit-message comment: %+v", cmt)
+	}
+
+	// 2. Directly edit commit message via POST /v1/reviews/{id}/commit-message
+	msgReq, _ := json.Marshal(agentedit.EditCommitMessageRequest{
+		CommitSHA:       headSHA,
+		ExpectedHeadSHA: headSHA,
+		Message:         "calc: clarified subject\n\nUpdated body explanation.",
+	})
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/reviews/"+reg.ID+"/commit-message", bytes.NewReader(msgReq)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST commit-message: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var job agentedit.Job
+	if err := json.Unmarshal(rec.Body.Bytes(), &job); err != nil {
+		t.Fatal(err)
+	}
+	if job.Backend != "direct" || job.Status != "succeeded" || !job.Revertible {
+		t.Fatalf("unexpected commit-message job: %+v", job)
+	}
+	gotSubject := runGitTest(t, repoDir, "show", "-s", "--format=%s", "HEAD")
+	if gotSubject != "calc: clarified subject" {
+		t.Fatalf("expected updated subject in git, got %q", gotSubject)
+	}
+
+	// 3. Re-submitting unchanged message returns 409 Conflict
+	unchangedReq, _ := json.Marshal(agentedit.EditCommitMessageRequest{
+		CommitSHA:       job.NewCommitSHA,
+		ExpectedHeadSHA: job.NewHeadSHA,
+		Message:         "calc: clarified subject\n\nUpdated body explanation.",
+	})
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/reviews/"+reg.ID+"/commit-message", bytes.NewReader(unchangedReq)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for unchanged commit message, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 4. Revert via POST /v1/reviews/{id}/edits/{jobId}/revert restores original subject
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/reviews/"+reg.ID+"/edits/"+job.ID+"/revert", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST revert: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	revertedSubject := runGitTest(t, repoDir, "show", "-s", "--format=%s", "HEAD")
+	if revertedSubject != "calc: old subject" {
+		t.Fatalf("expected original subject restored, got %q", revertedSubject)
+	}
+}
+

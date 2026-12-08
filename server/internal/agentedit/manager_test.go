@@ -789,4 +789,437 @@ func TestLiveAgyEditEndToEnd(t *testing.T) {
 	}
 }
 
+func TestAgentEditCommitMessageOnlyRebasesAndReverts(t *testing.T) {
+	ctx := context.Background()
+	repoDir, baseSHA, c1SHA, c2SHA, c3SHA := initTestRepo(t)
+	stateDir := t.TempDir()
+
+	// Give c1 a realistic multi-line commit message body, then replay c2 and c3 on top so c1 is an earlier commit.
+	env := []string{
+		"GIT_AUTHOR_NAME=Alice Dev",
+		"GIT_AUTHOR_EMAIL=alice@example.com",
+		"GIT_AUTHOR_DATE=2026-01-02T03:04:05Z",
+		"GIT_COMMITTER_NAME=Alice Dev",
+		"GIT_COMMITTER_EMAIL=alice@example.com",
+		"GIT_COMMITTER_DATE=2026-01-02T03:04:05Z",
+	}
+	origMsg := "feat: compute alpha value\n\nAlpha currently returns 10.\nFurthermore, Forest.Undo does not verify prevRoots.\n"
+	if _, err := gitRun(ctx, repoDir, env, "checkout", "--detach", c1SHA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gitRunWithStdin(ctx, repoDir, env, origMsg, "commit", "--amend", "-F", "-"); err != nil {
+		t.Fatal(err)
+	}
+	newC1, err := gitRun(ctx, repoDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newC1 = strings.TrimSpace(newC1)
+	if _, err := gitRun(ctx, repoDir, env, "checkout", "feat/work"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gitRun(ctx, repoDir, env, "rebase", "--onto", newC1, c1SHA); err != nil {
+		t.Fatal(err)
+	}
+	rebasedList, err := gitRun(ctx, repoDir, nil, "rev-list", "--reverse", baseSHA+"..HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shas := strings.Fields(rebasedList)
+	if len(shas) != 3 {
+		t.Fatalf("expected 3 commits, got %v", shas)
+	}
+	c1SHA, c2SHA, c3SHA = shas[0], shas[1], shas[2]
+
+	revMgr, err := review.NewManager(stateDir, []string{filepath.Dir(repoDir)}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := revMgr.Register(ctx, repoDir, "feat/work", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, sha := range []string{c1SHA, c2SHA, c3SHA} {
+		if _, err := revMgr.Decide(ctx, reg.ID, "msg_op_"+string(rune('a'+i)), sha, "yes", 1, 0); err != nil {
+			t.Fatalf("decide %s: %v", sha, err)
+		}
+	}
+
+	var seenPrompt string
+	var prepopulatedContent string
+	updatedMsg := "feat: compute alpha value accurately\n\nAlpha currently returns 10.\nNote: Forest.Undo verifies prevRoots indirectly via leaf count.\n"
+
+	editMgr, err := NewManager(Config{
+		StateDir:       stateDir,
+		Reviews:        revMgr,
+		DefaultBackend: "agy",
+		Runner: funcRunner{fn: func(ctx context.Context, req RunRequest) (RunResult, error) {
+			seenPrompt = req.Prompt
+			msgPath := filepath.Join(req.Workdir, ".revue-commit-msg")
+			raw, err := os.ReadFile(msgPath)
+			if err != nil {
+				return RunResult{}, err
+			}
+			prepopulatedContent = string(raw)
+			if err := os.WriteFile(msgPath, []byte(updatedMsg), 0600); err != nil {
+				return RunResult{}, err
+			}
+			return RunResult{Summary: "Updated commit message to clarify prevRoots behavior."}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started, err := editMgr.StartEdit(ctx, reg.ID, StartEditRequest{
+		CommitSHA:       c1SHA,
+		ExpectedHeadSHA: c3SHA,
+		FilePath:        review.CommitMessageFilePath,
+		Line:            4,
+		NewLine:         4,
+		Side:            review.CommitMessageSide,
+		LineText:        "Furthermore, Forest.Undo does not verify prevRoots.",
+		Instruction:     "Clarify that prevRoots is checked indirectly via leaf count and tighten subject.",
+	})
+	if err != nil {
+		t.Fatalf("StartEdit: %v", err)
+	}
+
+	done := waitForJobTerminal(t, editMgr, reg.ID, started.ID)
+	if done.Status != "succeeded" {
+		t.Fatalf("expected succeeded, got %s (err=%s)", done.Status, done.Error)
+	}
+	if done.RebasedCommits != 2 {
+		t.Fatalf("expected 2 rebased descendants, got %d", done.RebasedCommits)
+	}
+	if done.DiffStat != "commit message updated" {
+		t.Fatalf("expected commit message updated diffStat, got %q", done.DiffStat)
+	}
+	if !strings.Contains(prepopulatedContent, "Forest.Undo does not verify prevRoots") {
+		t.Fatalf("expected prepopulated .revue-commit-msg, got %q", prepopulatedContent)
+	}
+	if !strings.Contains(seenPrompt, "Commit message line 4 (body)") || !strings.Contains(seenPrompt, ".revue-commit-msg") {
+		t.Fatalf("unexpected commit-message prompt:\n%s", seenPrompt)
+	}
+
+	// Ensure temporary .revue-commit-msg was NOT committed to the tree.
+	treeFiles, err := gitRun(ctx, repoDir, nil, "ls-tree", "-r", "--name-only", done.NewCommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(treeFiles, ".revue-commit-msg") {
+		t.Fatalf("temporary .revue-commit-msg leaked into committed tree:\n%s", treeFiles)
+	}
+
+	// Verify commit 1 has new message, unchanged tree, and original author/date.
+	newMeta, err := readCommitMeta(ctx, repoDir, done.NewCommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if normalizeCommitMessage(newMeta.Body) != normalizeCommitMessage(updatedMsg) {
+		t.Fatalf("expected updated commit message %q, got %q", updatedMsg, newMeta.Body)
+	}
+	if newMeta.AuthorName != "Alice Dev" || newMeta.AuthorEmail != "alice@example.com" || newMeta.AuthorDate != "2026-01-02T03:04:05Z" {
+		t.Fatalf("author/date not preserved: %+v", newMeta)
+	}
+
+	// Verify commit 1 became undecided while descendants 2 & 3 kept yes approval.
+	detail, err := revMgr.LoadReview(ctx, reg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Commits[0].Decision != "undecided" || detail.Commits[1].Decision != "yes" || detail.Commits[2].Decision != "yes" {
+		t.Fatalf("unexpected decisions after message edit: [%s, %s, %s]",
+			detail.Commits[0].Decision, detail.Commits[1].Decision, detail.Commits[2].Decision)
+	}
+
+	// Interdiff should classify this cleanly as message_only.
+	cmp, err := revMgr.CompareReview(ctx, reg.ID, done.OldHeadSHA, false)
+	if err != nil {
+		t.Fatalf("CompareReview: %v", err)
+	}
+	if cmp.Summary.MessageOnly != 1 {
+		t.Fatalf("expected 1 message_only commit in interdiff, got %+v", cmp.Summary)
+	}
+
+	// 1-tap Revert restores exact old HEAD and original commit message.
+	reverted, err := editMgr.RevertJob(ctx, reg.ID, done.ID)
+	if err != nil {
+		t.Fatalf("RevertJob: %v", err)
+	}
+	if reverted.Status != "reverted" {
+		t.Fatalf("expected reverted, got %+v", reverted)
+	}
+	restoredMeta, err := readCommitMeta(ctx, repoDir, c1SHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if normalizeCommitMessage(restoredMeta.Body) != normalizeCommitMessage(origMsg) {
+		t.Fatalf("expected original message restored, got %q", restoredMeta.Body)
+	}
+	headNow, _ := gitRun(ctx, repoDir, nil, "rev-parse", "HEAD")
+	if strings.TrimSpace(headNow) != c3SHA {
+		t.Fatalf("expected HEAD %s after revert, got %s", c3SHA, strings.TrimSpace(headNow))
+	}
+}
+
+func TestAgentEditCombinedCodeAndCommitMessage(t *testing.T) {
+	ctx := context.Background()
+	repoDir, baseSHA, c1SHA, _, c3SHA := initTestRepo(t)
+	stateDir := t.TempDir()
+
+	revMgr, err := review.NewManager(stateDir, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := revMgr.Register(ctx, repoDir, "feat/work", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	codeCmt, err := revMgr.CreateComment(ctx, reg.ID, review.CreateCommentInput{
+		CommitSHA: c1SHA,
+		FilePath:  "alpha.go",
+		Line:      4,
+		Body:      "Return 42 instead of 10",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgCmt, err := revMgr.CreateComment(ctx, reg.ID, review.CreateCommentInput{
+		CommitSHA: c1SHA,
+		FilePath:  review.CommitMessageFilePath,
+		Line:      1,
+		Side:      review.CommitMessageSide,
+		LineText:  "feat: compute alpha value",
+		Body:      "Mention that Alpha returns 42",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	editMgr, err := NewManager(Config{
+		StateDir: stateDir,
+		Reviews:  revMgr,
+		Runner: funcRunner{fn: func(ctx context.Context, req RunRequest) (RunResult, error) {
+			if err := os.WriteFile(filepath.Join(req.Workdir, "alpha.go"), []byte("package demo\n\nfunc Alpha() int {\n\treturn 42\n}\n"), 0644); err != nil {
+				return RunResult{}, err
+			}
+			if err := os.WriteFile(filepath.Join(req.Workdir, ".revue-commit-msg"), []byte("feat: return 42 from Alpha\n"), 0600); err != nil {
+				return RunResult{}, err
+			}
+			return RunResult{Summary: "Updated Alpha() and commit subject."}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started, err := editMgr.StartEdit(ctx, reg.ID, StartEditRequest{
+		CommitSHA:       c1SHA,
+		ExpectedHeadSHA: c3SHA,
+		CommentIDs:      []string{codeCmt.ID, msgCmt.ID},
+	})
+	if err != nil {
+		t.Fatalf("StartEdit: %v", err)
+	}
+	done := waitForJobTerminal(t, editMgr, reg.ID, started.ID)
+	if done.Status != "succeeded" {
+		t.Fatalf("expected succeeded, got %+v", done)
+	}
+	if !strings.Contains(done.DiffStat, "commit message updated") || !strings.Contains(done.DiffStat, "alpha.go") {
+		t.Fatalf("expected combined diffStat, got %q", done.DiffStat)
+	}
+	meta, err := readCommitMeta(ctx, repoDir, done.NewCommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Subject != "feat: return 42 from Alpha" {
+		t.Fatalf("expected updated subject, got %q", meta.Subject)
+	}
+	alphaContent, err := os.ReadFile(filepath.Join(repoDir, "alpha.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(alphaContent), "return 42") {
+		t.Fatalf("expected alpha.go updated, got %s", string(alphaContent))
+	}
+}
+
+func TestAgentDirectGitAmendCommitMessageFallback(t *testing.T) {
+	ctx := context.Background()
+	repoDir, baseSHA, c1SHA, _, c3SHA := initTestRepo(t)
+	stateDir := t.TempDir()
+
+	revMgr, err := review.NewManager(stateDir, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := revMgr.Register(ctx, repoDir, "feat/work", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	editMgr, err := NewManager(Config{
+		StateDir: stateDir,
+		Reviews:  revMgr,
+		Runner: funcRunner{fn: func(ctx context.Context, req RunRequest) (RunResult, error) {
+			// Simulate an agent ignoring .revue-commit-msg and running git commit --amend directly with wrong author env.
+			wrongEnv := []string{
+				"GIT_AUTHOR_NAME=Bot",
+				"GIT_AUTHOR_EMAIL=bot@local",
+				"GIT_AUTHOR_DATE=2026-12-08T00:00:00Z",
+				"GIT_COMMITTER_NAME=Bot",
+				"GIT_COMMITTER_EMAIL=bot@local",
+			}
+			if _, err := gitRun(ctx, req.Workdir, wrongEnv, "-c", "commit.gpgsign=false", "commit", "--amend", "-m", "feat: directly amended subject"); err != nil {
+				return RunResult{}, err
+			}
+			return RunResult{Summary: "Amended directly."}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started, err := editMgr.StartEdit(ctx, reg.ID, StartEditRequest{
+		CommitSHA:       c1SHA,
+		ExpectedHeadSHA: c3SHA,
+		FilePath:        review.CommitMessageFilePath,
+		Line:            1,
+		Side:            review.CommitMessageSide,
+		Instruction:     "Rewrite subject",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForJobTerminal(t, editMgr, reg.ID, started.ID)
+	if done.Status != "succeeded" {
+		t.Fatalf("expected succeeded, got %+v", done)
+	}
+	meta, err := readCommitMeta(ctx, repoDir, done.NewCommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Subject != "feat: directly amended subject" {
+		t.Fatalf("expected directly amended subject, got %q", meta.Subject)
+	}
+	// Original author/date must still be preserved!
+	if meta.AuthorName != "Alice Dev" || meta.AuthorEmail != "alice@example.com" || meta.AuthorDate != "2026-01-02T03:04:05Z" {
+		t.Fatalf("expected original author/date preserved, got %+v", meta)
+	}
+}
+
+func TestDirectEditCommitMessageRebasesRemapsCommentsAndReverts(t *testing.T) {
+	ctx := context.Background()
+	repoDir, baseSHA, c1SHA, c2SHA, c3SHA := initTestRepo(t)
+	stateDir := t.TempDir()
+
+	revMgr, err := review.NewManager(stateDir, []string{filepath.Dir(repoDir)}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := revMgr.Register(ctx, repoDir, "feat/work", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, sha := range []string{c1SHA, c2SHA, c3SHA} {
+		if _, err := revMgr.Decide(ctx, reg.ID, "direct_op_"+string(rune('a'+i)), sha, "yes", 1, 0); err != nil {
+			t.Fatalf("decide %s: %v", sha, err)
+		}
+	}
+
+	// Queue an open code comment on c1 before directly editing c1's commit message.
+	queuedCmt, err := revMgr.CreateComment(ctx, reg.ID, review.CreateCommentInput{
+		CommitSHA: c1SHA,
+		FilePath:  "alpha.go",
+		Line:      4,
+		Body:      "Keep this queued note attached after message edit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	editMgr, err := NewManager(Config{
+		StateDir: stateDir,
+		Reviews:  revMgr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unchanged message must be rejected cleanly.
+	if _, err := editMgr.EditCommitMessage(ctx, reg.ID, EditCommitMessageRequest{
+		CommitSHA:       c1SHA,
+		ExpectedHeadSHA: c3SHA,
+		Message:         "feat: compute alpha value",
+	}); !errors.Is(err, ErrNoMessageChanges) {
+		t.Fatalf("expected ErrNoMessageChanges, got %v", err)
+	}
+
+	// Empty message must be rejected cleanly.
+	if _, err := editMgr.EditCommitMessage(ctx, reg.ID, EditCommitMessageRequest{
+		CommitSHA:       c1SHA,
+		ExpectedHeadSHA: c3SHA,
+		Message:         "   \n\t ",
+	}); !errors.Is(err, ErrEmptyCommitMessage) {
+		t.Fatalf("expected ErrEmptyCommitMessage, got %v", err)
+	}
+
+	// Apply direct commit message edit on c1.
+	newMessage := "feat: compute alpha constant\n\nExplain why alpha is initialized to 10 before tuning."
+	job, err := editMgr.EditCommitMessage(ctx, reg.ID, EditCommitMessageRequest{
+		CommitSHA:       c1SHA,
+		ExpectedHeadSHA: c3SHA,
+		Message:         newMessage,
+	})
+	if err != nil {
+		t.Fatalf("EditCommitMessage: %v", err)
+	}
+	if job.Backend != "direct" || job.Status != "succeeded" || !job.Revertible || job.RebasedCommits != 2 {
+		t.Fatalf("unexpected direct edit job: %+v", job)
+	}
+
+	meta, err := readCommitMeta(ctx, repoDir, job.NewCommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if normalizeCommitMessage(meta.Body) != normalizeCommitMessage(newMessage) {
+		t.Fatalf("expected message %q, got %q", newMessage, meta.Body)
+	}
+	if meta.AuthorName != "Alice Dev" || meta.AuthorDate != "2026-01-02T03:04:05Z" {
+		t.Fatalf("author/date lost on direct message edit: %+v", meta)
+	}
+
+	// Queued comment on c1 should be remapped to the new amended commit SHA and stay open!
+	remapped, err := revMgr.ListComments(ctx, reg.ID, job.NewCommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remapped) != 1 || remapped[0].ID != queuedCmt.ID || remapped[0].Status != "open" {
+		t.Fatalf("expected queued comment remapped to new commit, got %+v", remapped)
+	}
+
+	// Revert restores HEAD, original commit message, and remaps queued comment back to c1SHA.
+	reverted, err := editMgr.RevertJob(ctx, reg.ID, job.ID)
+	if err != nil {
+		t.Fatalf("RevertJob: %v", err)
+	}
+	if reverted.Status != "reverted" {
+		t.Fatalf("expected reverted, got %+v", reverted)
+	}
+	headNow, _ := gitRun(ctx, repoDir, nil, "rev-parse", "HEAD")
+	if strings.TrimSpace(headNow) != c3SHA {
+		t.Fatalf("expected HEAD %s after revert, got %s", c3SHA, strings.TrimSpace(headNow))
+	}
+	restoredComments, err := revMgr.ListComments(ctx, reg.ID, c1SHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restoredComments) != 1 || restoredComments[0].CommitSHA != c1SHA {
+		t.Fatalf("expected queued comment restored to c1SHA, got %+v", restoredComments)
+	}
+}
+
+
 

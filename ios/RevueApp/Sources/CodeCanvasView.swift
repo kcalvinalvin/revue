@@ -68,6 +68,7 @@ private final class CodeRowLayer: CALayer {
     var pickedTokenID: String?
     var siblingTokenText: String?
     var hasCommentMarker: Bool = false
+    var isSelectedLine: Bool = false
     var isStickyOverlay: Bool = false
 
     override init() {
@@ -118,6 +119,14 @@ private final class CodeRowLayer: CALayer {
         }
         ctx.setFillColor(bg.cgColor)
         ctx.fill(bounds)
+
+        // Subtle selection highlight when a line (commit message or gutter line) is active in the Peek pane
+        if isSelectedLine {
+            ctx.setFillColor(palette.pickHighlightFill.withAlphaComponent(0.16).cgColor)
+            ctx.fill(bounds)
+            ctx.setFillColor(palette.pickHighlightStroke.withAlphaComponent(0.85).cgColor)
+            ctx.fill(CGRect(x: gutterWidth, y: 0, width: 2.0, height: bounds.height))
+        }
 
         // Gutter background separator
         ctx.setFillColor(palette.chromeBackground.withAlphaComponent(0.35).cgColor)
@@ -454,6 +463,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     private var pickedTokenID: String?
     private var siblingTokenText: String?
     private var commentedRows: Set<Int> = []
+    private var selectedRowIndex: Int?
 
     private var activeLayers: [Int: CodeRowLayer] = [:]
     private var recyclePool: [CodeRowLayer] = []
@@ -550,6 +560,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         readingLineY: CGFloat,
         pickedToken: RenderToken?,
         commentedRows: Set<Int> = [],
+        selectedRowIndex: Int? = nil,
         stickyHeadersEnabled: Bool = true,
         showReadingLine: Bool = false,
         targetScrollOffsetY: CGFloat? = nil
@@ -596,10 +607,12 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         let newPickedID = pickedToken?.id
         let newSiblingText = (pickedToken?.answerable == true) ? pickedToken?.text : nil
         let commentsChanged = (commentedRows != self.commentedRows)
+        let selectionChanged = (selectedRowIndex != self.selectedRowIndex)
         let highlightChanged = (newPickedID != pickedTokenID) || (newSiblingText != siblingTokenText)
         self.pickedTokenID = newPickedID
         self.siblingTokenText = newSiblingText
         self.commentedRows = commentedRows
+        self.selectedRowIndex = selectedRowIndex
 
         let totalHeight = CGFloat(map.totalHeightPt)
         contentSize = CGSize(width: bounds.width, height: max(bounds.height, totalHeight + 160))
@@ -628,11 +641,12 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             || prevGutterWidth != gutterWidth {
             clearAllRowLayers()
             stickyHeaderLayer.row = nil
-        } else if highlightChanged || commentsChanged {
+        } else if highlightChanged || commentsChanged || selectionChanged {
             for (rowIdx, layer) in activeLayers {
                 layer.pickedTokenID = pickedTokenID
                 layer.siblingTokenText = siblingTokenText
                 layer.hasCommentMarker = commentedRows.contains(rowIdx)
+                layer.isSelectedLine = (selectedRowIndex == rowIdx)
                 layer.setNeedsDisplay()
             }
         }
@@ -723,7 +737,8 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             let frame = CGRect(x: 0, y: CGFloat(map.rowTopY(idx)), width: bounds.width, height: CGFloat(row.heightPt))
             if let existing = activeLayers[idx] {
                 let wantComment = commentedRows.contains(idx)
-                if existing.frame != frame || existing.row != row || existing.hasCommentMarker != wantComment {
+                let wantSelected = (selectedRowIndex == idx)
+                if existing.frame != frame || existing.row != row || existing.hasCommentMarker != wantComment || existing.isSelectedLine != wantSelected {
                     existing.contentsScale = scale
                     existing.frame = frame
                     existing.row = row
@@ -735,6 +750,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
                     existing.pickedTokenID = pickedTokenID
                     existing.siblingTokenText = siblingTokenText
                     existing.hasCommentMarker = wantComment
+                    existing.isSelectedLine = wantSelected
                     existing.setNeedsDisplay()
                 }
                 continue
@@ -751,6 +767,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             layer.pickedTokenID = pickedTokenID
             layer.siblingTokenText = siblingTokenText
             layer.hasCommentMarker = commentedRows.contains(idx)
+            layer.isSelectedLine = (selectedRowIndex == idx)
             layer.isStickyOverlay = false
             rowsContainer.layer.addSublayer(layer)
             layer.setNeedsDisplay()
@@ -872,7 +889,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             if let map = displayMap,
                let rowIdx = map.exactRowIndex(atY: Double(loc.y)) {
                 switch map.rows[rowIdx].kind {
-                case .fileHeader, .hunkHeader:
+                case .fileHeader, .hunkHeader, .commitHeader, .commitBody:
                     return false
                 default:
                     break
@@ -914,7 +931,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         if loc.x < gutterWidth {
             if let rowIdx = map.exactRowIndex(atY: Double(loc.y)) {
                 let row = map.rows[rowIdx]
-                let lineNo = row.newNo ?? row.oldNo ?? row.tokens.first?.lineNo ?? 0
+                let lineNo = row.newNo ?? row.oldNo ?? row.commitMessageLine ?? row.tokens.first?.lineNo ?? 0
                 canvasDelegate?.codeCanvas(self, didTapGutterRow: rowIdx, lineNo: lineNo, pressDurationMs: pressMs)
             }
             return
@@ -933,7 +950,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             if let map = displayMap,
                let rowIdx = map.exactRowIndex(atY: Double(loc.y)) {
                 switch map.rows[rowIdx].kind {
-                case .fileHeader, .hunkHeader:
+                case .fileHeader, .hunkHeader, .commitHeader, .commitBody:
                     return
                 default:
                     break

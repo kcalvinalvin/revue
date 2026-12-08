@@ -15,12 +15,19 @@ import (
 	"time"
 )
 
+const (
+	// CommitMessageFilePath is the canonical virtual path for comments anchored to a commit message.
+	CommitMessageFilePath = "COMMIT_MSG"
+	// CommitMessageSide identifies a comment anchored to a commit message line rather than a source file.
+	CommitMessageSide = "commit_message"
+)
+
 var (
 	ErrCommentNotFound = errors.New("comment not found")
 	ErrCommentRunning  = errors.New("cannot delete a comment while an agent edit is running")
 )
 
-// LineComment is a reviewer note anchored to a file and line on a specific commit.
+// LineComment is a reviewer note anchored to a file line or commit message line on a specific commit.
 type LineComment struct {
 	ID        string `json:"id"`
 	ReviewID  string `json:"reviewId"`
@@ -30,7 +37,7 @@ type LineComment struct {
 	Line      int    `json:"line"`
 	OldLine   int    `json:"oldLine,omitempty"`
 	NewLine   int    `json:"newLine,omitempty"`
-	Side      string `json:"side"` // "new", "old", "context"
+	Side      string `json:"side"` // "new", "old", "context", "commit_message"
 	LineText  string `json:"lineText,omitempty"`
 	TokenText string `json:"tokenText,omitempty"`
 	Body      string `json:"body"`
@@ -38,6 +45,11 @@ type LineComment struct {
 	JobID     string `json:"jobId,omitempty"`
 	CreatedAt string `json:"createdAt"`
 	UpdatedAt string `json:"updatedAt"`
+}
+
+// IsCommitMessage reports whether this comment targets the commit message instead of a file line.
+func (c LineComment) IsCommitMessage() bool {
+	return c.Side == CommitMessageSide
 }
 
 // CreateCommentInput describes a new line comment to attach to a commit in a review.
@@ -71,19 +83,37 @@ func (m *Manager) CreateComment(ctx context.Context, reviewID string, in CreateC
 	if body == "" {
 		return LineComment{}, fmt.Errorf("comment body is required")
 	}
-	cleanRel, err := sanitizeRepoRelPath(in.FilePath)
-	if err != nil {
-		return LineComment{}, err
-	}
+
+	isCommitMsg := isCommitMessageInput(in.FilePath, in.Side)
+	var cleanRel string
+	var side string
 	line := in.Line
-	if line < 1 {
-		if in.NewLine >= 1 {
-			line = in.NewLine
-		} else if in.OldLine >= 1 {
-			line = in.OldLine
-		} else {
-			return LineComment{}, fmt.Errorf("line must be >= 1")
+	if isCommitMsg {
+		cleanRel = CommitMessageFilePath
+		side = CommitMessageSide
+		if line < 1 {
+			if in.NewLine >= 1 {
+				line = in.NewLine
+			} else {
+				line = 1
+			}
 		}
+	} else {
+		var err error
+		cleanRel, err = sanitizeRepoRelPath(in.FilePath)
+		if err != nil {
+			return LineComment{}, err
+		}
+		if line < 1 {
+			if in.NewLine >= 1 {
+				line = in.NewLine
+			} else if in.OldLine >= 1 {
+				line = in.OldLine
+			} else {
+				return LineComment{}, fmt.Errorf("line must be >= 1")
+			}
+		}
+		side = normalizeCommentSide(in.Side, in.OldLine, in.NewLine)
 	}
 
 	shaArg := strings.TrimSpace(in.CommitSHA)
@@ -102,7 +132,6 @@ func (m *Manager) CreateComment(ctx context.Context, reviewID string, in CreateC
 		commitKey = fullSHA
 	}
 
-	side := normalizeCommentSide(in.Side, in.OldLine, in.NewLine)
 	now := time.Now().UTC().Format(time.RFC3339)
 	comment := LineComment{
 		ID:        newOpaqueID("cmt"),
@@ -276,6 +305,46 @@ func (m *Manager) UpdateCommentsStatus(ctx context.Context, reviewID string, com
 	return m.saveCommentsLocked(reg.RepoPath, all)
 }
 
+// RemapOpenCommentsForCommit moves remaining open/failed comments anchored to (oldSHA, oldKey)
+// onto (newSHA, newKey) after a commit amend or revert so queued notes are never orphaned.
+func (m *Manager) RemapOpenCommentsForCommit(ctx context.Context, reviewID, oldSHA, oldKey, newSHA, newKey string) error {
+	if oldSHA == "" || newSHA == "" || (oldSHA == newSHA && oldKey == newKey) {
+		return nil
+	}
+	reg, err := m.ResolveReview(ctx, reviewID)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	all, _ := m.loadCommentsLocked(reg.RepoPath)
+	changed := false
+	for i := range all {
+		c := &all[i]
+		if c.ReviewID != reviewID {
+			continue
+		}
+		if c.Status != "open" && c.Status != "failed" {
+			continue
+		}
+		if c.CommitSHA != oldSHA && (oldKey == "" || c.CommitKey != oldKey) {
+			continue
+		}
+		c.CommitSHA = newSHA
+		if newKey != "" {
+			c.CommitKey = newKey
+		}
+		c.UpdatedAt = now
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return m.saveCommentsLocked(reg.RepoPath, all)
+}
+
 // FormatCommentsMarkdown renders open review comments in tuicr-style numbered markdown for CLI/agents.
 func (m *Manager) FormatCommentsMarkdown(ctx context.Context, reviewID string) (string, error) {
 	reg, err := m.ResolveReview(ctx, reviewID)
@@ -302,7 +371,11 @@ func (m *Manager) FormatCommentsMarkdown(ctx context.Context, reviewID string) (
 		if len(shortSHA) > 10 {
 			shortSHA = shortSHA[:10]
 		}
-		fmt.Fprintf(&b, "%d. `%s:%d` (commit `%s`, side=%s, status=%s)\n", i+1, c.FilePath, c.Line, shortSHA, c.Side, c.Status)
+		if c.IsCommitMessage() {
+			fmt.Fprintf(&b, "%d. `commit message` line %d (commit `%s`, status=%s)\n", i+1, c.Line, shortSHA, c.Status)
+		} else {
+			fmt.Fprintf(&b, "%d. `%s:%d` (commit `%s`, side=%s, status=%s)\n", i+1, c.FilePath, c.Line, shortSHA, c.Side, c.Status)
+		}
 		if c.LineText != "" {
 			fmt.Fprintf(&b, "   > `%s`\n", c.LineText)
 		}
@@ -354,6 +427,18 @@ func sanitizeRepoRelPath(raw string) (string, error) {
 		return "", fmt.Errorf("invalid relative filePath %q", raw)
 	}
 	return clean, nil
+}
+
+func isCommitMessageInput(filePath, side string) bool {
+	switch strings.ToLower(strings.TrimSpace(side)) {
+	case CommitMessageSide, "commit-message", "commit_msg", "message":
+		return true
+	}
+	switch strings.TrimSpace(filePath) {
+	case ".git/COMMIT_EDITMSG":
+		return true
+	}
+	return false
 }
 
 func normalizeCommentSide(side string, oldLine, newLine int) string {

@@ -314,7 +314,11 @@ func runComments(args []string) {
 		return
 	}
 	for i, c := range out.Comments {
-		fmt.Printf("%d. [%s] %s:%d (%s)\n", i+1, c.Status, c.FilePath, c.Line, short(c.CommitSHA))
+		loc := fmt.Sprintf("%s:%d", c.FilePath, c.Line)
+		if c.IsCommitMessage() {
+			loc = fmt.Sprintf("commit message:%d", c.Line)
+		}
+		fmt.Printf("%d. [%s] %s (%s)\n", i+1, c.Status, loc, short(c.CommitSHA))
 		if c.LineText != "" {
 			fmt.Printf("   > %s\n", c.LineText)
 		}

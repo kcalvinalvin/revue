@@ -45,6 +45,23 @@ public struct Commit: Codable, Equatable, Sendable {
         self.authoredAt = try c.decodeIfPresent(String.self, forKey: .authoredAt) ?? ""
         self.files = try c.decodeIfPresent([DiffFile].self, forKey: .files) ?? []
     }
+
+    /// 1-based logical commit message lines matching `git show -s --format=%B`
+    /// (line 1 = subject, line 2 = blank separator when body is present, line 3+ = body lines).
+    public var commitMessageLines: [String] {
+        if body.isEmpty {
+            return [subject]
+        }
+        return [subject, ""] + body.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    }
+
+    /// Full commit message combining subject and body with a blank separator line when body is non-empty.
+    public var fullCommitMessage: String {
+        if body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return subject
+        }
+        return "\(subject)\n\n\(body)"
+    }
 }
 
 public struct DiffFile: Codable, Equatable, Sendable {

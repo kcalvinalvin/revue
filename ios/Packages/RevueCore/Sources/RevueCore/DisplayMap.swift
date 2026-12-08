@@ -98,6 +98,8 @@ public struct DisplayRow: Equatable, Sendable {
     public let hasEscapedInvisible: Bool
     public let disclosure: RowDisclosure
     public let contextControl: HunkContextControl?
+    /// 1-based logical commit message line number for editable commit subject/body rows (nil for code/headers/range-diff).
+    public let commitMessageLine: Int?
 
     public init(
         index: Int,
@@ -110,7 +112,8 @@ public struct DisplayRow: Equatable, Sendable {
         tokens: [RenderToken],
         hasEscapedInvisible: Bool,
         disclosure: RowDisclosure = .none,
-        contextControl: HunkContextControl? = nil
+        contextControl: HunkContextControl? = nil,
+        commitMessageLine: Int? = nil
     ) {
         self.index = index
         self.kind = kind
@@ -123,6 +126,7 @@ public struct DisplayRow: Equatable, Sendable {
         self.hasEscapedInvisible = hasEscapedInvisible
         self.disclosure = disclosure
         self.contextControl = contextControl
+        self.commitMessageLine = commitMessageLine
     }
 }
 
@@ -212,7 +216,8 @@ public struct DisplayMap: Sendable {
             tokens: [RenderToken] = [],
             escapedInvisible: Bool = false,
             disclosure: RowDisclosure = .none,
-            contextControl: HunkContextControl? = nil
+            contextControl: HunkContextControl? = nil,
+            commitMessageLine: Int? = nil
         ) {
             let h = heightPt ?? metrics.rowHeightPt
             let idx = rows.count
@@ -227,7 +232,8 @@ public struct DisplayMap: Sendable {
                 tokens: tokens,
                 hasEscapedInvisible: escapedInvisible,
                 disclosure: disclosure,
-                contextControl: contextControl
+                contextControl: contextControl,
+                commitMessageLine: commitMessageLine
             ))
             prefixY.append((prefixY.last ?? 0) + h)
         }
@@ -236,13 +242,22 @@ public struct DisplayMap: Sendable {
         appendRow(
             kind: .commitHeader,
             text: "\(commit.shortSha)  \(commit.subject)",
-            heightPt: metrics.rowHeightPt * 1.5
+            heightPt: metrics.rowHeightPt * 1.5,
+            commitMessageLine: 1
         )
         if !commit.body.isEmpty {
-            for rawLine in commit.body.split(separator: "\n", omittingEmptySubsequences: false) {
+            for (bodyIdx, rawLine) in commit.body.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
                 let sanitized = sanitizeVisible(String(rawLine))
-                for seg in wrapPlainText(sanitized.text, maxColumns: metrics.columns) {
-                    appendRow(kind: .commitBody, text: seg, escapedInvisible: sanitized.hadInvisible)
+                let wrapped = wrapPlainText(sanitized.text, maxColumns: metrics.columns)
+                let msgLineNo = bodyIdx + 3 // Line 1 = subject, line 2 = blank separator, line 3+ = body
+                for (segIdx, seg) in wrapped.enumerated() {
+                    appendRow(
+                        kind: .commitBody,
+                        isWrapped: segIdx > 0,
+                        text: seg,
+                        escapedInvisible: sanitized.hadInvisible,
+                        commitMessageLine: msgLineNo
+                    )
                 }
             }
         }
@@ -828,6 +843,17 @@ public struct DisplayMap: Sendable {
     public func rowIndex(forLineNo targetLine: Int) -> Int? {
         for r in rows {
             if r.newNo == targetLine || r.oldNo == targetLine {
+                return r.index
+            }
+        }
+        return nil
+    }
+
+    /// Finds the first non-wrapped commit header/body row for 1-based commit message line `targetLine`.
+    public func rowIndex(forCommitMessageLine targetLine: Int) -> Int? {
+        for r in rows {
+            guard !r.isWrappedContinuation else { continue }
+            if r.commitMessageLine == targetLine {
                 return r.index
             }
         }

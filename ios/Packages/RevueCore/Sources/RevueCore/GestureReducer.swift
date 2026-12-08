@@ -284,6 +284,15 @@ public enum GestureReducer {
                     }
                     return .none
                 }
+                if let msgLine = map.rows[rowIdx].commitMessageLine {
+                    state.loupeToken = nil
+                    if case let .line(existingRow, _) = state.pane, existingRow == rowIdx {
+                        state.pane = .closed
+                    } else {
+                        state.pane = .line(rowIndex: rowIdx, lineNo: msgLine)
+                    }
+                    return .none
+                }
             }
             let current: RenderToken?
             if case let .token(existing) = state.pane {
@@ -329,6 +338,15 @@ public enum GestureReducer {
                 }
             }
             if pressDurationMs > tunables.gutterMaxPressMs {
+                return .none
+            }
+            if rowIndex >= 0 && rowIndex < map.rows.count,
+               let msgLine = map.rows[rowIndex].commitMessageLine {
+                if case let .line(existingRow, _) = state.pane, existingRow == rowIndex {
+                    state.pane = .closed
+                } else {
+                    state.pane = .line(rowIndex: rowIndex, lineNo: msgLine)
+                }
                 return .none
             }
             state.pane = .line(rowIndex: rowIndex, lineNo: lineNo)

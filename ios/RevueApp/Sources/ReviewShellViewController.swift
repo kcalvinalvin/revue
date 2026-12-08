@@ -1490,10 +1490,17 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
 
         let pickedToken: RenderToken?
-        if case let .token(pick) = state.pane {
+        let selectedRowIndex: Int?
+        switch state.pane {
+        case let .token(pick):
             pickedToken = pick.primary
-        } else {
+            selectedRowIndex = nil
+        case let .line(rowIndex, _):
             pickedToken = nil
+            selectedRowIndex = rowIndex
+        case .closed:
+            pickedToken = nil
+            selectedRowIndex = nil
         }
         let activeCommitComments = commentsForCurrentCommit()
         let commentedRows = map.commentedRowIndices(
@@ -1508,6 +1515,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             readingLineY: CGFloat(layoutMetrics.readingLineY),
             pickedToken: pickedToken,
             commentedRows: commentedRows,
+            selectedRowIndex: selectedRowIndex,
             stickyHeadersEnabled: diveStack.isEmpty && tunables.readingLineMode != .top,
             showReadingLine: preferences.showReadingGuide || preferences.showThumbRail,
             targetScrollOffsetY: targetScrollY.map { CGFloat($0) }
@@ -1743,21 +1751,57 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
         case let .line(rowIndex, lineNo):
             peekPane.isHidden = false
-            setPeekHeader(PeekAttributedBuilder.plainHeaderTitle(
-                "Line \(lineNo)",
-                palette: pal,
-                fontFamily: tunables.fontFamily
-            ))
+            let selectedRow: DisplayRow? = (rowIndex >= 0 && rowIndex < map.rows.count) ? map.rows[rowIndex] : nil
+            let isCommitMessageRow = (selectedRow?.commitMessageLine != nil)
             let lineAnchor = resolveAnchorForSelectedLine(rowIndex: rowIndex, tokenText: nil)
             let existingNotes = lineAnchor.map { commentsMatching(anchor: $0) } ?? []
-            if existingNotes.isEmpty {
-                peekSourceLabel.text = liveReviewID != nil ? "Selected line • tap Fix to edit with agent" : "Selected line"
+
+            if isCommitMessageRow {
+                let effectiveLine = selectedRow?.commitMessageLine ?? lineNo
+                let headerText = (selectedRow?.kind == .commitHeader || effectiveLine <= 1)
+                    ? "Commit Subject"
+                    : "Commit Message • Line \(effectiveLine)"
+                setPeekHeader(PeekAttributedBuilder.plainHeaderTitle(
+                    headerText,
+                    palette: pal,
+                    fontFamily: tunables.fontFamily
+                ))
+                if !existingNotes.isEmpty {
+                    peekSourceLabel.text = "Commit message • \(existingNotes.count) queued note\(existingNotes.count == 1 ? "" : "s")"
+                } else if liveReviewID != nil && canEditCurrentView() {
+                    peekSourceLabel.text = "Commit message • edit directly or ask AI agent"
+                } else {
+                    peekSourceLabel.text = "Commit message"
+                }
             } else {
-                peekSourceLabel.text = "Selected line • \(existingNotes.count) queued note\(existingNotes.count == 1 ? "" : "s")"
+                setPeekHeader(PeekAttributedBuilder.plainHeaderTitle(
+                    "Line \(lineNo)",
+                    palette: pal,
+                    fontFamily: tunables.fontFamily
+                ))
+                if existingNotes.isEmpty {
+                    peekSourceLabel.text = liveReviewID != nil ? "Selected line • tap Fix to edit with agent" : "Selected line"
+                } else {
+                    peekSourceLabel.text = "Selected line • \(existingNotes.count) queued note\(existingNotes.count == 1 ? "" : "s")"
+                }
             }
+
             var docLines: [PeekLine]
-            if rowIndex < map.rows.count {
-                docLines = PeekDocument.build(displayRow: map.rows[rowIndex]).lines
+            if isCommitMessageRow {
+                let displayText: String
+                if let anchor = lineAnchor {
+                    displayText = anchor.lineText
+                } else {
+                    displayText = selectedRow?.text ?? ""
+                }
+                if displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    docLines = PeekDocument.plain("(blank line)", style: .muted).lines
+                } else {
+                    let style: PeekRunStyle = (selectedRow?.kind == .commitHeader) ? .sectionHeader : .plain
+                    docLines = PeekDocument.plain(displayText, style: style).lines
+                }
+            } else if let selectedRow {
+                docLines = PeekDocument.build(displayRow: selectedRow).lines
             } else {
                 docLines = []
             }
@@ -1771,7 +1815,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 }
             }
             let noteSig = existingNotes.map { "\($0.id):\($0.status)" }.joined(separator: ",")
-            setPeekBody(PeekDocument(lines: docLines), contentKey: "line:\(rowIndex):\(lineNo):\(noteSig)")
+            let kindTag = isCommitMessageRow ? "msg" : "line"
+            setPeekBody(PeekDocument(lines: docLines), contentKey: "\(kindTag):\(rowIndex):\(lineNo):\(noteSig)")
             rebuildPeekActionBar()
             positionPeekPane(avoidingContentY: map.rowTopY(rowIndex), rowHeight: map.metrics.rowHeightPt)
         }
@@ -1812,26 +1857,35 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 }
             }
         case let .line(rowIndex, _):
-            if liveReviewID != nil && canEditCurrentView() {
-                actions.append(("Fix Line", "sparkles", "revue.peek.fixLine", #selector(tapFixSelectedLine), true))
+            let isCommitMessageRow = (displayMap != nil && rowIndex >= 0 && rowIndex < displayMap!.rows.count && displayMap!.rows[rowIndex].commitMessageLine != nil)
+            if isCommitMessageRow {
+                if liveReviewID != nil && canEditCurrentView() {
+                    actions.append(("Fix with AI", "sparkles", "revue.peek.fixCommitMessage", #selector(tapFixSelectedLine), true))
+                    actions.append(("Edit Message", "pencil", "revue.peek.editCommitMessage", #selector(tapEditCommitMessageDirectly), true))
+                }
+                actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false))
+            } else {
+                if liveReviewID != nil && canEditCurrentView() {
+                    actions.append(("Fix Line", "sparkles", "revue.peek.fixLine", #selector(tapFixSelectedLine), true))
+                }
+                if diveStack.isEmpty,
+                   let map = displayMap,
+                   let fi = map.fileIndex(forRowIndex: rowIndex),
+                   map.collapsibleFileIndices.contains(fi) {
+                    let isCollapsed = map.collapsedFiles.contains(fi)
+                    actions.append((
+                        isCollapsed ? "Expand File" : "Collapse File",
+                        isCollapsed ? "chevron.down" : "chevron.right",
+                        "revue.peek.toggleCollapseFile",
+                        #selector(tapToggleCurrentLineFileCollapse),
+                        false
+                    ))
+                }
+                if let commit = activeDisplayCommit(), !commit.files.isEmpty, !activeCommitSHA().isEmpty {
+                    actions.append(("Whole File", "doc.plaintext", "revue.peek.wholeFile", #selector(tapOpenWholeFile), false))
+                }
+                actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false))
             }
-            if diveStack.isEmpty,
-               let map = displayMap,
-               let fi = map.fileIndex(forRowIndex: rowIndex),
-               map.collapsibleFileIndices.contains(fi) {
-                let isCollapsed = map.collapsedFiles.contains(fi)
-                actions.append((
-                    isCollapsed ? "Expand File" : "Collapse File",
-                    isCollapsed ? "chevron.down" : "chevron.right",
-                    "revue.peek.toggleCollapseFile",
-                    #selector(tapToggleCurrentLineFileCollapse),
-                    false
-                ))
-            }
-            if let commit = activeDisplayCommit(), !commit.files.isEmpty, !activeCommitSHA().isEmpty {
-                actions.append(("Whole File", "doc.plaintext", "revue.peek.wholeFile", #selector(tapOpenWholeFile), false))
-            }
-            actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false))
         }
 
         let pal = ThemePalette.forName(tunables.theme)
@@ -2932,7 +2986,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let text: String?
         switch state.pane {
         case let .token(pick): text = pick.primary.text
-        case let .line(rowIdx, _): text = displayMap?.rows[rowIdx].text
+        case let .line(rowIdx, _):
+            if let anchor = resolveAnchorForSelectedLine(rowIndex: rowIdx, tokenText: nil), anchor.isCommitMessage {
+                text = anchor.lineText
+            } else if let map = displayMap, rowIdx >= 0 && rowIdx < map.rows.count {
+                text = map.rows[rowIdx].text
+            } else {
+                text = nil
+            }
         case .closed: text = nil
         }
         if let text {
@@ -3504,7 +3565,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             let collapsedSet = state.collapsedFiles(forScope: scopeKey)
             let collapsibleSet = displayMap?.collapsibleFileIndices ?? []
             for (fi, file) in displayCommit.files.enumerated() {
-                let cCount = commitComments.filter { $0.filePath == file.path }.count
+                let cCount = commitComments.filter { !$0.isCommitMessage && $0.filePath == file.path }.count
                 let isCollapsible = diveStack.isEmpty && collapsibleSet.contains(fi)
                 fileItems.append(NavigatorFileItem(
                     id: "file:\(fi):\(file.path)",
@@ -3786,10 +3847,25 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private func commentsMatching(anchor: LineCommentAnchor) -> [LineComment] {
         commentsForCurrentCommit().filter { c in
-            c.isActive &&
+            guard c.isActive else { return false }
+            if anchor.isCommitMessage {
+                return c.isCommitMessage && c.line == anchor.line
+            }
+            return !c.isCommitMessage &&
                 c.filePath == anchor.filePath &&
                 (c.line == anchor.line || c.newLine == anchor.line || c.oldLine == anchor.line)
         }
+    }
+
+    private func editableBranchCommitForCurrentView() -> Commit? {
+        let sha = activeCommitSHA()
+        if let liveMeta = currentBranchCommitMeta(forSha: sha) {
+            return liveMeta.asCommit
+        }
+        if activeComparison == nil, let commit = activeDisplayCommit() {
+            return commit
+        }
+        return nil
     }
 
     private func resolveAnchorForSelectedLine(rowIndex: Int, tokenText: String?) -> LineCommentAnchor? {
@@ -3803,6 +3879,24 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 file: dive.fileContent,
                 commitSubject: subject
             )
+        }
+        if rowIndex >= 0 && rowIndex < map.rows.count,
+           let msgLine = map.rows[rowIndex].commitMessageLine {
+            if activeComparison != nil {
+                // In Compare mode, `entry.commit.body` contains interdiff headers/notes rather than raw commit lines.
+                // Anchor to the real branch commit metadata from liveDetail instead.
+                guard let realCommit = editableBranchCommitForCurrentView() else { return nil }
+                let rowText = map.rows[rowIndex].text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let realLines = realCommit.commitMessageLines
+                var resolvedLine = 1
+                if !rowText.isEmpty,
+                   let matchIdx = realLines.firstIndex(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == rowText }) {
+                    resolvedLine = matchIdx + 1
+                }
+                return LineCommentAnchor.fromCommitMessage(commit: realCommit, line: resolvedLine, in: map)
+            }
+            guard let commit = activeDisplayCommit() else { return nil }
+            return LineCommentAnchor.fromCommitMessage(commit: commit, line: msgLine, in: map)
         }
         guard let commit = activeDisplayCommit() else { return nil }
         return LineCommentAnchor.fromDiffRow(
@@ -3837,8 +3931,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         guard let anchor = activeSelectionAnchor() else {
             let alert = UIAlertController(
-                title: "Select a Code Line",
-                message: "Tap a gutter line number or code token on a commit line to edit that commit.",
+                title: "Select a Line",
+                message: "Tap a commit message line, gutter line number, or code token to edit that commit.",
                 preferredStyle: .alert
             )
             alert.addAction(UIAlertAction(title: "OK", style: .default))
@@ -3892,6 +3986,70 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         present(host, animated: true)
     }
 
+    @objc private func tapEditCommitMessageDirectly() {
+        presentDirectCommitMessageEditor()
+    }
+
+    private func presentDirectCommitMessageEditor() {
+        guard let reviewID = liveReviewID else {
+            let alert = UIAlertController(
+                title: "Live Repo Required",
+                message: "Open a live branch from Inbox connected to revued to edit commit messages.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        guard canEditCurrentView(), let commit = editableBranchCommitForCurrentView() else {
+            let alert = UIAlertController(
+                title: "Commit Not Editable",
+                message: "Switch to a branch commit to edit its commit message.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+
+        let expectedHead = liveDetail?.headSha ?? fixture?.headSha ?? ""
+        let running = recentEditJobs.first(where: \.isRunning) ?? (bannerJob?.isRunning == true ? bannerJob : nil)
+        let disabledReason = running.map {
+            "An edit (\($0.backend) on \($0.targetShortSha)) is already running. Wait for it to finish or cancel it before editing the commit message."
+        }
+        let identifiers = LineCommentAnchor.fromCommitMessage(commit: commit, line: 1, in: displayMap).contextualIdentifiers
+
+        let editor = CommitMessageEditorView(
+            commitSha: commit.sha,
+            commitShortSha: commit.shortSha,
+            initialSubject: commit.subject,
+            initialBody: commit.body,
+            contextualIdentifiers: identifiers,
+            isSubmittingDisabledReason: disabledReason,
+            onSave: { [weak self] newMessage in
+                guard let self else { return }
+                let job = try await self.api.editCommitMessage(
+                    reviewId: reviewID,
+                    commitSha: commit.sha,
+                    expectedHeadSha: expectedHead,
+                    message: newMessage
+                )
+                self.upsertJob(job)
+                self.bannerJob = job
+                self.bannerDismissedJobID = nil
+                self.state.pane = .closed
+                self.triggerLivePeekIfNeeded()
+                await self.handleEditJobFinished(job)
+            }
+        )
+
+        let host = UIHostingController(rootView: editor)
+        host.overrideUserInterfaceStyle = (tunables.theme.lowercased() == "light") ? .light : .dark
+        host.modalPresentationStyle = .formSheet
+        host.preferredContentSize = CGSize(width: 600, height: 640)
+        present(host, animated: true)
+    }
+
     @objc private func tapOpenAgentJobs() {
         guard let reviewID = liveReviewID else { return }
         let initialBackend = preferences.preferredAgentBackend ?? defaultAgentBackend
@@ -3932,7 +4090,17 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 guard let self else { return }
                 self.reviewComments = updated
                 self.refreshAllUI()
-            }
+            },
+            onEditCommitMessage: canEditCurrentView() ? { [weak self] in
+                guard let self else { return }
+                if self.presentedViewController != nil {
+                    self.dismiss(animated: true) { [weak self] in
+                        self?.presentDirectCommitMessageEditor()
+                    }
+                } else {
+                    self.presentDirectCommitMessageEditor()
+                }
+            } : nil
         )
 
         let host = UIHostingController(rootView: sheet)
@@ -4010,7 +4178,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             await reloadReviewAfterBranchMutation(
                 targetCommitSha: job.newCommitSha,
                 focusFilePath: focusComment?.filePath,
-                focusLine: focusComment?.line
+                focusLine: focusComment?.line,
+                focusIsCommitMessage: focusComment?.isCommitMessage ?? (job.backend == "direct")
             )
         } else {
             refreshAllUI()
@@ -4024,10 +4193,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             bannerDismissedJobID = nil
             Task { [weak self] in
                 guard let self else { return }
+                let focusComment = job.comments.first
                 await self.reloadReviewAfterBranchMutation(
                     targetCommitSha: job.targetSha,
-                    focusFilePath: job.comments.first?.filePath,
-                    focusLine: job.comments.first?.line
+                    focusFilePath: focusComment?.filePath,
+                    focusLine: focusComment?.line,
+                    focusIsCommitMessage: focusComment?.isCommitMessage ?? (job.backend == "direct")
                 )
                 if let reviewID = self.liveReviewID,
                    let comments = try? await self.api.listComments(reviewId: reviewID) {
@@ -4043,7 +4214,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private func reloadReviewAfterBranchMutation(
         targetCommitSha: String?,
         focusFilePath: String?,
-        focusLine: Int?
+        focusLine: Int?,
+        focusIsCommitMessage: Bool = false
     ) async {
         guard let reviewID = liveReviewID else { return }
         do {
@@ -4073,7 +4245,16 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             rebuildDisplayMap()
 
             var targetY: Double = 0
-            if let map = displayMap,
+            if let map = displayMap, focusIsCommitMessage {
+                if let desiredLine = focusLine,
+                   desiredLine > 1,
+                   let msgRow = map.rowIndex(forCommitMessageLine: desiredLine) {
+                    let maxScroll = max(0, map.totalHeightPt - layoutMetrics.codeRect.height)
+                    targetY = max(0, min(maxScroll, map.rowTopY(msgRow) - layoutMetrics.readingLineY))
+                } else {
+                    targetY = 0
+                }
+            } else if let map = displayMap,
                let commit = activeDisplayCommit(),
                let focusFilePath,
                let fi = commit.files.firstIndex(where: { $0.path == focusFilePath }) {

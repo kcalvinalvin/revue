@@ -291,6 +291,28 @@ final class RevueAPIClient: Sendable {
         return try await decode(AgentEditJob.self, from: req)
     }
 
+    func editCommitMessage(
+        reviewId: String,
+        commitSha: String,
+        expectedHeadSha: String,
+        message: String
+    ) async throws -> AgentEditJob {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/commit-message"), timeoutInterval: 30)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct EditCommitMessageBody: Encodable {
+            let commitSha: String
+            let expectedHeadSha: String
+            let message: String
+        }
+        req.httpBody = try JSONEncoder().encode(EditCommitMessageBody(
+            commitSha: commitSha,
+            expectedHeadSha: expectedHeadSha,
+            message: message
+        ))
+        return try await decode(AgentEditJob.self, from: req)
+    }
+
     func getEditJob(reviewId: String, jobId: String) async throws -> AgentEditJob {
         let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/edits/\(jobId)"), timeoutInterval: 15)
         return try await decode(AgentEditJob.self, from: req)

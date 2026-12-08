@@ -95,6 +95,7 @@ func NewServer(cfg Config) *Server {
 	s.mux.HandleFunc("DELETE /v1/reviews/{id}/comments/{commentId}", s.handleDeleteComment)
 	s.mux.HandleFunc("GET /v1/reviews/{id}/edits", s.handleListEdits)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/edits", s.handleStartEdit)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/commit-message", s.handleEditCommitMessage)
 	s.mux.HandleFunc("GET /v1/reviews/{id}/edits/{jobId}", s.handleGetEdit)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/edits/{jobId}/cancel", s.handleCancelEdit)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/edits/{jobId}/revert", s.handleRevertEdit)
@@ -523,6 +524,25 @@ func (s *Server) handleStartEdit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, job)
 }
 
+func (s *Server) handleEditCommitMessage(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	var req agentedit.EditCommitMessageRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	job, err := s.cfg.AgentEdits.EditCommitMessage(r.Context(), id, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
 func (s *Server) handleGetEdit(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.AgentEdits == nil {
 		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
@@ -587,7 +607,8 @@ func writeReviewError(w http.ResponseWriter, err error) {
 		errors.Is(err, agentedit.ErrMergeCommitTarget),
 		errors.Is(err, agentedit.ErrMergeCommitInRange),
 		errors.Is(err, agentedit.ErrDetachedHead),
-		errors.Is(err, agentedit.ErrRebaseConflict):
+		errors.Is(err, agentedit.ErrRebaseConflict),
+		errors.Is(err, agentedit.ErrNoMessageChanges):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		http.Error(w, err.Error(), http.StatusBadRequest)
