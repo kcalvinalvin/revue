@@ -7,6 +7,7 @@ import UIKit.UIGestureRecognizerSubclass
 protocol CodeCanvasDelegate: AnyObject {
     func codeCanvas(_ canvas: CodeCanvasView, didTapCodeAt contentPoint: Point2D, pressDurationMs: Int)
     func codeCanvas(_ canvas: CodeCanvasView, didTapGutterRow rowIndex: Int, lineNo: Int, pressDurationMs: Int)
+    func codeCanvas(_ canvas: CodeCanvasView, didTapFileHeader fileIndex: Int, pressDurationMs: Int)
     func codeCanvas(_ canvas: CodeCanvasView, didStartLoupeAt contentPoint: Point2D)
     func codeCanvas(_ canvas: CodeCanvasView, didMoveLoupeTo contentPoint: Point2D)
     func codeCanvas(_ canvas: CodeCanvasView, didEndLoupeAt contentPoint: Point2D)
@@ -65,6 +66,7 @@ private final class CodeRowLayer: CALayer {
     var palette: ThemePalette = .molokai
     var pickedTokenID: String?
     var siblingTokenText: String?
+    var isStickyOverlay: Bool = false
 
     override init() {
         super.init()
@@ -98,7 +100,11 @@ private final class CodeRowLayer: CALayer {
         case .commitBody:
             bg = palette.background
         case .fileHeader:
-            bg = palette.headerBackground
+            if case .collapsed = row.disclosure {
+                bg = palette.collapsedHeaderBackground
+            } else {
+                bg = palette.headerBackground
+            }
         case .hunkHeader:
             bg = palette.hunkBackground
         case let .code(_, _, _, diffKind):
@@ -114,6 +120,42 @@ private final class CodeRowLayer: CALayer {
         // Gutter background separator
         ctx.setFillColor(palette.chromeBackground.withAlphaComponent(0.35).cgColor)
         ctx.fill(CGRect(x: 0, y: 0, width: gutterWidth, height: bounds.height))
+
+        // Subtle bottom divider on file headers (stronger on sticky pinned headers)
+        if case .fileHeader = row.kind {
+            let dividerH: CGFloat = isStickyOverlay ? 1.5 : (1.0 / max(1.0, contentsScale))
+            let dividerColor = isStickyOverlay ? palette.border : palette.border.withAlphaComponent(0.65)
+            ctx.setFillColor(dividerColor.cgColor)
+            ctx.fill(CGRect(x: 0, y: bounds.height - dividerH, width: bounds.width, height: dividerH))
+        }
+
+        // Crisp vector disclosure chevron in the gutter for collapsible file headers
+        if row.disclosure != .none {
+            let cx = gutterWidth * 0.5
+            let cy = bounds.height * 0.5
+            let half: CGFloat = 4.5
+            ctx.saveGState()
+            ctx.setLineWidth(2.0)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            switch row.disclosure {
+            case .expanded:
+                ctx.setStrokeColor(palette.typeColor.cgColor)
+                ctx.move(to: CGPoint(x: cx - half, y: cy - half * 0.55))
+                ctx.addLine(to: CGPoint(x: cx, y: cy + half * 0.55))
+                ctx.addLine(to: CGPoint(x: cx + half, y: cy - half * 0.55))
+                ctx.strokePath()
+            case .collapsed:
+                ctx.setStrokeColor(palette.typeColor.withAlphaComponent(0.9).cgColor)
+                ctx.move(to: CGPoint(x: cx - half * 0.55, y: cy - half))
+                ctx.addLine(to: CGPoint(x: cx + half * 0.55, y: cy))
+                ctx.addLine(to: CGPoint(x: cx - half * 0.55, y: cy + half))
+                ctx.strokePath()
+            case .none:
+                break
+            }
+            ctx.restoreGState()
+        }
 
         // Flip text matrix for Core Text in UIKit top-left coordinates.
         ctx.saveGState()
@@ -148,9 +190,18 @@ private final class CodeRowLayer: CALayer {
 
         let baseColor: UIColor
         switch row.kind {
-        case .commitHeader, .fileHeader: baseColor = palette.typeColor
-        case .hunkHeader: baseColor = palette.textMuted
-        default: baseColor = palette.textPrimary
+        case .commitHeader:
+            baseColor = palette.typeColor
+        case .fileHeader:
+            if case .collapsed = row.disclosure {
+                baseColor = palette.typeColor.withAlphaComponent(0.78)
+            } else {
+                baseColor = palette.typeColor
+            }
+        case .hunkHeader:
+            baseColor = palette.textMuted
+        default:
+            baseColor = palette.textPrimary
         }
 
         attributed.addAttributes([
@@ -182,6 +233,44 @@ private final class CodeRowLayer: CALayer {
         }
 
         let ctLine = CTLineCreateWithAttributedString(attributed)
+
+        // Right-aligned collapsed summary pill badge on collapsed file headers
+        var headerRightReserved: CGFloat = 0
+        if case .fileHeader = row.kind, case let .collapsed(hiddenLines, _) = row.disclosure {
+            let badgeText = hiddenLines > 0 ? "collapsed (\(hiddenLines)L)" : "collapsed"
+            let badgeAttrs: [NSAttributedString.Key: Any] = [
+                NSAttributedString.Key(kCTFontAttributeName as String): gutterFont,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): palette.textMuted.cgColor,
+            ]
+            let badgeAttrStr = NSAttributedString(string: badgeText, attributes: badgeAttrs)
+            let badgeCTLine = CTLineCreateWithAttributedString(badgeAttrStr)
+            let badgeTextW = CGFloat(CTLineGetTypographicBounds(badgeCTLine, nil, nil, nil))
+            let badgePadX: CGFloat = 8.0
+            let badgeW = badgeTextW + badgePadX * 2.0
+            let gAscent = CTFontGetAscent(gutterFont)
+            let gDescent = CTFontGetDescent(gutterFont)
+            let badgeH = min(bounds.height - 8.0, max(18.0, gAscent + gDescent + 6.0))
+            let rightMargin: CGFloat = 10.0
+            let badgeX = bounds.width - rightMargin - badgeW
+            let badgeY = (bounds.height - badgeH) * 0.5
+            if badgeX > gutterWidth + 32.0 {
+                let badgeRect = CGRect(x: badgeX, y: badgeY, width: badgeW, height: badgeH)
+                let cornerR = min(badgeRect.width, badgeRect.height) * 0.45
+                let pillPath = CGPath(roundedRect: badgeRect, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
+                ctx.addPath(pillPath)
+                ctx.setFillColor(palette.railButtonBackground.cgColor)
+                ctx.fillPath()
+                ctx.addPath(pillPath)
+                ctx.setStrokeColor(palette.border.cgColor)
+                ctx.setLineWidth(1.0)
+                ctx.strokePath()
+
+                let badgeBaselineY = badgeY + (badgeH - (gAscent + gDescent)) * 0.5 + gDescent
+                ctx.textPosition = CGPoint(x: badgeX + badgePadX, y: badgeBaselineY)
+                CTLineDraw(badgeCTLine, ctx)
+                headerRightReserved = (bounds.width - badgeX) + 8.0
+            }
+        }
 
         // Draw picked token highlight & sibling outlines behind text using exact Core Text glyph bounds.
         if !row.tokens.isEmpty && (pickedTokenID != nil || siblingTokenText != nil) {
@@ -231,8 +320,29 @@ private final class CodeRowLayer: CALayer {
             }
         }
 
-        ctx.textPosition = CGPoint(x: gutterWidth, y: baselineY)
-        CTLineDraw(ctLine, ctx)
+        if case .fileHeader = row.kind {
+            let availW = max(24.0, bounds.width - gutterWidth - headerRightReserved - 8.0)
+            let fullW = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+            let drawnLine: CTLine
+            if fullW > availW {
+                let ellipsisAttr = NSAttributedString(string: "...", attributes: [
+                    NSAttributedString.Key(kCTFontAttributeName as String): font,
+                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): baseColor.cgColor,
+                ])
+                let ellipsisLine = CTLineCreateWithAttributedString(ellipsisAttr)
+                drawnLine = CTLineCreateTruncatedLine(ctLine, Double(availW), .middle, ellipsisLine) ?? ctLine
+            } else {
+                drawnLine = ctLine
+            }
+            ctx.saveGState()
+            ctx.clip(to: CGRect(x: gutterWidth, y: 0, width: availW, height: bounds.height))
+            ctx.textPosition = CGPoint(x: gutterWidth, y: baselineY)
+            CTLineDraw(drawnLine, ctx)
+            ctx.restoreGState()
+        } else {
+            ctx.textPosition = CGPoint(x: gutterWidth, y: baselineY)
+            CTLineDraw(ctLine, ctx)
+        }
 
         ctx.restoreGState()
     }
@@ -253,6 +363,10 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     private var recyclePool: [CodeRowLayer] = []
     private let rowsContainer = UIView()
     private let readingLineLayer = CALayer()
+    private let stickyHeaderLayer = CodeRowLayer()
+    private var activeStickyHeader: StickyFileHeaderLayout?
+    private var stickyHeadersEnabled: Bool = true
+    private var isConfiguring: Bool = false
     private let loupeView = UILabel()
 
     private var ctFont: CTFont = CodeCanvasView.resolveFont(name: "Iosevka Fixed", size: 15)
@@ -298,6 +412,10 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         readingLineLayer.backgroundColor = palette.readingLineColor.cgColor
         layer.addSublayer(readingLineLayer)
 
+        stickyHeaderLayer.isStickyOverlay = true
+        stickyHeaderLayer.isHidden = true
+        layer.addSublayer(stickyHeaderLayer)
+
         loupeView.isHidden = true
         loupeView.isUserInteractionEnabled = false
         loupeView.textAlignment = .center
@@ -332,20 +450,28 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         tunables: Tunables,
         gutterWidth: CGFloat,
         readingLineY: CGFloat,
-        pickedToken: RenderToken?
+        pickedToken: RenderToken?,
+        stickyHeadersEnabled: Bool = true,
+        targetScrollOffsetY: CGFloat? = nil
     ) {
         let t0 = CACurrentMediaTime()
+        isConfiguring = true
+        defer { isConfiguring = false }
+
         let prevCommit = displayMap?.commitSHA
         let prevMetrics = displayMap?.metrics
         let prevRowCount = displayMap?.rows.count
+        let prevCollapsed = displayMap?.collapsedFiles
         let prevFontSize = displayMap?.metrics.fontSizePt
         let prevFontFamily = self.tunables.fontFamily
         let prevTheme = self.tunables.theme
         let prevGutterWidth = self.gutterWidth
+        let prevStickyEnabled = self.stickyHeadersEnabled
 
         self.displayMap = map
         self.tunables = tunables
         self.gutterWidth = gutterWidth
+        self.stickyHeadersEnabled = stickyHeadersEnabled
         self.palette = ThemePalette.forName(tunables.theme)
         self.backgroundColor = palette.background
         self.readingLineLayer.backgroundColor = palette.readingLineColor.cgColor
@@ -374,6 +500,14 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         contentSize = CGSize(width: bounds.width, height: max(bounds.height, totalHeight + 160))
         rowsContainer.frame = CGRect(x: 0, y: 0, width: bounds.width, height: contentSize.height)
 
+        if let targetY = targetScrollOffsetY {
+            let maxOffsetY = max(0, contentSize.height - bounds.height)
+            let clampedY = max(0, min(maxOffsetY, targetY))
+            if abs(contentOffset.y - clampedY) > 0.5 || isDecelerating {
+                setContentOffset(CGPoint(x: 0, y: clampedY), animated: false)
+            }
+        }
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         readingLineLayer.frame = CGRect(x: gutterWidth, y: contentOffset.y + readingLineY, width: max(0, bounds.width - gutterWidth), height: 1.5)
@@ -384,14 +518,19 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             || themeChanged
             || prevMetrics != map.metrics
             || prevRowCount != map.rows.count
+            || prevCollapsed != map.collapsedFiles
             || prevGutterWidth != gutterWidth {
             clearAllRowLayers()
+            stickyHeaderLayer.row = nil
         } else if highlightChanged {
             for (_, layer) in activeLayers {
                 layer.pickedTokenID = pickedTokenID
                 layer.siblingTokenText = siblingTokenText
                 layer.setNeedsDisplay()
             }
+        }
+        if prevStickyEnabled != stickyHeadersEnabled {
+            stickyHeaderLayer.row = nil
         }
 
         layoutVisibleRows()
@@ -440,7 +579,9 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         layoutVisibleRows()
-        canvasDelegate?.codeCanvas(self, didScrollTo: Double(contentOffset.y))
+        if !isConfiguring {
+            canvasDelegate?.codeCanvas(self, didScrollTo: Double(contentOffset.y))
+        }
     }
 
     private func clearAllRowLayers() {
@@ -499,12 +640,53 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             layer.palette = palette
             layer.pickedTokenID = pickedTokenID
             layer.siblingTokenText = siblingTokenText
+            layer.isStickyOverlay = false
             rowsContainer.layer.addSublayer(layer)
             layer.setNeedsDisplay()
             activeLayers[idx] = layer
         }
 
+        updateStickyHeaderLayer(scale: scale)
         CATransaction.commit()
+    }
+
+    private func updateStickyHeaderLayer(scale: CGFloat) {
+        guard stickyHeadersEnabled,
+              let map = displayMap,
+              bounds.width > 0,
+              bounds.height > 0,
+              let sticky = map.stickyFileHeader(forScrollY: Double(contentOffset.y)),
+              sticky.rowIndex >= 0 && sticky.rowIndex < map.rows.count else {
+            activeStickyHeader = nil
+            stickyHeaderLayer.isHidden = true
+            return
+        }
+
+        activeStickyHeader = sticky
+        let row = map.rows[sticky.rowIndex]
+        let frame = CGRect(x: 0, y: CGFloat(sticky.topY), width: bounds.width, height: CGFloat(sticky.heightPt))
+        let needsRedraw = stickyHeaderLayer.isHidden
+            || stickyHeaderLayer.row != row
+            || abs(stickyHeaderLayer.bounds.width - frame.width) > 0.5
+            || abs(stickyHeaderLayer.bounds.height - frame.height) > 0.5
+            || stickyHeaderLayer.gutterWidth != gutterWidth
+            || stickyHeaderLayer.contentsScale != scale
+
+        stickyHeaderLayer.isHidden = false
+        stickyHeaderLayer.frame = frame
+        if needsRedraw {
+            stickyHeaderLayer.contentsScale = scale
+            stickyHeaderLayer.row = row
+            stickyHeaderLayer.gutterWidth = gutterWidth
+            stickyHeaderLayer.cellWidth = CGFloat(map.metrics.cellWidthPt)
+            stickyHeaderLayer.font = ctFont
+            stickyHeaderLayer.gutterFont = ctGutterFont
+            stickyHeaderLayer.palette = palette
+            stickyHeaderLayer.pickedTokenID = nil
+            stickyHeaderLayer.siblingTokenText = nil
+            stickyHeaderLayer.isStickyOverlay = true
+            stickyHeaderLayer.setNeedsDisplay()
+        }
     }
 
     /// Maps a point in CodeCanvasView's content space to DisplayMap's code-column cell space.
@@ -570,13 +752,42 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         return Point2D(x: rawCodeX, y: y)
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === loupeGesture {
+            let loc = touch.location(in: self)
+            if !stickyHeaderLayer.isHidden && stickyHeaderLayer.frame.contains(loc) {
+                return false
+            }
+            if let map = displayMap,
+               let rowIdx = map.exactRowIndex(atY: Double(loc.y)),
+               case .fileHeader = map.rows[rowIdx].kind {
+                return false
+            }
+        }
+        return true
+    }
+
     @objc private func handleTap(_ gr: UITapGestureRecognizer) {
         guard gr.state == .ended, let map = displayMap else { return }
         let loc = gr.location(in: self)
         let pressMs = (gr as? TimedTapGestureRecognizer)?.lastPressDurationMs ?? 0
 
+        if let sticky = activeStickyHeader,
+           !stickyHeaderLayer.isHidden,
+           stickyHeaderLayer.frame.contains(loc) {
+            canvasDelegate?.codeCanvas(self, didTapFileHeader: sticky.fileIndex, pressDurationMs: pressMs)
+            return
+        }
+
+        if let rowIdx = map.exactRowIndex(atY: Double(loc.y)),
+           case let .fileHeader(fileIndex) = map.rows[rowIdx].kind,
+           map.rows[rowIdx].disclosure != .none {
+            canvasDelegate?.codeCanvas(self, didTapFileHeader: fileIndex, pressDurationMs: pressMs)
+            return
+        }
+
         if loc.x < gutterWidth {
-            if let rowIdx = map.rowIndex(atY: Double(loc.y)) {
+            if let rowIdx = map.exactRowIndex(atY: Double(loc.y)) {
                 let row = map.rows[rowIdx]
                 let lineNo = row.newNo ?? row.oldNo ?? row.tokens.first?.lineNo ?? 0
                 canvasDelegate?.codeCanvas(self, didTapGutterRow: rowIdx, lineNo: lineNo, pressDurationMs: pressMs)
@@ -590,6 +801,16 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
 
     @objc private func handleLoupe(_ gr: UILongPressGestureRecognizer) {
         let loc = gr.location(in: self)
+        if gr.state == .began {
+            if !stickyHeaderLayer.isHidden && stickyHeaderLayer.frame.contains(loc) {
+                return
+            }
+            if let map = displayMap,
+               let rowIdx = map.exactRowIndex(atY: Double(loc.y)),
+               case .fileHeader = map.rows[rowIdx].kind {
+                return
+            }
+        }
         let point = codePoint(forCanvasLocation: loc)
         switch gr.state {
         case .began:

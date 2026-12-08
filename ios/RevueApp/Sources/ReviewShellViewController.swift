@@ -594,14 +594,29 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             switch cmp.subMode {
             case .netDiff:
                 let key = "compare:net:\(cmp.response.againstSha):\(cmp.response.headSha):\(cmp.response.netDiffMethod):\(cmp.directOnly)"
-                displayMap = DisplayMap.build(commit: cmp.response.netDiff, metrics: metrics, cacheKey: key)
+                displayMap = DisplayMap.build(
+                    commit: cmp.response.netDiff,
+                    metrics: metrics,
+                    cacheKey: key,
+                    collapsedFiles: state.collapsedFiles(forScope: key)
+                )
             case .perCommit:
                 if let entry = cmp.currentEntry {
                     let key = "compare:entry:\(cmp.response.againstSha):\(entry.status):\(entry.commit.sha):\(entry.interdiffMode ?? "")"
-                    displayMap = DisplayMap.build(commit: entry.commit, metrics: metrics, cacheKey: key)
+                    displayMap = DisplayMap.build(
+                        commit: entry.commit,
+                        metrics: metrics,
+                        cacheKey: key,
+                        collapsedFiles: state.collapsedFiles(forScope: key)
+                    )
                 } else {
                     let key = "compare:empty:\(cmp.response.againstSha):\(cmp.response.headSha)"
-                    displayMap = DisplayMap.build(commit: cmp.response.netDiff, metrics: metrics, cacheKey: key)
+                    displayMap = DisplayMap.build(
+                        commit: cmp.response.netDiff,
+                        metrics: metrics,
+                        cacheKey: key,
+                        collapsedFiles: state.collapsedFiles(forScope: key)
+                    )
                 }
             case .rangeDiff:
                 let moved = cmp.response.baseMovedCommits > 0 ? " • base moved +\(cmp.response.baseMovedCommits)" : ""
@@ -612,16 +627,22 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                     subtitle: subtitle,
                     text: cmp.response.rangeDiffText ?? "",
                     metrics: metrics,
-                    cacheKey: key
+                    cacheKey: key,
+                    collapsedFiles: state.collapsedFiles(forScope: key)
                 )
             }
             return
         }
         guard let fixture, state.commitIndex < fixture.commits.count else { return }
-        displayMap = DisplayMap.build(commit: fixture.commits[state.commitIndex], metrics: metrics)
+        let commit = fixture.commits[state.commitIndex]
+        displayMap = DisplayMap.build(
+            commit: commit,
+            metrics: metrics,
+            collapsedFiles: state.collapsedFiles(forScope: commit.sha)
+        )
     }
 
-    private func refreshAllUI() {
+    private func refreshAllUI(targetScrollY: Double? = nil) {
         guard let fixture, let map = displayMap else { return }
         let fallbackCommit = fixture.commits[min(state.commitIndex, fixture.commits.count - 1)]
         let currentCommit = activeDisplayCommit() ?? fallbackCommit
@@ -693,7 +714,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             tunables: tunables,
             gutterWidth: CGFloat(layoutMetrics.gutterRect.width),
             readingLineY: CGFloat(layoutMetrics.readingLineY),
-            pickedToken: pickedToken
+            pickedToken: pickedToken,
+            stickyHeadersEnabled: diveStack.isEmpty && tunables.readingLineMode != .top,
+            targetScrollOffsetY: targetScrollY.map { CGFloat($0) }
         )
 
         switch state.screen {
@@ -956,7 +979,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 }
                 slots.append(("Close", "revue.strip.close", #selector(tapBack(_:))))
             }
-        case .line:
+        case let .line(rowIndex, _):
+            if diveStack.isEmpty,
+               let map = displayMap,
+               let fi = map.fileIndex(forRowIndex: rowIndex),
+               map.collapsibleFileIndices.contains(fi) {
+                let title = map.collapsedFiles.contains(fi) ? "Expand" : "Collapse"
+                slots.append((title, "revue.strip.toggleCollapseFile", #selector(tapToggleCurrentLineFileCollapse)))
+            }
             if let commit = activeDisplayCommit(), !commit.files.isEmpty, !activeCommitSHA().isEmpty {
                 slots.append(("File", "revue.strip.wholeFile", #selector(tapOpenWholeFile)))
             }
@@ -1104,8 +1134,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 rebuildDisplayMap()
                 let restoreY = diveStack.isEmpty ? savedDiffScrollY : popped.savedScrollY
                 state.scrollY = restoreY
-                codeCanvas.setContentOffset(CGPoint(x: 0, y: CGFloat(restoreY)), animated: false)
-                refreshAllUI()
+                refreshAllUI(targetScrollY: restoreY)
                 return
             }
             if key == .home && !diveStack.isEmpty {
@@ -1114,8 +1143,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 state.screen = .code
                 rebuildDisplayMap()
                 state.scrollY = savedDiffScrollY
-                codeCanvas.setContentOffset(CGPoint(x: 0, y: CGFloat(savedDiffScrollY)), animated: false)
-                refreshAllUI()
+                refreshAllUI(targetScrollY: savedDiffScrollY)
                 return
             }
             if key == .next && !diveStack.isEmpty && state.screen == .code {
@@ -1183,11 +1211,24 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
             if isPinchEvent && preferences.autoSaveFontSize {
                 saveDefaultFontSizePreference(newSize)
             }
-            refreshAllUI()
-            if let restoredY {
-                codeCanvas.setContentOffset(CGPoint(x: 0, y: CGFloat(restoredY)), animated: false)
-                codeCanvas.updateReadingLine(y: CGFloat(layoutMetrics.readingLineY))
+            refreshAllUI(targetScrollY: restoredY)
+            return
+        case let .fileCollapseChanged(anchorFileIndex, _):
+            rebuildDisplayMap()
+            let restoredY: Double
+            if let newMap = displayMap {
+                restoredY = DisplayMap.scrollYAfterCollapseChange(
+                    oldMap: map,
+                    newMap: newMap,
+                    oldScrollY: oldScrollY,
+                    viewportHeight: layoutMetrics.codeRect.height,
+                    anchorFileIndex: anchorFileIndex
+                )
+            } else {
+                restoredY = oldScrollY
             }
+            state.scrollY = restoredY
+            refreshAllUI(targetScrollY: restoredY)
             return
         case let .decisionRecorded(idx, dec):
             persistDecision(commitIndex: idx, decision: dec.rawValue)
@@ -1273,6 +1314,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
 
     func codeCanvas(_ canvas: CodeCanvasView, didTapGutterRow rowIndex: Int, lineNo: Int, pressDurationMs: Int) {
         dispatch(.tapGutter(rowIndex: rowIndex, lineNo: lineNo, pressDurationMs: pressDurationMs))
+    }
+
+    func codeCanvas(_ canvas: CodeCanvasView, didTapFileHeader fileIndex: Int, pressDurationMs: Int) {
+        dispatch(.tapFileHeader(fileIndex: fileIndex, pressDurationMs: pressDurationMs))
     }
 
     func codeCanvas(_ canvas: CodeCanvasView, didStartLoupeAt contentPoint: Point2D) {
@@ -1388,6 +1433,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
     @objc private func tapShowDefInPane() {
         showingRefsInPane = false
         refreshAllUI()
+    }
+
+    @objc private func tapToggleCurrentLineFileCollapse() {
+        guard diveStack.isEmpty,
+              case let .line(rowIndex, _) = state.pane,
+              let map = displayMap,
+              let fi = map.fileIndex(forRowIndex: rowIndex) else { return }
+        dispatch(.tapFileHeader(fileIndex: fi, pressDurationMs: 0))
     }
 
     @objc private func tapOpenWholeFile() {
@@ -1522,8 +1575,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 liveDetail = refreshed
                 fixture = refreshed.asFixture
                 let keepFontSize = state.fontSizePt
+                let keepCollapsed = state.collapsedFilesByScope
                 var refreshedState = ReviewState(commitCount: max(1, refreshed.commits.count), tunables: tunables)
                 refreshedState.fontSizePt = keepFontSize
+                refreshedState.collapsedFilesByScope = keepCollapsed
                 for (i, c) in refreshed.commits.enumerated() {
                     if let d = CommitDecision(rawValue: c.decision) {
                         refreshedState.decisions[i] = d
@@ -1732,6 +1787,27 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
         present(host, animated: true)
     }
 
+    private func appendFileCollapseActions(to sheet: UIAlertController) {
+        guard diveStack.isEmpty,
+              state.screen == .code,
+              let map = displayMap,
+              !map.collapsibleFileIndices.isEmpty else { return }
+        let total = map.collapsibleFileIndices.count
+        let collapsedCount = map.collapsedFiles.intersection(map.collapsibleFileIndices).count
+        if collapsedCount < total {
+            let title = (total == 1) ? "Collapse File Diff" : "Collapse All Files (\(total))"
+            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
+                self?.dispatch(.setAllFilesCollapsed(collapsed: true))
+            })
+        }
+        if collapsedCount > 0 {
+            let title = (total == 1) ? "Expand File Diff" : "Expand All Files (\(collapsedCount) collapsed)"
+            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
+                self?.dispatch(.setAllFilesCollapsed(collapsed: false))
+            })
+        }
+    }
+
     private func openCommitPicker() {
         guard let fixture else { return }
         if let cmp = activeComparison {
@@ -1746,6 +1822,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                     self?.onDismissToInbox?()
                 })
             }
+            appendFileCollapseActions(to: sheet)
             sheet.addAction(UIAlertAction(title: "Net Diff (+\(r.summary.netAdded) -\(r.summary.netDeleted))", style: .default) { [weak self] _ in
                 self?.setCompareSubMode(.netDiff)
             })
@@ -1811,6 +1888,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate {
                 self?.tapOpenComparePicker()
             })
         }
+        appendFileCollapseActions(to: sheet)
         for (idx, c) in fixture.commits.enumerated() {
             let mark = (state.decisions[idx] ?? .undecided).rawValue
             sheet.addAction(UIAlertAction(title: "\(idx + 1). [\(mark)] \(c.shortSha) \(c.subject)", style: .default) { [weak self] _ in

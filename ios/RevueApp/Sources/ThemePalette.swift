@@ -12,6 +12,7 @@ struct ThemePalette: Sendable {
     let addBackground: UIColor
     let delBackground: UIColor
     let headerBackground: UIColor
+    let collapsedHeaderBackground: UIColor
     let hunkBackground: UIColor
     let readingLineColor: UIColor
     let pickHighlightFill: UIColor
@@ -64,6 +65,7 @@ struct ThemePalette: Sendable {
         addBackground: UIColor(red: 0.10, green: 0.21, blue: 0.12, alpha: 1.0),
         delBackground: UIColor(red: 0.25, green: 0.11, blue: 0.12, alpha: 1.0),
         headerBackground: UIColor(red: 0.16, green: 0.18, blue: 0.21, alpha: 1.0),
+        collapsedHeaderBackground: UIColor(red: 0.13, green: 0.14, blue: 0.16, alpha: 1.0),
         hunkBackground: UIColor(red: 0.14, green: 0.15, blue: 0.18, alpha: 1.0),
         readingLineColor: UIColor(red: 0.90, green: 0.86, blue: 0.45, alpha: 0.35),
         pickHighlightFill: UIColor(red: 0.40, green: 0.85, blue: 0.94, alpha: 0.25),
@@ -94,6 +96,7 @@ struct ThemePalette: Sendable {
         addBackground: UIColor(red: 0.89, green: 0.97, blue: 0.90, alpha: 1.0),
         delBackground: UIColor(red: 0.98, green: 0.90, blue: 0.90, alpha: 1.0),
         headerBackground: UIColor(red: 0.90, green: 0.92, blue: 0.96, alpha: 1.0),
+        collapsedHeaderBackground: UIColor(red: 0.94, green: 0.95, blue: 0.97, alpha: 1.0),
         hunkBackground: UIColor(red: 0.93, green: 0.94, blue: 0.97, alpha: 1.0),
         readingLineColor: UIColor(red: 0.12, green: 0.45, blue: 0.85, alpha: 0.35),
         pickHighlightFill: UIColor(red: 0.10, green: 0.45, blue: 0.90, alpha: 0.18),

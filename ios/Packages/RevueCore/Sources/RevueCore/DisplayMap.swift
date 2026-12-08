@@ -51,6 +51,41 @@ public struct RenderToken: Equatable, Hashable, Sendable {
     }
 }
 
+public enum RowDisclosure: Equatable, Sendable {
+    case none
+    case expanded
+    case collapsed(hiddenLines: Int, hiddenHunks: Int)
+}
+
+public struct FileSection: Equatable, Sendable {
+    public let fileIndex: Int
+    public let headerRowIndex: Int
+    public let endRowIndexExclusive: Int
+    public let collapsible: Bool
+
+    public init(fileIndex: Int, headerRowIndex: Int, endRowIndexExclusive: Int, collapsible: Bool) {
+        self.fileIndex = fileIndex
+        self.headerRowIndex = headerRowIndex
+        self.endRowIndexExclusive = endRowIndexExclusive
+        self.collapsible = collapsible
+    }
+}
+
+public struct StickyFileHeaderLayout: Equatable, Sendable {
+    public let rowIndex: Int
+    public let fileIndex: Int
+    /// Content-space top Y coordinate where the sticky header should be placed.
+    public let topY: Double
+    public let heightPt: Double
+
+    public init(rowIndex: Int, fileIndex: Int, topY: Double, heightPt: Double) {
+        self.rowIndex = rowIndex
+        self.fileIndex = fileIndex
+        self.topY = topY
+        self.heightPt = heightPt
+    }
+}
+
 public struct DisplayRow: Equatable, Sendable {
     public let index: Int
     public let kind: RowKind
@@ -61,6 +96,31 @@ public struct DisplayRow: Equatable, Sendable {
     public let heightPt: Double
     public let tokens: [RenderToken]
     public let hasEscapedInvisible: Bool
+    public let disclosure: RowDisclosure
+
+    public init(
+        index: Int,
+        kind: RowKind,
+        oldNo: Int?,
+        newNo: Int?,
+        isWrappedContinuation: Bool,
+        text: String,
+        heightPt: Double,
+        tokens: [RenderToken],
+        hasEscapedInvisible: Bool,
+        disclosure: RowDisclosure = .none
+    ) {
+        self.index = index
+        self.kind = kind
+        self.oldNo = oldNo
+        self.newNo = newNo
+        self.isWrappedContinuation = isWrappedContinuation
+        self.text = text
+        self.heightPt = heightPt
+        self.tokens = tokens
+        self.hasEscapedInvisible = hasEscapedInvisible
+        self.disclosure = disclosure
+    }
 }
 
 public struct GridMetrics: Equatable, Sendable {
@@ -98,12 +158,26 @@ public struct DisplayMap: Sendable {
     public let rows: [DisplayRow]
     /// prefixY[i] is the top Y coordinate of row i; prefixY[rows.count] is total content height.
     public let prefixY: [Double]
+    /// File indices currently collapsed in this DisplayMap (filtered to collapsible files).
+    public let collapsedFiles: Set<Int>
+    /// File indices in this DisplayMap that have diff body rows and can be collapsed/expanded.
+    public let collapsibleFileIndices: Set<Int>
+    /// Ordered file header sections in `rows` for O(log F) header lookups and sticky header layout.
+    public let fileSections: [FileSection]
 
     public var totalHeightPt: Double { prefixY.last ?? 0 }
 
-    public static func build(commit: Commit, metrics: GridMetrics, cacheKey: String? = nil) -> DisplayMap {
+    public static func build(
+        commit: Commit,
+        metrics: GridMetrics,
+        cacheKey: String? = nil,
+        collapsedFiles: Set<Int> = []
+    ) -> DisplayMap {
         var rows: [DisplayRow] = []
         var prefixY: [Double] = [0]
+        var collapsibleIndices: Set<Int> = []
+        var effectiveCollapsed: Set<Int> = []
+        var fileSections: [FileSection] = []
 
         func appendRow(
             kind: RowKind,
@@ -113,7 +187,8 @@ public struct DisplayMap: Sendable {
             text: String,
             heightPt: Double? = nil,
             tokens: [RenderToken] = [],
-            escapedInvisible: Bool = false
+            escapedInvisible: Bool = false,
+            disclosure: RowDisclosure = .none
         ) {
             let h = heightPt ?? metrics.rowHeightPt
             let idx = rows.count
@@ -126,7 +201,8 @@ public struct DisplayMap: Sendable {
                 text: text,
                 heightPt: h,
                 tokens: tokens,
-                hasEscapedInvisible: escapedInvisible
+                hasEscapedInvisible: escapedInvisible,
+                disclosure: disclosure
             ))
             prefixY.append((prefixY.last ?? 0) + h)
         }
@@ -147,47 +223,91 @@ public struct DisplayMap: Sendable {
         }
 
         // Files & hunks
+        let fileHeaderHeight = max(36.0, metrics.rowHeightPt * 1.5)
         for (fi, file) in commit.files.enumerated() {
             var header = "\(file.change.uppercased())  \(file.path)  (+\(file.added) -\(file.deleted))"
             if let old = file.oldPath, !old.isEmpty, old != file.path {
                 header = "\(file.change.uppercased())  \(old) -> \(file.path)  (+\(file.added) -\(file.deleted))"
             }
-            appendRow(kind: .fileHeader(fileIndex: fi), text: header, heightPt: metrics.rowHeightPt * 1.45)
 
-            for (hi, hunk) in file.hunks.enumerated() {
-                let sectionText = hunk.section.map { $0.isEmpty ? "" : "  \($0)" } ?? ""
-                let hunkTitle = "@@ -\(hunk.oldStart),\(hunk.oldCount) +\(hunk.newStart),\(hunk.newCount) @@\(sectionText)"
-                appendRow(
-                    kind: .hunkHeader(fileIndex: fi, hunkIndex: hi),
-                    text: hunkTitle,
-                    heightPt: metrics.rowHeightPt * 1.25
-                )
+            let isCollapsible = !file.hunks.isEmpty
+            let isCollapsed = isCollapsible && collapsedFiles.contains(fi)
+            if isCollapsible {
+                collapsibleIndices.insert(fi)
+            }
+            if isCollapsed {
+                effectiveCollapsed.insert(fi)
+            }
 
-                for (li, line) in hunk.lines.enumerated() {
-                    let wrapped = layoutCodeLine(
-                        line: line,
-                        fileIndex: fi,
-                        hunkIndex: hi,
-                        lineIndex: li,
-                        baseRowIndex: rows.count,
-                        metrics: metrics
+            let disclosure: RowDisclosure
+            if !isCollapsible {
+                disclosure = .none
+            } else if isCollapsed {
+                let totalLines = file.hunks.reduce(0) { $0 + $1.lines.count }
+                disclosure = .collapsed(hiddenLines: totalLines, hiddenHunks: file.hunks.count)
+            } else {
+                disclosure = .expanded
+            }
+
+            let headerRowIdx = rows.count
+            appendRow(
+                kind: .fileHeader(fileIndex: fi),
+                text: header,
+                heightPt: fileHeaderHeight,
+                disclosure: disclosure
+            )
+
+            if !isCollapsed {
+                for (hi, hunk) in file.hunks.enumerated() {
+                    let sectionText = hunk.section.map { $0.isEmpty ? "" : "  \($0)" } ?? ""
+                    let hunkTitle = "@@ -\(hunk.oldStart),\(hunk.oldCount) +\(hunk.newStart),\(hunk.newCount) @@\(sectionText)"
+                    appendRow(
+                        kind: .hunkHeader(fileIndex: fi, hunkIndex: hi),
+                        text: hunkTitle,
+                        heightPt: metrics.rowHeightPt * 1.25
                     )
-                    for item in wrapped {
-                        appendRow(
-                            kind: .code(fileIndex: fi, hunkIndex: hi, lineIndex: li, diffKind: line.kind),
-                            oldNo: item.isWrapped ? nil : line.oldNo,
-                            newNo: item.isWrapped ? nil : line.newNo,
-                            isWrapped: item.isWrapped,
-                            text: item.text,
-                            tokens: item.tokens,
-                            escapedInvisible: item.hadInvisible
+
+                    for (li, line) in hunk.lines.enumerated() {
+                        let wrapped = layoutCodeLine(
+                            line: line,
+                            fileIndex: fi,
+                            hunkIndex: hi,
+                            lineIndex: li,
+                            baseRowIndex: rows.count,
+                            metrics: metrics
                         )
+                        for item in wrapped {
+                            appendRow(
+                                kind: .code(fileIndex: fi, hunkIndex: hi, lineIndex: li, diffKind: line.kind),
+                                oldNo: item.isWrapped ? nil : line.oldNo,
+                                newNo: item.isWrapped ? nil : line.newNo,
+                                isWrapped: item.isWrapped,
+                                text: item.text,
+                                tokens: item.tokens,
+                                escapedInvisible: item.hadInvisible
+                            )
+                        }
                     }
                 }
             }
+
+            fileSections.append(FileSection(
+                fileIndex: fi,
+                headerRowIndex: headerRowIdx,
+                endRowIndexExclusive: rows.count,
+                collapsible: isCollapsible
+            ))
         }
 
-        return DisplayMap(commitSHA: cacheKey ?? commit.sha, metrics: metrics, rows: rows, prefixY: prefixY)
+        return DisplayMap(
+            commitSHA: cacheKey ?? commit.sha,
+            metrics: metrics,
+            rows: rows,
+            prefixY: prefixY,
+            collapsedFiles: effectiveCollapsed,
+            collapsibleFileIndices: collapsibleIndices,
+            fileSections: fileSections
+        )
     }
 
     public func rowTopY(_ rowIndex: Int) -> Double {
@@ -214,6 +334,13 @@ public struct DisplayMap: Sendable {
             }
         }
         return max(0, min(rows.count - 1, lo))
+    }
+
+    /// Returns the row index only when `y` falls strictly within `[0, totalHeightPt)`.
+    /// Does not clamp taps above the first row or in blank padding below the last row.
+    public func exactRowIndex(atY y: Double) -> Int? {
+        guard !rows.isEmpty, y >= 0, y < totalHeightPt else { return nil }
+        return rowIndex(atY: y)
     }
 
     public func visibleRowRange(minY: Double, maxY: Double) -> Range<Int> {
@@ -280,19 +407,31 @@ public struct DisplayMap: Sendable {
                 )
             }
         }
-        return DisplayMap(commitSHA: "\(file.sha):\(file.path)", metrics: metrics, rows: rows, prefixY: prefixY)
+        return DisplayMap(
+            commitSHA: "\(file.sha):\(file.path)",
+            metrics: metrics,
+            rows: rows,
+            prefixY: prefixY,
+            collapsedFiles: [],
+            collapsibleFileIndices: [],
+            fileSections: []
+        )
     }
 
-    /// Builds a DisplayMap for plain `git range-diff` text with add/del/header row styling.
+    /// Builds a DisplayMap for plain `git range-diff` text with add/del/header row styling and collapsible file banners.
     public static func buildRangeDiff(
         title: String,
         subtitle: String,
         text: String,
         metrics: GridMetrics,
-        cacheKey: String
+        cacheKey: String,
+        collapsedFiles: Set<Int> = []
     ) -> DisplayMap {
         var rows: [DisplayRow] = []
         var prefixY: [Double] = [0]
+        var collapsibleIndices: Set<Int> = []
+        var effectiveCollapsed: Set<Int> = []
+        var fileSections: [FileSection] = []
 
         func appendRow(
             kind: RowKind,
@@ -300,7 +439,8 @@ public struct DisplayMap: Sendable {
             isWrapped: Bool = false,
             text: String,
             heightPt: Double? = nil,
-            escapedInvisible: Bool = false
+            escapedInvisible: Bool = false,
+            disclosure: RowDisclosure = .none
         ) {
             let h = heightPt ?? metrics.rowHeightPt
             let idx = rows.count
@@ -313,7 +453,8 @@ public struct DisplayMap: Sendable {
                 text: text,
                 heightPt: h,
                 tokens: [],
-                hasEscapedInvisible: escapedInvisible
+                hasEscapedInvisible: escapedInvisible,
+                disclosure: disclosure
             ))
             prefixY.append((prefixY.last ?? 0) + h)
         }
@@ -329,56 +470,306 @@ public struct DisplayMap: Sendable {
         let bodyText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if bodyText.isEmpty {
             appendRow(kind: .commitBody, text: "(No git range-diff output available for this comparison.)")
-            return DisplayMap(commitSHA: cacheKey, metrics: metrics, rows: rows, prefixY: prefixY)
+            return DisplayMap(
+                commitSHA: cacheKey,
+                metrics: metrics,
+                rows: rows,
+                prefixY: prefixY,
+                collapsedFiles: [],
+                collapsibleFileIndices: [],
+                fileSections: []
+            )
+        }
+
+        struct ClassifiedLine {
+            let rawIdx: Int
+            let text: String
+            let trimmed: String
+            let hadInvisible: Bool
+            let isPairHeader: Bool
+            let isFileBanner: Bool
+            let isHunk: Bool
+            let isAdd: Bool
+            let isDel: Bool
         }
 
         let rawLines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        for (idx, rawSub) in rawLines.enumerated() {
-            let raw = String(rawSub)
-            let san = sanitizeVisible(raw)
+        let classified: [ClassifiedLine] = rawLines.enumerated().map { idx, rawSub in
+            let san = sanitizeVisible(String(rawSub))
             let trimmed = san.text.trimmingCharacters(in: .whitespaces)
             let isIndentedBody = san.text.hasPrefix("    ")
-            let isPairHeader = !isIndentedBody && !trimmed.isEmpty
-            let isFileBanner = isIndentedBody && trimmed.hasPrefix("## ")
-            let isHunk = trimmed.hasPrefix("@@ ")
-            let isAdd = isIndentedBody && san.text.dropFirst(4).hasPrefix("+")
-            let isDel = isIndentedBody && san.text.dropFirst(4).hasPrefix("-")
+            return ClassifiedLine(
+                rawIdx: idx,
+                text: san.text,
+                trimmed: trimmed,
+                hadInvisible: san.hadInvisible,
+                isPairHeader: !isIndentedBody && !trimmed.isEmpty,
+                isFileBanner: isIndentedBody && trimmed.hasPrefix("## "),
+                isHunk: trimmed.hasPrefix("@@ "),
+                isAdd: isIndentedBody && san.text.dropFirst(4).hasPrefix("+"),
+                isDel: isIndentedBody && san.text.dropFirst(4).hasPrefix("-")
+            )
+        }
 
-            let wrapped = wrapPlainText(san.text, maxColumns: metrics.columns)
+        let fileHeaderHeight = max(36.0, metrics.rowHeightPt * 1.45)
+        var nextFileIndex = 0
+        var activeFileIndex: Int? = nil
+        var activeSectionHeaderIdx: Int? = nil
+        var activeSectionCollapsible = false
+        var activeFileCollapsed = false
+        var activeHunkIndex = 0
+
+        func closeActiveFileSectionIfNeeded() {
+            if let fi = activeFileIndex, let headerIdx = activeSectionHeaderIdx {
+                fileSections.append(FileSection(
+                    fileIndex: fi,
+                    headerRowIndex: headerIdx,
+                    endRowIndexExclusive: rows.count,
+                    collapsible: activeSectionCollapsible
+                ))
+            }
+            activeFileIndex = nil
+            activeSectionHeaderIdx = nil
+            activeSectionCollapsible = false
+            activeFileCollapsed = false
+            activeHunkIndex = 0
+        }
+
+        for i in 0..<classified.count {
+            let item = classified[i]
+
+            if item.isPairHeader {
+                closeActiveFileSectionIfNeeded()
+                let wrapped = wrapPlainText(item.text, maxColumns: metrics.columns)
+                for (wi, seg) in wrapped.enumerated() {
+                    appendRow(
+                        kind: .commitHeader,
+                        lineNo: wi == 0 ? (item.rawIdx + 1) : nil,
+                        isWrapped: wi > 0,
+                        text: seg,
+                        heightPt: (wi == 0) ? metrics.rowHeightPt * 1.35 : nil,
+                        escapedInvisible: item.hadInvisible
+                    )
+                }
+                continue
+            }
+
+            if item.isFileBanner {
+                closeActiveFileSectionIfNeeded()
+                let fi = nextFileIndex
+                nextFileIndex += 1
+
+                var hiddenBodyLines = 0
+                var hiddenHunks = 0
+                var j = i + 1
+                while j < classified.count && !classified[j].isPairHeader && !classified[j].isFileBanner {
+                    if classified[j].isHunk {
+                        hiddenHunks += 1
+                    } else if classified[j].text.hasPrefix("    ") || !classified[j].trimmed.isEmpty {
+                        hiddenBodyLines += 1
+                    }
+                    j += 1
+                }
+                let totalSectionItems = hiddenBodyLines + hiddenHunks
+                let isCollapsible = totalSectionItems > 0
+                let isCollapsed = isCollapsible && collapsedFiles.contains(fi)
+                if isCollapsible {
+                    collapsibleIndices.insert(fi)
+                }
+                if isCollapsed {
+                    effectiveCollapsed.insert(fi)
+                }
+
+                let disclosure: RowDisclosure
+                if !isCollapsible {
+                    disclosure = .none
+                } else if isCollapsed {
+                    disclosure = .collapsed(hiddenLines: hiddenBodyLines > 0 ? hiddenBodyLines : totalSectionItems, hiddenHunks: hiddenHunks)
+                } else {
+                    disclosure = .expanded
+                }
+
+                let headerIdx = rows.count
+                appendRow(
+                    kind: .fileHeader(fileIndex: fi),
+                    lineNo: nil,
+                    isWrapped: false,
+                    text: item.trimmed,
+                    heightPt: fileHeaderHeight,
+                    escapedInvisible: item.hadInvisible,
+                    disclosure: disclosure
+                )
+                activeFileIndex = fi
+                activeSectionHeaderIdx = headerIdx
+                activeSectionCollapsible = isCollapsible
+                activeFileCollapsed = isCollapsed
+                activeHunkIndex = 0
+                continue
+            }
+
+            if activeFileCollapsed {
+                continue
+            }
+
+            let ownerFile = activeFileIndex ?? -1
+            let wrapped = wrapPlainText(item.text, maxColumns: metrics.columns)
+            let hunkIdxForRow = activeHunkIndex
+            if item.isHunk {
+                activeHunkIndex += 1
+            }
             for (wi, seg) in wrapped.enumerated() {
                 let rowKind: RowKind
                 let height: Double?
-                if isPairHeader {
-                    rowKind = .commitHeader
-                    height = (wi == 0) ? metrics.rowHeightPt * 1.35 : nil
-                } else if isFileBanner {
-                    rowKind = .fileHeader(fileIndex: 0)
-                    height = (wi == 0) ? metrics.rowHeightPt * 1.25 : nil
-                } else if isHunk {
-                    rowKind = .hunkHeader(fileIndex: 0, hunkIndex: 0)
+                if item.isHunk {
+                    rowKind = .hunkHeader(fileIndex: ownerFile, hunkIndex: hunkIdxForRow)
                     height = (wi == 0) ? metrics.rowHeightPt * 1.2 : nil
-                } else if isAdd {
-                    rowKind = .code(fileIndex: 0, hunkIndex: 0, lineIndex: idx, diffKind: "add")
+                } else if item.isAdd {
+                    rowKind = .code(fileIndex: ownerFile, hunkIndex: max(0, activeHunkIndex - 1), lineIndex: item.rawIdx, diffKind: "add")
                     height = nil
-                } else if isDel {
-                    rowKind = .code(fileIndex: 0, hunkIndex: 0, lineIndex: idx, diffKind: "del")
+                } else if item.isDel {
+                    rowKind = .code(fileIndex: ownerFile, hunkIndex: max(0, activeHunkIndex - 1), lineIndex: item.rawIdx, diffKind: "del")
                     height = nil
                 } else {
-                    rowKind = .code(fileIndex: 0, hunkIndex: 0, lineIndex: idx, diffKind: "context")
+                    rowKind = .code(fileIndex: ownerFile, hunkIndex: max(0, activeHunkIndex - 1), lineIndex: item.rawIdx, diffKind: "context")
                     height = nil
                 }
                 appendRow(
                     kind: rowKind,
-                    lineNo: wi == 0 ? (idx + 1) : nil,
+                    lineNo: wi == 0 ? (item.rawIdx + 1) : nil,
                     isWrapped: wi > 0,
                     text: seg,
                     heightPt: height,
-                    escapedInvisible: san.hadInvisible
+                    escapedInvisible: item.hadInvisible
                 )
             }
         }
+        closeActiveFileSectionIfNeeded()
 
-        return DisplayMap(commitSHA: cacheKey, metrics: metrics, rows: rows, prefixY: prefixY)
+        return DisplayMap(
+            commitSHA: cacheKey,
+            metrics: metrics,
+            rows: rows,
+            prefixY: prefixY,
+            collapsedFiles: effectiveCollapsed,
+            collapsibleFileIndices: collapsibleIndices,
+            fileSections: fileSections
+        )
+    }
+
+    /// Returns the file index associated with `rowIndex`, if the row belongs to a file section.
+    public func fileIndex(forRowIndex rowIndex: Int) -> Int? {
+        guard rowIndex >= 0 && rowIndex < rows.count else { return nil }
+        switch rows[rowIndex].kind {
+        case let .fileHeader(fi), let .hunkHeader(fi, _), let .code(fi, _, _, _):
+            return fi >= 0 ? fi : nil
+        case .commitHeader, .commitBody:
+            return nil
+        }
+    }
+
+    /// Returns the display row index of the `.fileHeader` for `fileIndex`, if present.
+    public func fileHeaderRowIndex(forFileIndex fileIndex: Int) -> Int? {
+        var lo = 0
+        var hi = fileSections.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let cur = fileSections[mid].fileIndex
+            if cur == fileIndex {
+                return fileSections[mid].headerRowIndex
+            } else if cur < fileIndex {
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return nil
+    }
+
+    /// Returns the top content Y coordinate of the `.fileHeader` for `fileIndex`, if present.
+    public func fileHeaderTopY(forFileIndex fileIndex: Int) -> Double? {
+        guard let idx = fileHeaderRowIndex(forFileIndex: fileIndex) else { return nil }
+        return rowTopY(idx)
+    }
+
+    /// Computes the sticky file header pinned at the top of the viewport while scrolled inside an expanded diff file.
+    /// Returns `nil` when at/above the file header, when the file is collapsed, or outside a collapsible file section.
+    public func stickyFileHeader(forScrollY scrollY: Double) -> StickyFileHeaderLayout? {
+        guard scrollY > 0.5, !fileSections.isEmpty else { return nil }
+        var lo = 0
+        var hi = fileSections.count - 1
+        var candidate: FileSection?
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let section = fileSections[mid]
+            let topY = prefixY[section.headerRowIndex]
+            if topY < scrollY - 0.5 {
+                candidate = section
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        guard let section = candidate, section.collapsible else { return nil }
+        let headerRow = rows[section.headerRowIndex]
+        guard headerRow.disclosure == .expanded else { return nil }
+
+        let sectionBottomY = prefixY[section.endRowIndexExclusive]
+        guard scrollY < sectionBottomY - 0.5 else { return nil }
+
+        let headerH = headerRow.heightPt
+        let stickyTopY = min(scrollY, sectionBottomY - headerH)
+        return StickyFileHeaderLayout(
+            rowIndex: section.headerRowIndex,
+            fileIndex: section.fileIndex,
+            topY: stickyTopY,
+            heightPt: headerH
+        )
+    }
+
+    /// Computes the target scroll offset after collapsing/expanding one or all files:
+    /// - On-screen file header stays pinned at its exact screen Y under the user's finger.
+    /// - Off-screen file header (collapsed via sticky header or line strip) lands cleanly at the top of the viewport.
+    /// - Always clamped to `[0, maxScroll]`.
+    public static func scrollYAfterCollapseChange(
+        oldMap: DisplayMap,
+        newMap: DisplayMap,
+        oldScrollY: Double,
+        viewportHeight: Double,
+        anchorFileIndex: Int?
+    ) -> Double {
+        let maxScroll = max(0, newMap.totalHeightPt - viewportHeight)
+
+        func anchoredScroll(forFileIndex fi: Int) -> Double? {
+            guard let oldTopY = oldMap.fileHeaderTopY(forFileIndex: fi),
+                  let newTopY = newMap.fileHeaderTopY(forFileIndex: fi) else {
+                return nil
+            }
+            if oldTopY < oldScrollY - 0.5 {
+                return max(0, min(maxScroll, newTopY))
+            }
+            let screenOffset = oldTopY - oldScrollY
+            return max(0, min(maxScroll, newTopY - screenOffset))
+        }
+
+        if let fi = anchorFileIndex, let y = anchoredScroll(forFileIndex: fi) {
+            return y
+        }
+
+        if oldScrollY <= 1.0 {
+            return 0
+        }
+
+        if let sticky = oldMap.stickyFileHeader(forScrollY: oldScrollY),
+           let y = anchoredScroll(forFileIndex: sticky.fileIndex) {
+            return y
+        }
+        if let topRowIdx = oldMap.rowIndex(atY: oldScrollY),
+           let fi = oldMap.fileIndex(forRowIndex: topRowIdx),
+           let y = anchoredScroll(forFileIndex: fi) {
+            return y
+        }
+
+        return max(0, min(maxScroll, oldScrollY))
     }
 
     /// Finds the first display row corresponding to a 1-based line number (for `Go` dive scroll landing).

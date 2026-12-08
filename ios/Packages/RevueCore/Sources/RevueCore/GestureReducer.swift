@@ -98,6 +98,8 @@ public enum SurfaceScreen: Equatable, Sendable {
 public enum ReducerEvent: Equatable, Sendable {
     case tapCode(point: Point2D, pressDurationMs: Int)
     case tapGutter(rowIndex: Int, lineNo: Int, pressDurationMs: Int)
+    case tapFileHeader(fileIndex: Int, pressDurationMs: Int)
+    case setAllFilesCollapsed(collapsed: Bool)
     case tapOrChip
     case tapRailKey(RailKey, pressDurationMs: Int, nowMs: Int64)
     case stillPressLoupe(point: Point2D)
@@ -119,6 +121,7 @@ public enum ReducerEffect: Equatable, Sendable {
     case none
     case scrollToY(Double)
     case fontSizeChanged(Int)
+    case fileCollapseChanged(anchorFileIndex: Int?, collapsed: Bool)
     case decisionRecorded(commitIndex: Int, decision: CommitDecision)
     case decisionUndone(commitIndex: Int)
     case pushConfirmed
@@ -135,6 +138,7 @@ public struct ReviewState: Equatable, Sendable {
     public var loupeToken: RenderToken?
     public var decisions: [Int: CommitDecision]
     public var lastDecidedCommit: Int?
+    public var collapsedFilesByScope: [String: Set<Int>]
 
     public init(commitCount: Int, tunables: Tunables = .default) {
         self.commitIndex = 0
@@ -146,10 +150,46 @@ public struct ReviewState: Equatable, Sendable {
         self.loupeToken = nil
         self.decisions = [:]
         self.lastDecidedCommit = nil
+        self.collapsedFilesByScope = [:]
     }
 
     public var allCommitsApproved: Bool {
         commitCount > 0 && (0..<commitCount).allSatisfy { decisions[$0] == .yes }
+    }
+
+    public func collapsedFiles(forScope scopeKey: String) -> Set<Int> {
+        collapsedFilesByScope[scopeKey] ?? []
+    }
+
+    public func isFileCollapsed(_ fileIndex: Int, inScope scopeKey: String) -> Bool {
+        collapsedFilesByScope[scopeKey]?.contains(fileIndex) ?? false
+    }
+
+    @discardableResult
+    public mutating func toggleFileCollapsed(_ fileIndex: Int, inScope scopeKey: String) -> Bool {
+        var set = collapsedFilesByScope[scopeKey] ?? []
+        let nowCollapsed: Bool
+        if set.contains(fileIndex) {
+            set.remove(fileIndex)
+            nowCollapsed = false
+        } else {
+            set.insert(fileIndex)
+            nowCollapsed = true
+        }
+        if set.isEmpty {
+            collapsedFilesByScope.removeValue(forKey: scopeKey)
+        } else {
+            collapsedFilesByScope[scopeKey] = set
+        }
+        return nowCollapsed
+    }
+
+    public mutating func setCollapsedFiles(_ files: Set<Int>, forScope scopeKey: String) {
+        if files.isEmpty {
+            collapsedFilesByScope.removeValue(forKey: scopeKey)
+        } else {
+            collapsedFilesByScope[scopeKey] = files
+        }
     }
 }
 
@@ -167,6 +207,17 @@ public enum GestureReducer {
             guard state.screen == .code else { return .none }
             // Rest rule: a still contact longer than restThresholdMs is ignored.
             if pressDurationMs > tunables.restThresholdMs {
+                return .none
+            }
+            if let rowIdx = map.exactRowIndex(atY: point.y),
+               case let .fileHeader(fileIndex) = map.rows[rowIdx].kind {
+                if map.rows[rowIdx].disclosure != .none {
+                    let nowCollapsed = state.toggleFileCollapsed(fileIndex, inScope: map.commitSHA)
+                    state.pane = .closed
+                    state.loupeToken = nil
+                    return .fileCollapseChanged(anchorFileIndex: fileIndex, collapsed: nowCollapsed)
+                }
+                state.pane = .closed
                 return .none
             }
             let current: RenderToken?
@@ -189,11 +240,46 @@ public enum GestureReducer {
 
         case let .tapGutter(rowIndex, lineNo, pressDurationMs):
             guard state.screen == .code else { return .none }
+            if rowIndex >= 0 && rowIndex < map.rows.count,
+               case let .fileHeader(fileIndex) = map.rows[rowIndex].kind,
+               map.rows[rowIndex].disclosure != .none {
+                if pressDurationMs > tunables.restThresholdMs {
+                    return .none
+                }
+                let nowCollapsed = state.toggleFileCollapsed(fileIndex, inScope: map.commitSHA)
+                state.pane = .closed
+                state.loupeToken = nil
+                return .fileCollapseChanged(anchorFileIndex: fileIndex, collapsed: nowCollapsed)
+            }
             if pressDurationMs > tunables.gutterMaxPressMs {
                 return .none
             }
             state.pane = .line(rowIndex: rowIndex, lineNo: lineNo)
             return .none
+
+        case let .tapFileHeader(fileIndex, pressDurationMs):
+            guard state.screen == .code else { return .none }
+            if pressDurationMs > tunables.restThresholdMs {
+                return .none
+            }
+            guard map.collapsibleFileIndices.contains(fileIndex) else {
+                return .none
+            }
+            let nowCollapsed = state.toggleFileCollapsed(fileIndex, inScope: map.commitSHA)
+            state.pane = .closed
+            state.loupeToken = nil
+            return .fileCollapseChanged(anchorFileIndex: fileIndex, collapsed: nowCollapsed)
+
+        case let .setAllFilesCollapsed(collapsed):
+            guard state.screen == .code, !map.collapsibleFileIndices.isEmpty else { return .none }
+            let target: Set<Int> = collapsed ? map.collapsibleFileIndices : []
+            if state.collapsedFiles(forScope: map.commitSHA) == target {
+                return .none
+            }
+            state.setCollapsedFiles(target, forScope: map.commitSHA)
+            state.pane = .closed
+            state.loupeToken = nil
+            return .fileCollapseChanged(anchorFileIndex: nil, collapsed: collapsed)
 
         case .tapOrChip:
             guard state.screen == .code else { return .none }

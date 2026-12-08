@@ -870,6 +870,420 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertTrue(lineDoc.lines[0].runs.contains(PeekRun(text: "42", style: .syntax(kind: "number", nonASCII: false))))
     }
 
+    func testCollapseAndExpandFileDiffRowsAndDisclosure() throws {
+        func makeLines(prefix: String, count: Int, startNo: Int) -> [DiffLine] {
+            (0..<count).map { i in
+                let no = startNo + i
+                return DiffLine(
+                    kind: (i % 2 == 0) ? "add" : "context",
+                    oldNo: (i % 2 == 0) ? nil : no,
+                    newNo: no,
+                    text: "\t\(prefix)Val\(i) := compute(\(i))",
+                    spans: [
+                        SyntaxSpan(start: 1, end: 1 + prefix.count + 3 + String(i).count, kind: "ident", answerable: true),
+                    ]
+                )
+            }
+        }
+
+        let commit = Commit(
+            sha: "collapse_sha_1",
+            shortSha: "collap1",
+            subject: "Multi-file collapse test",
+            body: "Body line",
+            author: "calvin",
+            authoredAt: "2026-12-07",
+            files: [
+                DiffFile(
+                    path: "pkg/first.go",
+                    oldPath: nil,
+                    change: "modified",
+                    language: "go",
+                    notes: nil,
+                    added: 3,
+                    deleted: 0,
+                    hunks: [
+                        DiffHunk(oldStart: 1, oldCount: 2, newStart: 1, newCount: 3, section: "func A()", lines: makeLines(prefix: "a", count: 3, startNo: 1)),
+                        DiffHunk(oldStart: 20, oldCount: 1, newStart: 21, newCount: 2, section: "func B()", lines: makeLines(prefix: "b", count: 2, startNo: 21)),
+                    ]
+                ),
+                DiffFile(
+                    path: "assets/logo.png",
+                    oldPath: "assets/old_logo.png",
+                    change: "renamed",
+                    language: "",
+                    notes: ["binary"],
+                    added: 0,
+                    deleted: 0,
+                    hunks: []
+                ),
+                DiffFile(
+                    path: "pkg/last.go",
+                    oldPath: nil,
+                    change: "added",
+                    language: "go",
+                    notes: nil,
+                    added: 3,
+                    deleted: 0,
+                    hunks: [
+                        DiffHunk(oldStart: 0, oldCount: 0, newStart: 1, newCount: 3, section: nil, lines: makeLines(prefix: "c", count: 3, startNo: 1)),
+                    ]
+                ),
+            ]
+        )
+
+        let t = Tunables.default
+        let layout = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: t)
+        let metrics = GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: t.fontSizePt, tabWidth: t.tabWidth)
+        let expandedMap = DisplayMap.build(commit: commit, metrics: metrics)
+
+        XCTAssertEqual(expandedMap.collapsibleFileIndices, Set([0, 2]))
+        XCTAssertTrue(expandedMap.collapsedFiles.isEmpty)
+
+        let file0Idx = try XCTUnwrap(expandedMap.fileHeaderRowIndex(forFileIndex: 0))
+        let file1Idx = try XCTUnwrap(expandedMap.fileHeaderRowIndex(forFileIndex: 1))
+        let file2Idx = try XCTUnwrap(expandedMap.fileHeaderRowIndex(forFileIndex: 2))
+        XCTAssertEqual(expandedMap.rows[file0Idx].disclosure, .expanded)
+        XCTAssertEqual(expandedMap.rows[file1Idx].disclosure, .none)
+        XCTAssertEqual(expandedMap.rows[file2Idx].disclosure, .expanded)
+
+        var state = ReviewState(commitCount: 1, tunables: t)
+        state.pane = .line(rowIndex: file0Idx + 2, lineNo: 1)
+
+        // Resting press on file header (> restThresholdMs) is ignored
+        let restEff = GestureReducer.reduce(
+            state: &state,
+            event: .tapFileHeader(fileIndex: 0, pressDurationMs: t.restThresholdMs + 100),
+            map: expandedMap,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(restEff, .none)
+        XCTAssertFalse(state.isFileCollapsed(0, inScope: commit.sha))
+
+        // Tapping directly on file 0 header via tapCode collapses file 0 and closes the open pane
+        let file0MidY = expandedMap.rowTopY(file0Idx) + expandedMap.rows[file0Idx].heightPt * 0.5
+        let collapseEff = GestureReducer.reduce(
+            state: &state,
+            event: .tapCode(point: Point2D(x: 120, y: file0MidY), pressDurationMs: 60),
+            map: expandedMap,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(collapseEff, .fileCollapseChanged(anchorFileIndex: 0, collapsed: true))
+        XCTAssertEqual(state.pane, .closed)
+        XCTAssertTrue(state.isFileCollapsed(0, inScope: commit.sha))
+
+        let collapsedMap = DisplayMap.build(
+            commit: commit,
+            metrics: metrics,
+            collapsedFiles: state.collapsedFiles(forScope: commit.sha)
+        )
+        XCTAssertEqual(collapsedMap.collapsedFiles, Set([0]))
+        XCTAssertLessThan(collapsedMap.rows.count, expandedMap.rows.count)
+        XCTAssertLessThan(collapsedMap.totalHeightPt, expandedMap.totalHeightPt)
+
+        let cFile0Idx = try XCTUnwrap(collapsedMap.fileHeaderRowIndex(forFileIndex: 0))
+        XCTAssertEqual(collapsedMap.rows[cFile0Idx].disclosure, .collapsed(hiddenLines: 5, hiddenHunks: 2))
+        XCTAssertFalse(collapsedMap.rows.contains(where: {
+            if case .hunkHeader(0, _) = $0.kind { return true }
+            if case .code(0, _, _, _) = $0.kind { return true }
+            return false
+        }), "Collapsed file 0 must omit all of its hunk headers and code rows")
+        XCTAssertTrue(collapsedMap.rows.contains(where: {
+            if case .code(2, _, _, _) = $0.kind { return true }
+            return false
+        }), "Expanded file 2 rows must remain visible")
+
+        // Tapping non-collapsible file 1 closes pane rather than collapsing or snapping to file 2 tokens
+        let cFile1Idx = try XCTUnwrap(collapsedMap.fileHeaderRowIndex(forFileIndex: 1))
+        state.pane = .line(rowIndex: cFile1Idx, lineNo: 0)
+        let file1MidY = collapsedMap.rowTopY(cFile1Idx) + collapsedMap.rows[cFile1Idx].heightPt * 0.5
+        let nonCollapsibleEff = GestureReducer.reduce(
+            state: &state,
+            event: .tapCode(point: Point2D(x: 80, y: file1MidY), pressDurationMs: 50),
+            map: collapsedMap,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(nonCollapsibleEff, .none)
+        XCTAssertEqual(state.pane, .closed)
+        XCTAssertFalse(state.isFileCollapsed(1, inScope: commit.sha))
+
+        // Collapse last file (file 2), then tap blank space well below totalHeightPt -> must NOT toggle file 2 back open
+        let collapse2 = GestureReducer.reduce(
+            state: &state,
+            event: .tapFileHeader(fileIndex: 2, pressDurationMs: 50),
+            map: collapsedMap,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(collapse2, .fileCollapseChanged(anchorFileIndex: 2, collapsed: true))
+        let bothCollapsedMap = DisplayMap.build(
+            commit: commit,
+            metrics: metrics,
+            collapsedFiles: state.collapsedFiles(forScope: commit.sha)
+        )
+        XCTAssertEqual(bothCollapsedMap.exactRowIndex(atY: bothCollapsedMap.totalHeightPt + 80), nil)
+        let blankTapEff = GestureReducer.reduce(
+            state: &state,
+            event: .tapCode(point: Point2D(x: 100, y: bothCollapsedMap.totalHeightPt + 80), pressDurationMs: 50),
+            map: bothCollapsedMap,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(blankTapEff, .none)
+        XCTAssertTrue(state.isFileCollapsed(2, inScope: commit.sha))
+
+        // Tapping gutter chevron on collapsed file 0 expands it back
+        let expand0 = GestureReducer.reduce(
+            state: &state,
+            event: .tapGutter(rowIndex: cFile0Idx, lineNo: 0, pressDurationMs: 80),
+            map: bothCollapsedMap,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(expand0, .fileCollapseChanged(anchorFileIndex: 0, collapsed: false))
+        XCTAssertFalse(state.isFileCollapsed(0, inScope: commit.sha))
+
+        // Whole-file DisplayMap is never collapsible
+        let wholeFile = FileContent(
+            path: "pkg/first.go",
+            sha: "abc",
+            language: "go",
+            lines: makeLines(prefix: "w", count: 5, startNo: 1)
+        )
+        let wholeMap = DisplayMap.buildWholeFile(file: wholeFile, metrics: metrics)
+        XCTAssertTrue(wholeMap.collapsibleFileIndices.isEmpty)
+        XCTAssertEqual(wholeMap.rows[0].disclosure, .none)
+        XCTAssertEqual(
+            GestureReducer.reduce(state: &state, event: .tapFileHeader(fileIndex: 0, pressDurationMs: 40), map: wholeMap, layout: layout, tunables: t),
+            .none
+        )
+    }
+
+    func testCollapseAllExpandAllAndPerScopePersistence() throws {
+        let fixture = try loadBTCDFixture()
+        let multiFileCommits = fixture.commits.filter { c in
+            c.files.filter({ !$0.hunks.isEmpty }).count >= 2
+        }
+        XCTAssertGreaterThanOrEqual(multiFileCommits.count, 2)
+        let commitA = multiFileCommits[0]
+        let commitB = multiFileCommits[1]
+
+        let t = Tunables.default
+        let layout = LayoutMetrics.compute(sceneWidth: 756, sceneHeight: 1158, tunables: t)
+        let metrics = GridMetrics(codeWidthPt: layout.codeRect.width, fontSizePt: t.fontSizePt, tabWidth: t.tabWidth)
+        let mapA = DisplayMap.build(commit: commitA, metrics: metrics)
+        let mapB = DisplayMap.build(commit: commitB, metrics: metrics)
+
+        var state = ReviewState(commitCount: fixture.commits.count, tunables: t)
+
+        // Collapse first collapsible file in commit A
+        let firstA = try XCTUnwrap(mapA.collapsibleFileIndices.min())
+        _ = GestureReducer.reduce(
+            state: &state,
+            event: .tapFileHeader(fileIndex: firstA, pressDurationMs: 50),
+            map: mapA,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(state.collapsedFiles(forScope: commitA.sha), Set([firstA]))
+        XCTAssertTrue(state.collapsedFiles(forScope: commitB.sha).isEmpty)
+
+        // Collapse all files in commit B; repeated collapse-all is a no-op
+        let collapseAllB = GestureReducer.reduce(
+            state: &state,
+            event: .setAllFilesCollapsed(collapsed: true),
+            map: mapB,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(collapseAllB, .fileCollapseChanged(anchorFileIndex: nil, collapsed: true))
+        XCTAssertEqual(state.collapsedFiles(forScope: commitB.sha), mapB.collapsibleFileIndices)
+
+        let repeatCollapseB = GestureReducer.reduce(
+            state: &state,
+            event: .setAllFilesCollapsed(collapsed: true),
+            map: mapB,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(repeatCollapseB, .none)
+
+        // Commit A retains its own independent collapsed state
+        XCTAssertEqual(state.collapsedFiles(forScope: commitA.sha), Set([firstA]))
+
+        // Expand all files in commit B clears commit B without affecting commit A
+        let expandAllB = GestureReducer.reduce(
+            state: &state,
+            event: .setAllFilesCollapsed(collapsed: false),
+            map: mapB,
+            layout: layout,
+            tunables: t
+        )
+        XCTAssertEqual(expandAllB, .fileCollapseChanged(anchorFileIndex: nil, collapsed: false))
+        XCTAssertTrue(state.collapsedFiles(forScope: commitB.sha).isEmpty)
+        XCTAssertEqual(state.collapsedFiles(forScope: commitA.sha), Set([firstA]))
+    }
+
+    func testStickyFileHeaderLayoutAndScrollAnchoringOnCollapse() throws {
+        func makeFile(path: String, lineCount: Int) -> DiffFile {
+            let lines = (1...lineCount).map { n in
+                DiffLine(kind: "add", oldNo: nil, newNo: n, text: "line \(n) in \(path)", spans: nil)
+            }
+            return DiffFile(
+                path: path,
+                oldPath: nil,
+                change: "modified",
+                language: "go",
+                notes: nil,
+                added: lineCount,
+                deleted: 0,
+                hunks: [DiffHunk(oldStart: 1, oldCount: 0, newStart: 1, newCount: lineCount, section: nil, lines: lines)]
+            )
+        }
+
+        let commit = Commit(
+            sha: "sticky_sha",
+            shortSha: "sticky1",
+            subject: "Sticky header & anchor test",
+            body: "",
+            author: "calvin",
+            authoredAt: "2026-12-07",
+            files: [
+                makeFile(path: "a.go", lineCount: 40),
+                makeFile(path: "b.go", lineCount: 40),
+                makeFile(path: "c.go", lineCount: 40),
+            ]
+        )
+
+        let metrics = GridMetrics(codeWidthPt: 640, fontSizePt: 15, tabWidth: 4)
+        let viewportH = 600.0
+        let mapAllOpen = DisplayMap.build(commit: commit, metrics: metrics)
+
+        let f0Top = try XCTUnwrap(mapAllOpen.fileHeaderTopY(forFileIndex: 0))
+        let f1Top = try XCTUnwrap(mapAllOpen.fileHeaderTopY(forFileIndex: 1))
+        let f2Top = try XCTUnwrap(mapAllOpen.fileHeaderTopY(forFileIndex: 2))
+        let f0HeaderH = mapAllOpen.rows[try XCTUnwrap(mapAllOpen.fileHeaderRowIndex(forFileIndex: 0))].heightPt
+
+        // At top and at exact file 0 header: no sticky header needed
+        XCTAssertNil(mapAllOpen.stickyFileHeader(forScrollY: 0))
+        XCTAssertNil(mapAllOpen.stickyFileHeader(forScrollY: f0Top))
+
+        // Mid-way through file 0: sticky pins file 0 right at scrollY
+        let midF0 = f0Top + 200
+        let stickyMid = try XCTUnwrap(mapAllOpen.stickyFileHeader(forScrollY: midF0))
+        XCTAssertEqual(stickyMid.fileIndex, 0)
+        XCTAssertEqual(stickyMid.topY, midF0, accuracy: 0.01)
+
+        // Approaching file 1 header: sticky pushes up smoothly so it kisses file 1 top without overlap
+        let nearF1 = f1Top - 12
+        let stickyPush = try XCTUnwrap(mapAllOpen.stickyFileHeader(forScrollY: nearF1))
+        XCTAssertEqual(stickyPush.fileIndex, 0)
+        XCTAssertEqual(stickyPush.topY, f1Top - f0HeaderH, accuracy: 0.01)
+
+        // Scroll anchor case 1: collapsing file 0 via sticky header (while scrolled mid-way into file 0)
+        // lands file 0's collapsed header cleanly at the top of the viewport.
+        let mapF0Collapsed = DisplayMap.build(commit: commit, metrics: metrics, collapsedFiles: [0])
+        let scrollAfterStickyCollapse = DisplayMap.scrollYAfterCollapseChange(
+            oldMap: mapAllOpen,
+            newMap: mapF0Collapsed,
+            oldScrollY: midF0,
+            viewportHeight: viewportH,
+            anchorFileIndex: 0
+        )
+        XCTAssertEqual(scrollAfterStickyCollapse, f0Top, accuracy: 0.01)
+
+        // Collapsed file 0 never produces a sticky header
+        XCTAssertNil(mapF0Collapsed.stickyFileHeader(forScrollY: f0Top + 10))
+
+        // Scroll anchor case 2: tapping on-screen file 1 header keeps it pinned at exact same screen Y
+        let oldScrollShowingF1 = f1Top - 150
+        let mapF1Collapsed = DisplayMap.build(commit: commit, metrics: metrics, collapsedFiles: [1])
+        let scrollAfterInlineCollapse = DisplayMap.scrollYAfterCollapseChange(
+            oldMap: mapAllOpen,
+            newMap: mapF1Collapsed,
+            oldScrollY: oldScrollShowingF1,
+            viewportHeight: viewportH,
+            anchorFileIndex: 1
+        )
+        let newF1Top = try XCTUnwrap(mapF1Collapsed.fileHeaderTopY(forFileIndex: 1))
+        XCTAssertEqual(newF1Top - scrollAfterInlineCollapse, 150, accuracy: 0.01)
+
+        // Expanding file 1 back keeps it pinned at the exact same screen Y
+        let scrollAfterInlineExpand = DisplayMap.scrollYAfterCollapseChange(
+            oldMap: mapF1Collapsed,
+            newMap: mapAllOpen,
+            oldScrollY: scrollAfterInlineCollapse,
+            viewportHeight: viewportH,
+            anchorFileIndex: 1
+        )
+        XCTAssertEqual(f1Top - scrollAfterInlineExpand, 150, accuracy: 0.01)
+
+        // Scroll anchor case 3: collapsing file 2 while scrolled near bottom clamps to valid maxScroll
+        let nearBottom = max(0, mapAllOpen.totalHeightPt - viewportH)
+        let mapF2Collapsed = DisplayMap.build(commit: commit, metrics: metrics, collapsedFiles: [2])
+        let scrollAfterBottomCollapse = DisplayMap.scrollYAfterCollapseChange(
+            oldMap: mapAllOpen,
+            newMap: mapF2Collapsed,
+            oldScrollY: nearBottom,
+            viewportHeight: viewportH,
+            anchorFileIndex: 2
+        )
+        XCTAssertLessThanOrEqual(scrollAfterBottomCollapse, max(0, mapF2Collapsed.totalHeightPt - viewportH) + 0.01)
+        XCTAssertGreaterThanOrEqual(scrollAfterBottomCollapse, 0)
+        XCTAssertGreaterThan(f2Top, f1Top)
+    }
+
+    func testRangeDiffPerFileCollapseAndStickyHeader() throws {
+        let rangeDiff = """
+         1:  aaaaaaa !  1:  bbbbbbb reworked commit
+            @@ Metadata
+            Author: Calvin
+            ## alpha.go ##
+            @@ -1,2 +1,2 @@
+            -old alpha
+            +new alpha
+            ## beta.go ##
+            @@ -5,2 +5,2 @@
+            -old beta
+            +new beta
+         2:  ccccccc =  2:  ddddddd unchanged commit
+        """
+        let metrics = GridMetrics(codeWidthPt: 640, fontSizePt: 15, tabWidth: 4)
+        let openMap = DisplayMap.buildRangeDiff(
+            title: "Range-Diff",
+            subtitle: "rebased",
+            text: rangeDiff,
+            metrics: metrics,
+            cacheKey: "range:test"
+        )
+        XCTAssertEqual(openMap.collapsibleFileIndices, Set([0, 1]))
+        let alphaIdx = try XCTUnwrap(openMap.fileHeaderRowIndex(forFileIndex: 0))
+        let betaIdx = try XCTUnwrap(openMap.fileHeaderRowIndex(forFileIndex: 1))
+        XCTAssertTrue(openMap.rows[alphaIdx].text.contains("alpha.go"))
+        XCTAssertTrue(openMap.rows[betaIdx].text.contains("beta.go"))
+
+        let alphaCollapsed = DisplayMap.buildRangeDiff(
+            title: "Range-Diff",
+            subtitle: "rebased",
+            text: rangeDiff,
+            metrics: metrics,
+            cacheKey: "range:test",
+            collapsedFiles: [0]
+        )
+        let cAlphaIdx = try XCTUnwrap(alphaCollapsed.fileHeaderRowIndex(forFileIndex: 0))
+        XCTAssertEqual(alphaCollapsed.rows[cAlphaIdx].disclosure, .collapsed(hiddenLines: 2, hiddenHunks: 1))
+        XCTAssertTrue(alphaCollapsed.rows.contains(where: { $0.text.contains("Author: Calvin") }), "Metadata before first file banner stays visible")
+        XCTAssertFalse(alphaCollapsed.rows.contains(where: { $0.text.contains("new alpha") }), "Collapsed alpha.go diff lines must be hidden")
+        XCTAssertTrue(alphaCollapsed.rows.contains(where: { $0.text.contains("new beta") }), "Expanded beta.go diff lines must remain visible")
+
+        // Sticky header for beta.go must NOT bleed into commit 2's pair header
+        let commit2RowIdx = try XCTUnwrap(openMap.rows.firstIndex(where: { $0.text.contains("unchanged commit") }))
+        XCTAssertNil(openMap.stickyFileHeader(forScrollY: openMap.rowTopY(commit2RowIdx) + 5))
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -889,5 +1303,9 @@ final class RevueCoreTests: XCTestCase {
         ("testPeekModelsDecodeHoverBlocksNullSpansAndLegacyPayload", testPeekModelsDecodeHoverBlocksNullSpansAndLegacyPayload),
         ("testPeekDocumentColorsGoplsHoverAndDefinitionSnippet", testPeekDocumentColorsGoplsHoverAndDefinitionSnippet),
         ("testPeekDocumentFallbackHighlightingReferencesAndGutterLine", testPeekDocumentFallbackHighlightingReferencesAndGutterLine),
+        ("testCollapseAndExpandFileDiffRowsAndDisclosure", testCollapseAndExpandFileDiffRowsAndDisclosure),
+        ("testCollapseAllExpandAllAndPerScopePersistence", testCollapseAllExpandAllAndPerScopePersistence),
+        ("testStickyFileHeaderLayoutAndScrollAnchoringOnCollapse", testStickyFileHeaderLayoutAndScrollAnchoringOnCollapse),
+        ("testRangeDiffPerFileCollapseAndStickyHeader", testRangeDiffPerFileCollapseAndStickyHeader),
     ]
 }
