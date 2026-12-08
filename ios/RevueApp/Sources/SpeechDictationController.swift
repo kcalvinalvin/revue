@@ -24,7 +24,16 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
     ) throws -> Int {
         stop()
 
-        guard let recognizer = SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")) else {
+        let preferred = SFSpeechRecognizer(locale: Locale.current)
+        let recognizer: SFSpeechRecognizer?
+        if let preferred, preferred.isAvailable {
+            recognizer = preferred
+        } else if let fallback = SFSpeechRecognizer(locale: Locale(identifier: "en-US")), fallback.isAvailable {
+            recognizer = fallback
+        } else {
+            recognizer = preferred ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        }
+        guard let recognizer else {
             throw NSError(
                 domain: "RevueSpeech",
                 code: 1,
@@ -147,15 +156,18 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         recognitionTask = nil
         lock.unlock()
 
+        let hadActiveSession = (engine != nil || request != nil || task != nil)
         if let engine {
-            engine.inputNode.removeTap(onBus: 0)
             if engine.isRunning {
                 engine.stop()
             }
+            engine.inputNode.removeTap(onBus: 0)
         }
         request?.endAudio()
         task?.cancel()
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        if hadActiveSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        }
     }
 }
 
@@ -232,7 +244,7 @@ final class SpeechDictationController: ObservableObject {
         do {
             let sessionID = try pipeline.start(
                 contextualStrings: contextualStrings,
-                onTranscript: { [weak self] sid, text, isFinal in
+                onTranscript: { @Sendable [weak self] sid, text, isFinal in
                     Task { @MainActor [weak self] in
                         guard let self, self.isRecording, self.currentSessionID == sid else { return }
                         self.onTranscriptCallback?(text)
@@ -241,13 +253,13 @@ final class SpeechDictationController: ObservableObject {
                         }
                     }
                 },
-                onLevel: { [weak self] sid, level in
+                onLevel: { @Sendable [weak self] sid, level in
                     Task { @MainActor [weak self] in
                         guard let self, self.isRecording, self.currentSessionID == sid else { return }
                         self.audioLevel = level
                     }
                 },
-                onError: { [weak self] sid, message in
+                onError: { @Sendable [weak self] sid, message in
                     Task { @MainActor [weak self] in
                         guard let self, self.isRecording, self.currentSessionID == sid else { return }
                         self.stopRecording()
@@ -271,9 +283,13 @@ final class SpeechDictationController: ObservableObject {
         }
     }
 
-    private static func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
-        await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { status in
+    private nonisolated static func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
+        let current = SFSpeechRecognizer.authorizationStatus()
+        if current != .notDetermined {
+            return current
+        }
+        return await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { @Sendable status in
                 continuation.resume(returning: status)
             }
         }
