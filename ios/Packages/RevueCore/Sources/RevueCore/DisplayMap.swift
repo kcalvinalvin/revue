@@ -71,6 +71,64 @@ public struct FileSection: Equatable, Sendable {
     }
 }
 
+/// One commit-pair section inside a `git range-diff` DisplayMap (e.g. `1: abc ! 1: def Subject`).
+public struct RangeDiffPairSection: Equatable, Sendable {
+    public let pairIndex: Int
+    public let headerRowIndex: Int
+    public let endRowIndexExclusive: Int
+    public let title: String
+    public let marker: String
+    public let subject: String
+    public let fileIndices: [Int]
+
+    public init(
+        pairIndex: Int,
+        headerRowIndex: Int,
+        endRowIndexExclusive: Int,
+        title: String,
+        marker: String,
+        subject: String,
+        fileIndices: [Int]
+    ) {
+        self.pairIndex = pairIndex
+        self.headerRowIndex = headerRowIndex
+        self.endRowIndexExclusive = endRowIndexExclusive
+        self.title = title
+        self.marker = marker
+        self.subject = subject
+        self.fileIndices = fileIndices
+    }
+}
+
+/// Metadata for one `## <file>` section inside a `git range-diff` DisplayMap.
+public struct RangeDiffFileSectionMeta: Equatable, Sendable {
+    public let fileIndex: Int
+    public let pairIndex: Int?
+    public let pairTitle: String
+    public let displayPath: String
+    public let change: String
+    public let addedLines: Int
+    public let deletedLines: Int
+
+    public init(
+        fileIndex: Int,
+        pairIndex: Int?,
+        pairTitle: String,
+        displayPath: String,
+        change: String,
+        addedLines: Int,
+        deletedLines: Int
+    ) {
+        self.fileIndex = fileIndex
+        self.pairIndex = pairIndex
+        self.pairTitle = pairTitle
+        self.displayPath = displayPath
+        self.change = change
+        self.addedLines = addedLines
+        self.deletedLines = deletedLines
+    }
+}
+
 public struct StickyFileHeaderLayout: Equatable, Sendable {
     public let rowIndex: Int
     public let fileIndex: Int
@@ -171,6 +229,32 @@ public struct DisplayMap: Sendable {
     public let collapsibleFileIndices: Set<Int>
     /// Ordered file header sections in `rows` for O(log F) header lookups and sticky header layout.
     public let fileSections: [FileSection]
+    /// Ordered commit-pair sections extracted when built via `buildRangeDiff`.
+    public let rangeDiffPairs: [RangeDiffPairSection]
+    /// Ordered metadata for `## <file>` banners extracted when built via `buildRangeDiff`.
+    public let rangeDiffFileMeta: [RangeDiffFileSectionMeta]
+
+    public init(
+        commitSHA: String,
+        metrics: GridMetrics,
+        rows: [DisplayRow],
+        prefixY: [Double],
+        collapsedFiles: Set<Int>,
+        collapsibleFileIndices: Set<Int>,
+        fileSections: [FileSection],
+        rangeDiffPairs: [RangeDiffPairSection] = [],
+        rangeDiffFileMeta: [RangeDiffFileSectionMeta] = []
+    ) {
+        self.commitSHA = commitSHA
+        self.metrics = metrics
+        self.rows = rows
+        self.prefixY = prefixY
+        self.collapsedFiles = collapsedFiles
+        self.collapsibleFileIndices = collapsibleFileIndices
+        self.fileSections = fileSections
+        self.rangeDiffPairs = rangeDiffPairs
+        self.rangeDiffFileMeta = rangeDiffFileMeta
+    }
 
     public var totalHeightPt: Double { prefixY.last ?? 0 }
 
@@ -586,6 +670,15 @@ public struct DisplayMap: Sendable {
         var activeFileCollapsed = false
         var activeHunkIndex = 0
 
+        var rangeDiffPairs: [RangeDiffPairSection] = []
+        var rangeDiffFileMeta: [RangeDiffFileSectionMeta] = []
+        var activePairIndex: Int? = nil
+        var activePairHeaderIdx: Int? = nil
+        var activePairTitle: String = ""
+        var activePairMarker: String = ""
+        var activePairSubject: String = ""
+        var activePairFileIndices: [Int] = []
+
         func closeActiveFileSectionIfNeeded() {
             if let fi = activeFileIndex, let headerIdx = activeSectionHeaderIdx {
                 fileSections.append(FileSection(
@@ -602,11 +695,41 @@ public struct DisplayMap: Sendable {
             activeHunkIndex = 0
         }
 
+        func closeActivePairSectionIfNeeded() {
+            if let pi = activePairIndex, let headerIdx = activePairHeaderIdx {
+                rangeDiffPairs.append(RangeDiffPairSection(
+                    pairIndex: pi,
+                    headerRowIndex: headerIdx,
+                    endRowIndexExclusive: rows.count,
+                    title: activePairTitle,
+                    marker: activePairMarker,
+                    subject: activePairSubject,
+                    fileIndices: activePairFileIndices
+                ))
+            }
+            activePairIndex = nil
+            activePairHeaderIdx = nil
+            activePairTitle = ""
+            activePairMarker = ""
+            activePairSubject = ""
+            activePairFileIndices = []
+        }
+
         for i in 0..<classified.count {
             let item = classified[i]
 
             if item.isPairHeader {
                 closeActiveFileSectionIfNeeded()
+                closeActivePairSectionIfNeeded()
+                let pairHeaderRowIdx = rows.count
+                let parsedPair = parseRangeDiffPairHeader(item.text)
+                activePairIndex = rangeDiffPairs.count
+                activePairHeaderIdx = pairHeaderRowIdx
+                activePairTitle = item.trimmed
+                activePairMarker = parsedPair.marker
+                activePairSubject = parsedPair.subject
+                activePairFileIndices = []
+
                 let wrapped = wrapPlainText(item.text, maxColumns: metrics.columns)
                 for (wi, seg) in wrapped.enumerated() {
                     appendRow(
@@ -628,12 +751,19 @@ public struct DisplayMap: Sendable {
 
                 var hiddenBodyLines = 0
                 var hiddenHunks = 0
+                var addedLines = 0
+                var deletedLines = 0
                 var j = i + 1
                 while j < classified.count && !classified[j].isPairHeader && !classified[j].isFileBanner {
                     if classified[j].isHunk {
                         hiddenHunks += 1
                     } else if classified[j].text.hasPrefix("    ") || !classified[j].trimmed.isEmpty {
                         hiddenBodyLines += 1
+                        if classified[j].isAdd {
+                            addedLines += 1
+                        } else if classified[j].isDel {
+                            deletedLines += 1
+                        }
                     }
                     j += 1
                 }
@@ -646,6 +776,20 @@ public struct DisplayMap: Sendable {
                 if isCollapsed {
                     effectiveCollapsed.insert(fi)
                 }
+
+                let parsedBanner = parseRangeDiffFileBanner(item.trimmed)
+                if activePairIndex != nil {
+                    activePairFileIndices.append(fi)
+                }
+                rangeDiffFileMeta.append(RangeDiffFileSectionMeta(
+                    fileIndex: fi,
+                    pairIndex: activePairIndex,
+                    pairTitle: activePairSubject.isEmpty ? activePairTitle : activePairSubject,
+                    displayPath: parsedBanner.path,
+                    change: parsedBanner.change,
+                    addedLines: addedLines,
+                    deletedLines: deletedLines
+                ))
 
                 let disclosure: RowDisclosure
                 if !isCollapsible {
@@ -711,6 +855,7 @@ public struct DisplayMap: Sendable {
             }
         }
         closeActiveFileSectionIfNeeded()
+        closeActivePairSectionIfNeeded()
 
         return DisplayMap(
             commitSHA: cacheKey,
@@ -719,8 +864,63 @@ public struct DisplayMap: Sendable {
             prefixY: prefixY,
             collapsedFiles: effectiveCollapsed,
             collapsibleFileIndices: collapsibleIndices,
-            fileSections: fileSections
+            fileSections: fileSections,
+            rangeDiffPairs: rangeDiffPairs,
+            rangeDiffFileMeta: rangeDiffFileMeta
         )
+    }
+
+    private static func parseRangeDiffPairHeader(_ raw: String) -> (marker: String, subject: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        var idx = trimmed.startIndex
+        var tokens: [(text: String, endIndex: String.Index)] = []
+        while idx < trimmed.endIndex && tokens.count < 5 {
+            while idx < trimmed.endIndex && trimmed[idx].isWhitespace {
+                idx = trimmed.index(after: idx)
+            }
+            guard idx < trimmed.endIndex else { break }
+            let start = idx
+            while idx < trimmed.endIndex && !trimmed[idx].isWhitespace {
+                idx = trimmed.index(after: idx)
+            }
+            tokens.append((String(trimmed[start..<idx]), idx))
+        }
+        if tokens.count == 5,
+           ["=", "!", "<", ">"].contains(tokens[2].text),
+           tokens[0].text.hasSuffix(":"),
+           tokens[3].text.hasSuffix(":") {
+            let remainder = trimmed[tokens[4].endIndex...].trimmingCharacters(in: .whitespaces)
+            return (tokens[2].text, remainder)
+        }
+        return ("", trimmed)
+    }
+
+    private static func parseRangeDiffFileBanner(_ trimmed: String) -> (path: String, change: String) {
+        var inner = trimmed
+        if inner.hasPrefix("## ") {
+            inner = String(inner.dropFirst(3))
+        }
+        if inner.hasSuffix(" ##") {
+            inner = String(inner.dropLast(3))
+        } else if inner.hasSuffix("##") {
+            inner = String(inner.dropLast(2))
+        }
+        inner = inner.trimmingCharacters(in: .whitespaces)
+
+        if inner.hasSuffix(" (new)") {
+            return (String(inner.dropLast(6)).trimmingCharacters(in: .whitespaces), "added")
+        }
+        if inner.hasSuffix(" (deleted)") {
+            return (String(inner.dropLast(10)).trimmingCharacters(in: .whitespaces), "deleted")
+        }
+        if inner.contains(" => ") {
+            return (inner, "renamed")
+        }
+        if inner.caseInsensitiveCompare("Metadata") == .orderedSame ||
+            inner.caseInsensitiveCompare("Commit message") == .orderedSame {
+            return (inner, "meta")
+        }
+        return (inner, "modified")
     }
 
     /// Returns the file index associated with `rowIndex`, if the row belongs to a file section.
@@ -756,6 +956,53 @@ public struct DisplayMap: Sendable {
     public func fileHeaderTopY(forFileIndex fileIndex: Int) -> Double? {
         guard let idx = fileHeaderRowIndex(forFileIndex: fileIndex) else { return nil }
         return rowTopY(idx)
+    }
+
+    /// Returns the 0-based position in `fileSections` currently at or above `y + 24pt` (clamped to `0` above the first file).
+    /// Useful for stepping `< 1/N >` across files in Net Diff mode.
+    public func activeFileSectionPosition(atY y: Double) -> Int? {
+        guard !fileSections.isEmpty else { return nil }
+        let probeY = max(0, y) + 24.0
+        var lo = 0
+        var hi = fileSections.count - 1
+        var best = 0
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let topY = prefixY[fileSections[mid].headerRowIndex]
+            if topY <= probeY {
+                best = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return best
+    }
+
+    /// Returns the top content Y coordinate of the Range-Diff commit pair header at `pairIndex`.
+    public func rangeDiffPairTopY(forPairIndex pairIndex: Int) -> Double? {
+        guard pairIndex >= 0 && pairIndex < rangeDiffPairs.count else { return nil }
+        return rowTopY(rangeDiffPairs[pairIndex].headerRowIndex)
+    }
+
+    /// Returns the 0-based position in `rangeDiffPairs` currently at or above `y + 24pt` (clamped to `0` above the first pair).
+    public func activeRangeDiffPairPosition(atY y: Double) -> Int? {
+        guard !rangeDiffPairs.isEmpty else { return nil }
+        let probeY = max(0, y) + 24.0
+        var lo = 0
+        var hi = rangeDiffPairs.count - 1
+        var best = 0
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let topY = prefixY[rangeDiffPairs[mid].headerRowIndex]
+            if topY <= probeY {
+                best = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return best
     }
 
     /// Computes the sticky file header pinned at the top of the viewport while scrolled inside an expanded diff file.

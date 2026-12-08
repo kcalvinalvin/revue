@@ -9,13 +9,18 @@ enum NavigatorTab: String, CaseIterable, Sendable {
 struct NavigatorCommitItem: Identifiable, Sendable {
     let id: String
     let index: Int
+    let displayIndexLabel: String
     let shortSha: String
+    let oldShortSha: String?
     let subject: String
     let fileCount: Int
     let added: Int
     let deleted: Int
     let decision: CommitDecision
     let statusTag: String?
+    let statusDisplayLabel: String?
+    let modeBadge: String?
+    let emptyReason: String?
     let commentCount: Int
     let isSelected: Bool
 }
@@ -24,6 +29,7 @@ struct NavigatorFileItem: Identifiable, Sendable {
     let id: String
     let fileIndex: Int
     let path: String
+    let subtitle: String?
     let oldPath: String?
     let change: String
     let added: Int
@@ -36,18 +42,24 @@ struct NavigatorFileItem: Identifiable, Sendable {
 
 struct NavigatorCompareHeader: Sendable {
     let targetLabel: String
-    let relation: String
-    let unchangedCount: Int
-    let showingUnchanged: Bool
-    let activeMode: String // "net", "commits", "range"
+    let relationLabel: String
+    let isConflictFallback: Bool
+    let activeMode: CompareViewMode
+    let hasEntries: Bool
     let hasRangeDiff: Bool
+    let changedCount: Int
+    let totalCommitCount: Int
+    let unchangedCount: Int
+    let canFilterUnchanged: Bool
+    let showingUnchanged: Bool
+    let summaryBadges: [CompareSummaryBadge]
     let netAdded: Int
     let netDeleted: Int
     let netFiles: Int
 }
 
 /// Slide-over drawer replacing the legacy left rail + UIAlertController action sheet.
-/// Provides fast navigation across Commits and Files in the active commit (or comparison).
+/// Provides fast navigation across Commits and Files in the active commit or Compare session.
 @MainActor
 struct ReviewNavigatorView: View {
     let repoName: String
@@ -56,6 +68,8 @@ struct ReviewNavigatorView: View {
     let commits: [NavigatorCommitItem]
     let files: [NavigatorFileItem]
     let compareHeader: NavigatorCompareHeader?
+    let emptyFilesMessage: String?
+    let canSwitchToFullCommitFromEmptyFiles: Bool
     let hasExpandedContext: Bool
     let showDecisionBadges: Bool
     let canPush: Bool
@@ -67,8 +81,10 @@ struct ReviewNavigatorView: View {
     let onCollapseAllFiles: @MainActor (Bool) -> Void
     let onResetExpandedContext: @MainActor () -> Void
     let onSelectCompareNet: @MainActor () -> Void
+    let onSelectCompareCommits: @MainActor () -> Void
     let onSelectCompareRange: @MainActor () -> Void
-    let onToggleShowUnchanged: @MainActor () -> Void
+    let onSetShowUnchanged: @MainActor (Bool) -> Void
+    let onSwitchToFullCommit: @MainActor () -> Void
     let onChangeCompareTarget: @MainActor () -> Void
     let onExitCompare: @MainActor () -> Void
     let onOpenPush: @MainActor () -> Void
@@ -85,6 +101,8 @@ struct ReviewNavigatorView: View {
         commits: [NavigatorCommitItem],
         files: [NavigatorFileItem],
         compareHeader: NavigatorCompareHeader?,
+        emptyFilesMessage: String? = nil,
+        canSwitchToFullCommitFromEmptyFiles: Bool = false,
         hasExpandedContext: Bool,
         showDecisionBadges: Bool,
         canPush: Bool,
@@ -95,8 +113,10 @@ struct ReviewNavigatorView: View {
         onCollapseAllFiles: @escaping @MainActor (Bool) -> Void,
         onResetExpandedContext: @escaping @MainActor () -> Void,
         onSelectCompareNet: @escaping @MainActor () -> Void,
+        onSelectCompareCommits: @escaping @MainActor () -> Void,
         onSelectCompareRange: @escaping @MainActor () -> Void,
-        onToggleShowUnchanged: @escaping @MainActor () -> Void,
+        onSetShowUnchanged: @escaping @MainActor (Bool) -> Void,
+        onSwitchToFullCommit: @escaping @MainActor () -> Void,
         onChangeCompareTarget: @escaping @MainActor () -> Void,
         onExitCompare: @escaping @MainActor () -> Void,
         onOpenPush: @escaping @MainActor () -> Void,
@@ -109,6 +129,8 @@ struct ReviewNavigatorView: View {
         self.commits = commits
         self.files = files
         self.compareHeader = compareHeader
+        self.emptyFilesMessage = emptyFilesMessage
+        self.canSwitchToFullCommitFromEmptyFiles = canSwitchToFullCommitFromEmptyFiles
         self.hasExpandedContext = hasExpandedContext
         self.showDecisionBadges = showDecisionBadges
         self.canPush = canPush
@@ -119,8 +141,10 @@ struct ReviewNavigatorView: View {
         self.onCollapseAllFiles = onCollapseAllFiles
         self.onResetExpandedContext = onResetExpandedContext
         self.onSelectCompareNet = onSelectCompareNet
+        self.onSelectCompareCommits = onSelectCompareCommits
         self.onSelectCompareRange = onSelectCompareRange
-        self.onToggleShowUnchanged = onToggleShowUnchanged
+        self.onSetShowUnchanged = onSetShowUnchanged
+        self.onSwitchToFullCommit = onSwitchToFullCommit
         self.onChangeCompareTarget = onChangeCompareTarget
         self.onExitCompare = onExitCompare
         self.onOpenPush = onOpenPush
@@ -145,6 +169,13 @@ struct ReviewNavigatorView: View {
 
     private var cardBackground: Color {
         isLightTheme ? Color(red: 0.91, green: 0.91, blue: 0.89) : Color(red: 0.15, green: 0.16, blue: 0.15)
+    }
+
+    private var commitsTabTitle: String {
+        if let cmp = compareHeader, cmp.canFilterUnchanged && !cmp.showingUnchanged {
+            return "Commits (\(commits.count)/\(cmp.totalCommitCount))"
+        }
+        return "Commits (\(commits.count))"
     }
 
     var body: some View {
@@ -178,9 +209,16 @@ struct ReviewNavigatorView: View {
             .padding(.top, 14)
             .padding(.bottom, 10)
 
+            // MARK: - Persistent Compare Banner (visible on BOTH Commits & Files tabs)
+            if let cmp = compareHeader {
+                compareSection(cmp)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+            }
+
             // MARK: - Segmented Tabs
             Picker("Navigator Section", selection: $selectedTab) {
-                Text("Commits (\(commits.count))").tag(NavigatorTab.commits)
+                Text(commitsTabTitle).tag(NavigatorTab.commits)
                 Text("Files (\(files.count))").tag(NavigatorTab.files)
             }
             .pickerStyle(.segmented)
@@ -194,8 +232,8 @@ struct ReviewNavigatorView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if selectedTab == .commits {
-                        if let cmp = compareHeader {
-                            compareSection(cmp)
+                        if let cmp = compareHeader, cmp.canFilterUnchanged {
+                            unchangedFilterBar(cmp)
                         }
                         if commits.isEmpty {
                             Text("No commits available in this view.")
@@ -211,11 +249,25 @@ struct ReviewNavigatorView: View {
                     } else {
                         filesToolbar
                         if files.isEmpty {
-                            Text("No files in this diff.")
-                                .font(.system(.footnote, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .padding(.vertical, 20)
-                                .frame(maxWidth: .infinity, alignment: .center)
+                            VStack(spacing: 10) {
+                                Text(emptyFilesMessage ?? "No files in this diff.")
+                                    .font(.system(.footnote, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                if canSwitchToFullCommitFromEmptyFiles {
+                                    Button {
+                                        onSwitchToFullCommit()
+                                        onClose()
+                                    } label: {
+                                        Label("View Full Commit Diff", systemImage: "doc.text.magnifyingglass")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(accentColor)
+                                }
+                            }
+                            .padding(.vertical, 20)
+                            .frame(maxWidth: .infinity, alignment: .center)
                         } else {
                             ForEach(files) { file in
                                 fileRow(file)
@@ -257,16 +309,26 @@ struct ReviewNavigatorView: View {
         .accessibilityIdentifier("revue.navigator")
     }
 
-    // MARK: - Compare Section
+    // MARK: - Compare Banner
 
     private func compareSection(_ cmp: NavigatorCompareHeader) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("vs \(cmp.targetLabel)", systemImage: "arrow.left.arrow.right")
-                    .font(.system(.caption, design: .monospaced).weight(.bold))
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(.indigo)
+                Text("vs \(cmp.targetLabel)")
+                    .font(.system(.caption, design: .monospaced).weight(.bold))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
-                Spacer()
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                Button("Switch") {
+                    onClose()
+                    onChangeCompareTarget()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.indigo)
                 Button("Exit") {
                     onExitCompare()
                     onClose()
@@ -275,66 +337,136 @@ struct ReviewNavigatorView: View {
                 .foregroundStyle(.red)
             }
 
-            Text("\(cmp.relation) • +\(cmp.netAdded) -\(cmp.netDeleted) (\(cmp.netFiles) files)")
-                .font(.system(.caption2, design: .monospaced))
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 6) {
-                Button {
-                    onSelectCompareNet()
-                    onClose()
-                } label: {
-                    Text("Net Diff")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
+            HStack(spacing: 5) {
+                if cmp.isConflictFallback {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
                 }
-                .buttonStyle(.bordered)
-                .tint(cmp.activeMode == "net" ? .indigo : .secondary)
-
-                if cmp.hasRangeDiff {
-                    Button {
-                        onSelectCompareRange()
-                        onClose()
-                    } label: {
-                        Text("Range-Diff")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(cmp.activeMode == "range" ? .indigo : .secondary)
-                }
-
-                Button {
-                    onClose()
-                    onChangeCompareTarget()
-                } label: {
-                    Text("Target")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
+                Text("\(cmp.relationLabel) • +\(cmp.netAdded) -\(cmp.netDeleted) (\(cmp.netFiles)f)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(cmp.isConflictFallback ? .orange : .secondary)
+                    .lineLimit(2)
             }
 
-            if cmp.unchangedCount > 0 {
-                Button {
-                    onToggleShowUnchanged()
-                } label: {
-                    Text(cmp.showingUnchanged
-                         ? "Hide Unchanged (\(cmp.unchangedCount))"
-                         : "Show Unchanged (+\(cmp.unchangedCount))")
-                        .font(.caption)
-                        .frame(maxWidth: .infinity)
+            if !cmp.summaryBadges.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(cmp.summaryBadges) { badge in
+                            Text(badge.label)
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(compareStatusColor(badge.status).opacity(0.18))
+                                .foregroundStyle(compareStatusColor(badge.status))
+                                .clipShape(Capsule())
+                        }
+                    }
                 }
-                .buttonStyle(.bordered)
+            }
+
+            HStack(spacing: 6) {
+                compareModeButton(
+                    title: "Net",
+                    isActive: cmp.activeMode == .netDiff
+                ) {
+                    onSelectCompareNet()
+                    onClose()
+                }
+
+                if cmp.hasEntries {
+                    compareModeButton(
+                        title: cmp.changedCount > 0 ? "Commits (\(cmp.changedCount))" : "Commits",
+                        isActive: cmp.activeMode == .perCommit
+                    ) {
+                        onSelectCompareCommits()
+                        onClose()
+                    }
+                }
+
+                if cmp.hasRangeDiff {
+                    compareModeButton(
+                        title: "Range",
+                        isActive: cmp.activeMode == .rangeDiff
+                    ) {
+                        onSelectCompareRange()
+                        onClose()
+                    }
+                }
             }
         }
         .padding(10)
-        .background(Color.indigo.opacity(isLightTheme ? 0.10 : 0.16))
+        .background(Color.indigo.opacity(isLightTheme ? 0.09 : 0.16))
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .stroke(Color.indigo.opacity(0.32), lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private func compareModeButton(
+        title: String,
+        isActive: Bool,
+        action: @escaping @MainActor () -> Void
+    ) -> some View {
+        if isActive {
+            Button(action: action) {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.indigo)
+            .controlSize(.small)
+        } else {
+            Button(action: action) {
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .tint(.secondary)
+            .controlSize(.small)
+        }
+    }
+
+    private func unchangedFilterBar(_ cmp: NavigatorCompareHeader) -> some View {
+        HStack(spacing: 6) {
+            filterChip(
+                title: "Changed (\(cmp.changedCount))",
+                isActive: !cmp.showingUnchanged
+            ) {
+                onSetShowUnchanged(false)
+            }
+            filterChip(
+                title: "All (\(cmp.totalCommitCount))",
+                isActive: cmp.showingUnchanged
+            ) {
+                onSetShowUnchanged(true)
+            }
+        }
         .padding(.bottom, 4)
+    }
+
+    @ViewBuilder
+    private func filterChip(title: String, isActive: Bool, action: @escaping @MainActor () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(isActive ? accentColor.opacity(isLightTheme ? 0.18 : 0.22) : cardBackground.opacity(0.75))
+                .foregroundStyle(isActive ? accentColor : .secondary)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(isActive ? accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Commit Row
@@ -354,13 +486,10 @@ struct ReviewNavigatorView: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
-                    HStack(spacing: 6) {
-                        Text(item.shortSha)
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(item.isSelected ? accentColor : .secondary)
-
+                    HStack(spacing: 5) {
                         if let status = item.statusTag, !status.isEmpty {
-                            Text(status.uppercased())
+                            let label = item.statusDisplayLabel ?? ComparePresentation.statusLabel(status)
+                            Text(label.uppercased())
                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1)
@@ -369,19 +498,47 @@ struct ReviewNavigatorView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 3))
                         }
 
-                        Text("\(item.fileCount)f")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
-
-                        if item.added > 0 {
-                            Text("+\(item.added)")
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.green)
+                        if let oldShort = item.oldShortSha, !oldShort.isEmpty, oldShort != item.shortSha {
+                            Text("\(String(oldShort.prefix(7)))→\(String(item.shortSha.prefix(7)))")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(item.isSelected ? accentColor : .secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text(String(item.shortSha.prefix(8)))
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(item.isSelected ? accentColor : .secondary)
+                                .lineLimit(1)
                         }
-                        if item.deleted > 0 {
-                            Text("-\(item.deleted)")
+
+                        if let modeBadge = item.modeBadge, !modeBadge.isEmpty {
+                            Text(modeBadge)
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.orange.opacity(0.2))
+                                .foregroundStyle(.orange)
+                                .clipShape(RoundedRectangle(cornerRadius: 3))
+                        }
+
+                        if let emptyReason = item.emptyReason, !emptyReason.isEmpty {
+                            Text(emptyReason)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("\(item.fileCount)f")
                                 .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.red)
+                                .foregroundStyle(.secondary)
+
+                            if item.added > 0 {
+                                Text("+\(item.added)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.green)
+                            }
+                            if item.deleted > 0 {
+                                Text("-\(item.deleted)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.red)
+                            }
                         }
 
                         Spacer(minLength: 2)
@@ -423,19 +580,22 @@ struct ReviewNavigatorView: View {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 14))
                 .foregroundStyle(.green)
-                .frame(width: 22, height: 22)
+                .frame(width: 24, height: 22)
         } else if shouldShowDecision && item.decision == .no {
             Image(systemName: "xmark.circle.fill")
                 .font(.system(size: 14))
                 .foregroundStyle(.red)
-                .frame(width: 22, height: 22)
+                .frame(width: 24, height: 22)
         } else {
-            Text("\(item.index + 1)")
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
+            Text(item.displayIndexLabel)
+                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                 .foregroundStyle(item.isSelected ? accentColor : .secondary)
-                .frame(width: 22, height: 22)
+                .minimumScaleFactor(0.75)
+                .lineLimit(1)
+                .frame(minWidth: 24, minHeight: 22)
+                .padding(.horizontal, 2)
                 .background(cardBackground)
-                .clipShape(Circle())
+                .clipShape(Capsule())
         }
     }
 
@@ -496,6 +656,12 @@ struct ReviewNavigatorView: View {
     private func fileRow(_ file: NavigatorFileItem) -> some View {
         let isCollapsed = localCollapsedIndices.contains(file.fileIndex)
         let parts = splitPath(file.path)
+        let secondaryLine: String = {
+            if let subtitle = file.subtitle, !subtitle.isEmpty {
+                return parts.dir.isEmpty ? subtitle : "\(parts.dir) • \(subtitle)"
+            }
+            return parts.dir
+        }()
 
         return HStack(spacing: 6) {
             Button {
@@ -516,12 +682,12 @@ struct ReviewNavigatorView: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        if !parts.dir.isEmpty {
-                            Text(parts.dir)
+                        if !secondaryLine.isEmpty {
+                            Text(secondaryLine)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
-                                .truncationMode(.head)
+                                .truncationMode(.tail)
                         }
                     }
 
@@ -593,6 +759,7 @@ struct ReviewNavigatorView: View {
         case "added", "add": return "A"
         case "deleted", "del": return "D"
         case "renamed", "rename": return "R"
+        case "meta": return "§"
         default: return "M"
         }
     }
@@ -602,6 +769,7 @@ struct ReviewNavigatorView: View {
         case "added", "add": return .green
         case "deleted", "del": return .red
         case "renamed", "rename": return .orange
+        case "meta": return .purple
         default: return accentColor
         }
     }

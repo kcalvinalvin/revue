@@ -2488,6 +2488,344 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertNotEqual(repLarge.rows[delPick.primary.rowIndex].kind, repLarge.rows[addPick.primary.rowIndex].kind)
     }
 
+    func testCompareSessionNavigationStateAndPresentation() throws {
+        // 1. Presentation helpers translate snake_case relations/statuses cleanly.
+        XCTAssertEqual(
+            ComparePresentation.relationLabel(relation: "same_base_rework", baseMovedCommits: 0, netDiffMethod: "direct"),
+            "Reworked on same base"
+        )
+        XCTAssertEqual(
+            ComparePresentation.relationLabel(relation: "rebased_rework", baseMovedCommits: 12, netDiffMethod: "merge_tree"),
+            "Rebased (+12 upstream stripped)"
+        )
+        XCTAssertEqual(
+            ComparePresentation.relationLabel(relation: "rebased_rework", baseMovedCommits: 4, netDiffMethod: "conflict_fallback"),
+            "Rebased (+4 upstream, conflict fallback)"
+        )
+        XCTAssertEqual(
+            ComparePresentation.relationLabel(relation: "rebased_rework", baseMovedCommits: 4, netDiffMethod: "direct", directOnly: true),
+            "Rebased (+4 upstream, raw diff)"
+        )
+        XCTAssertEqual(ComparePresentation.statusLabel("message_only"), "Msg Only")
+        XCTAssertEqual(ComparePresentation.statusLabel("reworked"), "Reworked")
+        XCTAssertEqual(
+            ComparePresentation.targetLabel(againstRef: "origin/feat-foo", againstSha: "abcdef1234567890", againstShortSha: "abcdef12", includeSha: false),
+            "origin/feat-foo"
+        )
+        XCTAssertEqual(
+            ComparePresentation.targetLabel(againstRef: "origin/feat-foo", againstSha: "abcdef1234567890", againstShortSha: "abcdef12", includeSha: true),
+            "origin/feat-foo (abcdef12)"
+        )
+        XCTAssertEqual(
+            ComparePresentation.targetLabel(againstRef: "abcdef1234567890", againstSha: "abcdef1234567890", againstShortSha: "abcdef12", includeSha: true),
+            "abcdef12"
+        )
+        // 2026-12-08T12:00:00Z == 1796731200 seconds since 1970-01-01T00:00:00Z
+        let now = Date(timeIntervalSince1970: 1_796_731_200)
+        XCTAssertEqual(ComparePresentation.relativeTimestamp("2026-12-08T11:55:00Z", now: now), "5m ago")
+        XCTAssertEqual(ComparePresentation.relativeTimestamp("2026-12-08T18:00:00+09:00", now: now), "3h ago")
+        XCTAssertEqual(ComparePresentation.relativeTimestamp("2026-12-05T12:00:00Z", now: now), "3d ago")
+        XCTAssertEqual(ComparePresentation.relativeTimestamp("2026-11-10T12:00:00Z", now: now), "Nov 10")
+
+        // 2. CompareSessionState preserves mode, selected commit, showUnchanged, full-commit toggle, and scroll offsets.
+        let dummyFile = DiffFile(
+            path: "a.go",
+            oldPath: nil,
+            change: "modified",
+            language: "go",
+            notes: nil,
+            added: 2,
+            deleted: 1,
+            hunks: [DiffHunk(oldStart: 1, oldCount: 1, newStart: 1, newCount: 2, section: nil, lines: [
+                DiffLine(kind: "add", oldNo: nil, newNo: 1, text: "x := 1", spans: nil),
+            ])]
+        )
+        let makeCommit: (String, String, [DiffFile]) -> Commit = { sha, subj, files in
+            Commit(sha: sha, shortSha: String(sha.prefix(8)), subject: subj, body: "", author: "dev", authoredAt: "2026-12-08", files: files)
+        }
+        let unchangedEntry = CompareEntry(
+            status: "unchanged",
+            oldIndex: 1,
+            newIndex: 1,
+            oldSha: "11111111aaaa",
+            oldShortSha: "11111111",
+            oldSubject: "Keep setup",
+            interdiffMode: "none",
+            decidable: true,
+            commit: makeCommit("11111111bbbb", "Keep setup", [])
+        )
+        let reworkedEntry = CompareEntry(
+            status: "reworked",
+            oldIndex: 2,
+            newIndex: 2,
+            oldSha: "22222222aaaa",
+            oldShortSha: "22222222",
+            oldSubject: "Fix check",
+            interdiffMode: "merge_tree",
+            decidable: true,
+            commit: makeCommit("22222222bbbb", "Fix check", [dummyFile])
+        )
+        let newEntry = CompareEntry(
+            status: "new",
+            oldIndex: nil,
+            newIndex: 3,
+            interdiffMode: "full_commit",
+            decidable: true,
+            commit: makeCommit("33333333bbbb", "Add test", [dummyFile])
+        )
+        let conflictEntry = CompareEntry(
+            status: "reworked",
+            oldIndex: 4,
+            newIndex: 4,
+            oldSha: "44444444aaaa",
+            oldShortSha: "44444444",
+            interdiffMode: "conflict_fallback",
+            decidable: true,
+            commit: makeCommit("44444444bbbb", "Conflict commit", [dummyFile])
+        )
+        let droppedEntry = CompareEntry(
+            status: "dropped",
+            oldIndex: 5,
+            newIndex: nil,
+            oldSha: "55555555aaaa",
+            oldShortSha: "55555555",
+            interdiffMode: "dropped_diff",
+            decidable: false,
+            commit: makeCommit("55555555aaaa", "Old debug", [dummyFile])
+        )
+
+        let resp = ReviewCompareResponse(
+            reviewId: "rev-1",
+            repoName: "btcd",
+            branch: "feat",
+            againstRef: "origin/feat",
+            againstSha: "aaaa00001111",
+            againstShortSha: "aaaa0000",
+            againstSubject: "Old tip",
+            headSha: "bbbb00002222",
+            headShortSha: "bbbb0000",
+            oldBaseSha: "00001111",
+            newBaseSha: "00002222",
+            relation: "rebased_rework",
+            baseMovedCommits: 5,
+            netDiffMethod: "merge_tree",
+            netDiff: makeCommit("bbbb00002222", "Diff vs origin/feat", [dummyFile]),
+            entries: [unchangedEntry, reworkedEntry, newEntry, conflictEntry, droppedEntry],
+            rangeDiffText: "1: 22222222 ! 2: 22222222 Fix check\n    ## a.go ##\n    @@ -1 +1 @@\n    +x := 1\n",
+            summary: CompareSummary(unchanged: 1, messageOnly: 0, reworked: 2, new: 1, dropped: 1, netFiles: 1, netAdded: 2, netDeleted: 1)
+        )
+
+        let branchSHAs: Set<String> = ["11111111bbbb", "22222222bbbb", "33333333bbbb", "44444444bbbb"]
+        let hasBranch: (String) -> Bool = { branchSHAs.contains($0) }
+
+        var session = CompareSessionState(
+            response: resp,
+            directOnly: false,
+            priorBranchCommitIndex: 1,
+            priorBranchScrollY: 245.0
+        )
+        XCTAssertEqual(session.mode, .netDiff)
+        XCTAssertEqual(session.availableModes, [.netDiff, .perCommit, .rangeDiff])
+        XCTAssertTrue(session.canFilterUnchanged)
+        XCTAssertEqual(session.visibleEntries.count, 4) // unchanged hidden initially
+
+        // Switch from Net (scroll 180) -> Commits -> step to commit #2 (newEntry) -> back to Net -> back to Commits.
+        XCTAssertEqual(session.switchMode(to: .perCommit, preservingScrollY: 180.0, hasBranchCommit: hasBranch), 0.0)
+        XCTAssertEqual(session.currentEntry?.commit.sha, "22222222bbbb")
+        XCTAssertEqual(session.stepEntry(delta: 1, preservingScrollY: 95.0, hasBranchCommit: hasBranch), 0.0)
+        XCTAssertEqual(session.currentEntry?.commit.sha, "33333333bbbb")
+
+        // Bouncing to Net restores Net's 180pt scroll and does NOT reset entryIndex!
+        XCTAssertEqual(session.switchMode(to: .netDiff, preservingScrollY: 310.0, hasBranchCommit: hasBranch), 180.0)
+        // Toggling showUnchanged while in Net NEVER changes mode and preserves selected commit identity!
+        session.setShowUnchanged(true)
+        XCTAssertEqual(session.mode, .netDiff)
+        XCTAssertEqual(session.visibleEntries.count, 5)
+        XCTAssertEqual(session.currentEntry?.commit.sha, "33333333bbbb")
+
+        // Switching back to Commits restores newEntry and its 310pt scroll!
+        XCTAssertEqual(session.switchMode(to: .perCommit, preservingScrollY: 180.0, hasBranchCommit: hasBranch), 310.0)
+        XCTAssertEqual(session.currentEntry?.commit.sha, "33333333bbbb")
+        XCTAssertTrue(session.showUnchanged)
+
+        // Full Commit toggle rules:
+        XCTAssertTrue(session.canToggleFullCommit(for: reworkedEntry, hasBranchCommit: true))
+        XCTAssertTrue(session.canToggleFullCommit(for: unchangedEntry, hasBranchCommit: true))
+        XCTAssertFalse(session.canToggleFullCommit(for: newEntry, hasBranchCommit: true))
+        XCTAssertFalse(session.canToggleFullCommit(for: conflictEntry, hasBranchCommit: true))
+        XCTAssertFalse(session.canToggleFullCommit(for: droppedEntry, hasBranchCommit: false))
+
+        // Select reworkedEntry, toggle Full Commit on & off preserving scroll offsets separately.
+        _ = session.selectEntry(at: 1, preservingScrollY: 310.0, hasBranchCommit: hasBranch)
+        XCTAssertEqual(session.currentEntry?.commit.sha, "22222222bbbb")
+        XCTAssertEqual(session.setFullCommitView(true, for: reworkedEntry, preservingScrollY: 120.0, hasBranchCommit: hasBranch), 0.0)
+        XCTAssertTrue(session.isShowingFullCommit(for: reworkedEntry, hasBranchCommit: true))
+        XCTAssertEqual(session.setFullCommitView(false, for: reworkedEntry, preservingScrollY: 420.0, hasBranchCommit: hasBranch), 120.0)
+        XCTAssertFalse(session.isShowingFullCommit(for: reworkedEntry, hasBranchCommit: true))
+
+        // Exit restore: in .perCommit on a live commit lands on that commit; in .netDiff returns to prior commit + scroll.
+        let branchOrder = ["11111111bbbb", "22222222bbbb", "33333333bbbb", "44444444bbbb"]
+        let exitFromCommit = session.exitRestoreTarget { branchOrder.firstIndex(of: $0) }
+        XCTAssertEqual(exitFromCommit.commitIndex, 1)
+        XCTAssertEqual(exitFromCommit.scrollY, 245.0, accuracy: 0.01)
+
+        _ = session.selectEntry(at: 2, preservingScrollY: 0, hasBranchCommit: hasBranch)
+        let exitFromOtherCommit = session.exitRestoreTarget { branchOrder.firstIndex(of: $0) }
+        XCTAssertEqual(exitFromOtherCommit.commitIndex, 2)
+        XCTAssertEqual(exitFromOtherCommit.scrollY, 0.0, accuracy: 0.01)
+
+        _ = session.switchMode(to: .netDiff, preservingScrollY: 0, hasBranchCommit: hasBranch)
+        let exitFromNet = session.exitRestoreTarget { branchOrder.firstIndex(of: $0) }
+        XCTAssertEqual(exitFromNet.commitIndex, 1)
+        XCTAssertEqual(exitFromNet.scrollY, 245.0, accuracy: 0.01)
+
+        // 3. Edge cases: all-unchanged hides unchanged filter; empty netDiff with changed commits starts in .perCommit; empty entries omits .perCommit.
+        let allUnchangedResp = ReviewCompareResponse(
+            reviewId: "rev-2",
+            repoName: "btcd",
+            branch: "feat",
+            againstRef: "HEAD",
+            againstSha: "aaaa",
+            againstShortSha: "aaaa",
+            againstSubject: "Same",
+            headSha: "aaaa",
+            headShortSha: "aaaa",
+            oldBaseSha: "0000",
+            newBaseSha: "0000",
+            relation: "identical",
+            baseMovedCommits: 0,
+            netDiffMethod: "identical",
+            netDiff: makeCommit("aaaa", "Identical", []),
+            entries: [unchangedEntry],
+            rangeDiffText: nil,
+            summary: CompareSummary(unchanged: 1, messageOnly: 0, reworked: 0, new: 0, dropped: 0, netFiles: 0, netAdded: 0, netDeleted: 0)
+        )
+        let allUnchangedSession = CompareSessionState(response: allUnchangedResp)
+        XCTAssertFalse(allUnchangedSession.canFilterUnchanged)
+        XCTAssertEqual(allUnchangedSession.visibleEntries.count, 1)
+        XCTAssertEqual(allUnchangedSession.availableModes, [.netDiff, .perCommit])
+
+        let noEntriesResp = ReviewCompareResponse(
+            reviewId: "rev-3",
+            repoName: "btcd",
+            branch: "feat",
+            againstRef: "other",
+            againstSha: "cccc",
+            againstShortSha: "cccc",
+            againstSubject: "Other",
+            headSha: "dddd",
+            headShortSha: "dddd",
+            oldBaseSha: "",
+            newBaseSha: "",
+            relation: "unrelated",
+            baseMovedCommits: 0,
+            netDiffMethod: "direct",
+            netDiff: makeCommit("dddd", "Diff vs other", [dummyFile]),
+            entries: [],
+            rangeDiffText: nil,
+            summary: CompareSummary(unchanged: 0, messageOnly: 0, reworked: 0, new: 0, dropped: 0, netFiles: 1, netAdded: 2, netDeleted: 1)
+        )
+        let noEntriesSession = CompareSessionState(response: noEntriesResp)
+        XCTAssertEqual(noEntriesSession.availableModes, [.netDiff])
+
+        let emptyNetWithMsgOnly = ReviewCompareResponse(
+            reviewId: "rev-4",
+            repoName: "btcd",
+            branch: "feat",
+            againstRef: "origin/feat",
+            againstSha: "eeee",
+            againstShortSha: "eeee",
+            againstSubject: "Old",
+            headSha: "ffff",
+            headShortSha: "ffff",
+            oldBaseSha: "0000",
+            newBaseSha: "0000",
+            relation: "same_base_rework",
+            baseMovedCommits: 0,
+            netDiffMethod: "direct",
+            netDiff: makeCommit("ffff", "Diff vs origin/feat", []),
+            entries: [reworkedEntry],
+            rangeDiffText: nil,
+            summary: CompareSummary(unchanged: 0, messageOnly: 0, reworked: 1, new: 0, dropped: 0, netFiles: 0, netAdded: 0, netDeleted: 0)
+        )
+        XCTAssertEqual(CompareSessionState.defaultInitialMode(for: emptyNetWithMsgOnly), .perCommit)
+    }
+
+    func testRangeDiffPairAndFileSectionNavigation() throws {
+        let rangeText = """
+        1:  11111111 = 1:  11111111 Keep baseline unchanged
+        2:  22222222 ! 2:  33333333 Fix header timestamp check
+            ## Commit message ##
+            @@
+            -    Old explanation
+            +    Clearer explanation
+            ## blockchain/validate.go ##
+            @@ -10,2 +10,3 @@
+             func checkHeader() {
+            -    return false
+            +    return true
+            +    // validated
+        -:  -------- > 3:  44444444 Add regression unit test
+            ## blockchain/validate_test.go (new) ##
+            @@ -0,0 +1,2 @@
+            +func TestHeader() {}
+        """
+
+        let metrics = GridMetrics(codeWidthPt: 640, fontSizePt: 15, tabWidth: 4)
+        let map = DisplayMap.buildRangeDiff(
+            title: "git range-diff vs origin/feat",
+            subtitle: "origin/feat -> 44444444",
+            text: rangeText,
+            metrics: metrics,
+            cacheKey: "compare:range:old:new"
+        )
+
+        XCTAssertEqual(map.rangeDiffPairs.count, 3)
+        XCTAssertEqual(map.rangeDiffPairs[0].marker, "=")
+        XCTAssertEqual(map.rangeDiffPairs[0].subject, "Keep baseline unchanged")
+        XCTAssertEqual(map.rangeDiffPairs[0].fileIndices, [])
+
+        XCTAssertEqual(map.rangeDiffPairs[1].marker, "!")
+        XCTAssertEqual(map.rangeDiffPairs[1].subject, "Fix header timestamp check")
+        XCTAssertEqual(map.rangeDiffPairs[1].fileIndices, [0, 1])
+
+        XCTAssertEqual(map.rangeDiffPairs[2].marker, ">")
+        XCTAssertEqual(map.rangeDiffPairs[2].subject, "Add regression unit test")
+        XCTAssertEqual(map.rangeDiffPairs[2].fileIndices, [2])
+
+        XCTAssertEqual(map.rangeDiffFileMeta.count, 3)
+        XCTAssertEqual(map.rangeDiffFileMeta[0].displayPath, "Commit message")
+        XCTAssertEqual(map.rangeDiffFileMeta[0].change, "meta")
+        XCTAssertEqual(map.rangeDiffFileMeta[0].pairIndex, 1)
+        XCTAssertEqual(map.rangeDiffFileMeta[0].addedLines, 1)
+        XCTAssertEqual(map.rangeDiffFileMeta[0].deletedLines, 1)
+
+        XCTAssertEqual(map.rangeDiffFileMeta[1].displayPath, "blockchain/validate.go")
+        XCTAssertEqual(map.rangeDiffFileMeta[1].change, "modified")
+        XCTAssertEqual(map.rangeDiffFileMeta[1].addedLines, 2)
+        XCTAssertEqual(map.rangeDiffFileMeta[1].deletedLines, 1)
+
+        XCTAssertEqual(map.rangeDiffFileMeta[2].displayPath, "blockchain/validate_test.go")
+        XCTAssertEqual(map.rangeDiffFileMeta[2].change, "added")
+        XCTAssertEqual(map.rangeDiffFileMeta[2].pairIndex, 2)
+        XCTAssertEqual(map.rangeDiffFileMeta[2].addedLines, 1)
+        XCTAssertEqual(map.rangeDiffFileMeta[2].deletedLines, 0)
+
+        // Pair position & file position binary search across scroll offsets.
+        XCTAssertEqual(map.activeRangeDiffPairPosition(atY: 0), 0)
+        let pair1Top = try XCTUnwrap(map.rangeDiffPairTopY(forPairIndex: 1))
+        let pair2Top = try XCTUnwrap(map.rangeDiffPairTopY(forPairIndex: 2))
+        XCTAssertGreaterThan(pair2Top, pair1Top)
+        XCTAssertEqual(map.activeRangeDiffPairPosition(atY: pair1Top), 1)
+        XCTAssertEqual(map.activeRangeDiffPairPosition(atY: pair2Top), 2)
+
+        XCTAssertEqual(map.activeFileSectionPosition(atY: 0), 0)
+        let file1Top = try XCTUnwrap(map.fileHeaderTopY(forFileIndex: 1))
+        let file2Top = try XCTUnwrap(map.fileHeaderTopY(forFileIndex: 2))
+        XCTAssertEqual(map.activeFileSectionPosition(atY: file1Top), 1)
+        XCTAssertEqual(map.activeFileSectionPosition(atY: file2Top), 2)
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -2519,5 +2857,7 @@ final class RevueCoreTests: XCTestCase {
         ("testCommitMessageTapSelectionAnchorIdentifiersMarkersAndWrapping", testCommitMessageTapSelectionAnchorIdentifiersMarkersAndWrapping),
         ("testAgentQuestionModelsDecodeAnchorsAndRowMarkers", testAgentQuestionModelsDecodeAnchorsAndRowMarkers),
         ("testPeekTypographyScalingAndPaneReanchorAcrossFontSizes", testPeekTypographyScalingAndPaneReanchorAcrossFontSizes),
+        ("testCompareSessionNavigationStateAndPresentation", testCompareSessionNavigationStateAndPresentation),
+        ("testRangeDiffPairAndFileSectionNavigation", testRangeDiffPairAndFileSectionNavigation),
     ]
 }
