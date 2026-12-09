@@ -156,9 +156,19 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
     public let compareSha: String?
     public let runningEdits: Int
     public let runningQuestions: Int
+    public let queuedEdits: Int
+    public let queuedQuestions: Int
 
     public var hasRunningAgents: Bool {
         runningEdits > 0 || runningQuestions > 0
+    }
+
+    public var hasQueuedAgents: Bool {
+        queuedEdits > 0 || queuedQuestions > 0
+    }
+
+    public var hasActiveOrQueuedAgents: Bool {
+        hasRunningAgents || hasQueuedAgents
     }
 
     public init(
@@ -178,7 +188,9 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
         compareRef: String? = nil,
         compareSha: String? = nil,
         runningEdits: Int = 0,
-        runningQuestions: Int = 0
+        runningQuestions: Int = 0,
+        queuedEdits: Int = 0,
+        queuedQuestions: Int = 0
     ) {
         self.id = id
         self.repoName = repoName
@@ -197,6 +209,8 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
         self.compareSha = compareSha
         self.runningEdits = runningEdits
         self.runningQuestions = runningQuestions
+        self.queuedEdits = queuedEdits
+        self.queuedQuestions = queuedQuestions
     }
 
     public init(from decoder: Decoder) throws {
@@ -218,6 +232,8 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
         self.compareSha = try c.decodeIfPresent(String.self, forKey: .compareSha)
         self.runningEdits = try c.decodeIfPresent(Int.self, forKey: .runningEdits) ?? 0
         self.runningQuestions = try c.decodeIfPresent(Int.self, forKey: .runningQuestions) ?? 0
+        self.queuedEdits = try c.decodeIfPresent(Int.self, forKey: .queuedEdits) ?? 0
+        self.queuedQuestions = try c.decodeIfPresent(Int.self, forKey: .queuedQuestions) ?? 0
     }
 }
 

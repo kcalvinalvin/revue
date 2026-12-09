@@ -106,7 +106,7 @@ public struct LineComment: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var isActive: Bool {
-        status == "open" || status == "running" || status == "failed"
+        status == "open" || status == "queued" || status == "running" || status == "failed"
     }
 
     public var isCommitMessage: Bool {
@@ -125,6 +125,16 @@ public struct LineComment: Codable, Equatable, Identifiable, Sendable {
             return "Whole Commit"
         }
         return "\(filePath):\(line)"
+    }
+
+    public var compactLocation: CompactLocation {
+        AgentQueueHelper.compactLocation(
+            filePath: filePath,
+            line: line,
+            isCommitMessage: isCommitMessage,
+            isCommitLevel: isCommitLevel,
+            commitShortSha: ""
+        )
     }
 
     /// Returns whether this comment is anchored to the same line and diff side as `anchor`.
@@ -173,6 +183,7 @@ public struct AgentEditJob: Codable, Equatable, Identifiable, Sendable {
     public let targetSha: String
     public let targetShortSha: String
     public let targetSubject: String
+    public let targetCommitKey: String?
     public let oldHeadSha: String
     public let newCommitSha: String?
     public let newShortSha: String?
@@ -189,12 +200,31 @@ public struct AgentEditJob: Codable, Equatable, Identifiable, Sendable {
     public let diffStat: String?
     public let error: String?
     public let revertible: Bool
+    public let queueOrder: Int
+    public let queuePosition: Int
+    public let threadOrder: Int
     public let createdAt: String
     public let updatedAt: String
     public let completedAt: String?
 
     public var isRunning: Bool {
         status == "queued" || status == "running"
+    }
+
+    public var isQueued: Bool {
+        status == "queued"
+    }
+
+    public var isActivelyRunning: Bool {
+        status == "running"
+    }
+
+    public var primaryInstruction: String {
+        comments.first?.body ?? ""
+    }
+
+    public var canEditInQueue: Bool {
+        isQueued && comments.count == 1
     }
 
     public var latestProgressLine: String {
@@ -217,6 +247,7 @@ public struct AgentEditJob: Codable, Equatable, Identifiable, Sendable {
         targetSha: String,
         targetShortSha: String,
         targetSubject: String,
+        targetCommitKey: String? = nil,
         oldHeadSha: String,
         newCommitSha: String? = nil,
         newShortSha: String? = nil,
@@ -233,6 +264,9 @@ public struct AgentEditJob: Codable, Equatable, Identifiable, Sendable {
         diffStat: String? = nil,
         error: String? = nil,
         revertible: Bool = false,
+        queueOrder: Int = 0,
+        queuePosition: Int = 0,
+        threadOrder: Int = 0,
         createdAt: String,
         updatedAt: String,
         completedAt: String? = nil
@@ -246,6 +280,7 @@ public struct AgentEditJob: Codable, Equatable, Identifiable, Sendable {
         self.targetSha = targetSha
         self.targetShortSha = targetShortSha
         self.targetSubject = targetSubject
+        self.targetCommitKey = targetCommitKey
         self.oldHeadSha = oldHeadSha
         self.newCommitSha = newCommitSha
         self.newShortSha = newShortSha
@@ -262,6 +297,9 @@ public struct AgentEditJob: Codable, Equatable, Identifiable, Sendable {
         self.diffStat = diffStat
         self.error = error
         self.revertible = revertible
+        self.queueOrder = queueOrder
+        self.queuePosition = queuePosition
+        self.threadOrder = threadOrder
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.completedAt = completedAt
@@ -278,6 +316,7 @@ public struct AgentEditJob: Codable, Equatable, Identifiable, Sendable {
         self.targetSha = try c.decode(String.self, forKey: .targetSha)
         self.targetShortSha = try c.decodeIfPresent(String.self, forKey: .targetShortSha) ?? String(self.targetSha.prefix(10))
         self.targetSubject = try c.decodeIfPresent(String.self, forKey: .targetSubject) ?? ""
+        self.targetCommitKey = try c.decodeIfPresent(String.self, forKey: .targetCommitKey)
         self.oldHeadSha = try c.decodeIfPresent(String.self, forKey: .oldHeadSha) ?? ""
         self.newCommitSha = try c.decodeIfPresent(String.self, forKey: .newCommitSha)
         self.newShortSha = try c.decodeIfPresent(String.self, forKey: .newShortSha)
@@ -294,6 +333,9 @@ public struct AgentEditJob: Codable, Equatable, Identifiable, Sendable {
         self.diffStat = try c.decodeIfPresent(String.self, forKey: .diffStat)
         self.error = try c.decodeIfPresent(String.self, forKey: .error)
         self.revertible = try c.decodeIfPresent(Bool.self, forKey: .revertible) ?? false
+        self.queueOrder = try c.decodeIfPresent(Int.self, forKey: .queueOrder) ?? 0
+        self.queuePosition = try c.decodeIfPresent(Int.self, forKey: .queuePosition) ?? 0
+        self.threadOrder = try c.decodeIfPresent(Int.self, forKey: .threadOrder) ?? 0
         self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
         self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
         self.completedAt = try c.decodeIfPresent(String.self, forKey: .completedAt)
@@ -321,15 +363,24 @@ public struct AgentQuestionTurn: Codable, Equatable, Identifiable, Sendable {
     public let answer: String?
     public let backend: String
     public let model: String?
-    public let status: String // running, succeeded, failed, cancelled
+    public let status: String // queued, running, succeeded, failed, cancelled
     public let stage: String?
     public let progress: [String]
     public let error: String?
+    public let threadOrder: Int
     public let createdAt: String
     public let completedAt: String?
 
     public var isRunning: Bool {
         status == "running" || status == "queued"
+    }
+
+    public var isQueued: Bool {
+        status == "queued"
+    }
+
+    public var isActivelyRunning: Bool {
+        status == "running"
     }
 
     public var latestProgressLine: String {
@@ -352,6 +403,7 @@ public struct AgentQuestionTurn: Codable, Equatable, Identifiable, Sendable {
         stage: String? = nil,
         progress: [String] = [],
         error: String? = nil,
+        threadOrder: Int = 0,
         createdAt: String,
         completedAt: String? = nil
     ) {
@@ -364,6 +416,7 @@ public struct AgentQuestionTurn: Codable, Equatable, Identifiable, Sendable {
         self.stage = stage
         self.progress = progress
         self.error = error
+        self.threadOrder = threadOrder
         self.createdAt = createdAt
         self.completedAt = completedAt
     }
@@ -379,6 +432,7 @@ public struct AgentQuestionTurn: Codable, Equatable, Identifiable, Sendable {
         self.stage = try c.decodeIfPresent(String.self, forKey: .stage)
         self.progress = try c.decodeIfPresent([String].self, forKey: .progress) ?? []
         self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.threadOrder = try c.decodeIfPresent(Int.self, forKey: .threadOrder) ?? 0
         self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
         self.completedAt = try c.decodeIfPresent(String.self, forKey: .completedAt)
     }
@@ -417,7 +471,32 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
     public let completedAt: String?
 
     public var isRunning: Bool {
-        status == "running" || status == "queued"
+        status == "running" || status == "queued" || turns.contains(where: \.isRunning)
+    }
+
+    public var isQueued: Bool {
+        status == "queued"
+    }
+
+    public var isActivelyRunning: Bool {
+        status == "running" || turns.contains(where: \.isActivelyRunning)
+    }
+
+    public var queuedTurns: [AgentQuestionTurn] {
+        turns
+            .enumerated()
+            .filter { $0.element.isQueued }
+            .sorted { lhs, rhs in
+                let lo = lhs.element.threadOrder > 0 ? lhs.element.threadOrder : (lhs.offset + 1)
+                let ro = rhs.element.threadOrder > 0 ? rhs.element.threadOrder : (rhs.offset + 1)
+                if lo != ro { return lo < ro }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+    }
+
+    public var queuedTurnCount: Int {
+        queuedTurns.count
     }
 
     public var isCommitMessage: Bool {
@@ -441,6 +520,16 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
         return filePath
     }
 
+    public var compactLocation: CompactLocation {
+        AgentQueueHelper.compactLocation(
+            filePath: filePath,
+            line: line,
+            isCommitMessage: isCommitMessage,
+            isCommitLevel: isCommitLevel,
+            commitShortSha: targetShortSha
+        )
+    }
+
     /// Returns whether this Q&A thread is anchored to the same commit, commit-message line, or code line + side as `anchor`.
     public func matches(anchor: LineCommentAnchor) -> Bool {
         if anchor.isCommitLevel {
@@ -461,6 +550,9 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var latestProgressLine: String {
+        if isQueued, let nextTurnLine = queuedTurns.first?.latestProgressLine, !nextTurnLine.isEmpty {
+            return nextTurnLine
+        }
         if let last = progress.last, !last.isEmpty {
             return last
         }
@@ -475,6 +567,22 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
             return last
         }
         return question
+    }
+
+    /// Returns the most relevant question prompt to display on summary cards:
+    /// the actively running turn first, then the next queued turn in execution order,
+    /// then the latest non-queued turn, falling back to `latestQuestionText`.
+    public var activeOrLatestQuestionText: String {
+        if let active = turns.last(where: { $0.isActivelyRunning && !$0.question.isEmpty }) {
+            return active.question
+        }
+        if isQueued, let nextQueued = queuedTurns.first, !nextQueued.question.isEmpty {
+            return nextQueued.question
+        }
+        if let lastCompleted = turns.last(where: { !$0.isQueued && !$0.question.isEmpty }) {
+            return lastCompleted.question
+        }
+        return latestQuestionText
     }
 
     public var latestAnswerText: String? {
@@ -605,6 +713,91 @@ public struct AgentQuestionsResponse: Codable, Equatable, Sendable {
     }
 }
 
+public struct ReorderQuestionQueueResponse: Codable, Equatable, Sendable {
+    public let question: AgentQuestion
+    public let jobs: [AgentEditJob]
+
+    public init(question: AgentQuestion, jobs: [AgentEditJob]) {
+        self.question = question
+        self.jobs = jobs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.question = try c.decode(AgentQuestion.self, forKey: .question)
+        self.jobs = try c.decodeIfPresent([AgentEditJob].self, forKey: .jobs) ?? []
+    }
+}
+
+/// One queued Ask turn or queued Fix edit waiting inside a Q&A thread's T3-style queue tray.
+public enum QueuedThreadItem: Equatable, Identifiable, Sendable {
+    case turn(AgentQuestionTurn)
+    case edit(AgentEditJob)
+
+    public var id: String {
+        switch self {
+        case let .turn(t): return "turn:\(t.id)"
+        case let .edit(j): return "edit:\(j.id)"
+        }
+    }
+
+    public var itemKind: String {
+        switch self {
+        case .turn: return "turn"
+        case .edit: return "edit"
+        }
+    }
+
+    public var itemId: String {
+        switch self {
+        case let .turn(t): return t.id
+        case let .edit(j): return j.id
+        }
+    }
+
+    public var backend: String {
+        switch self {
+        case let .turn(t): return t.backend
+        case let .edit(j): return j.backend
+        }
+    }
+
+    public var text: String {
+        switch self {
+        case let .turn(t): return t.question
+        case let .edit(j): return j.primaryInstruction
+        }
+    }
+
+    public var targetShortSha: String? {
+        switch self {
+        case .turn: return nil
+        case let .edit(j): return j.targetShortSha
+        }
+    }
+
+    public var canEdit: Bool {
+        switch self {
+        case .turn: return true
+        case let .edit(j): return j.canEditInQueue
+        }
+    }
+
+    public var threadOrder: Int {
+        switch self {
+        case let .turn(t): return t.threadOrder
+        case let .edit(j): return j.threadOrder
+        }
+    }
+
+    public var createdAt: String {
+        switch self {
+        case let .turn(t): return t.createdAt
+        case let .edit(j): return j.createdAt
+        }
+    }
+}
+
 /// One chronological entry rendered inside a Q&A thread that may escalate into write-and-fix edits.
 public enum QuestionThreadTimelineItem: Equatable, Identifiable, Sendable {
     case turn(index: Int, turn: AgentQuestionTurn)
@@ -621,6 +814,13 @@ public enum QuestionThreadTimelineItem: Equatable, Identifiable, Sendable {
         switch self {
         case let .turn(_, turn): return turn.createdAt
         case let .edit(_, job): return job.createdAt
+        }
+    }
+
+    public var threadOrder: Int {
+        switch self {
+        case let .turn(_, turn): return turn.threadOrder
+        case let .edit(_, job): return job.threadOrder
         }
     }
 }
@@ -682,6 +882,11 @@ public enum QuestionThreadTimeline {
         }
 
         entries.sort { lhs, rhs in
+            let lOrd = lhs.item.threadOrder
+            let rOrd = rhs.item.threadOrder
+            if lOrd > 0 && rOrd > 0 && lOrd != rOrd {
+                return lOrd < rOrd
+            }
             let lEpoch = ReviewSessionContinuity.parseISO8601EpochSec(lhs.item.createdAt)
             let rEpoch = ReviewSessionContinuity.parseISO8601EpochSec(rhs.item.createdAt)
             if let lEpoch, let rEpoch, lEpoch != rEpoch {
@@ -696,6 +901,41 @@ public enum QuestionThreadTimeline {
             return lhs.seq < rhs.seq
         }
         return entries.map(\.item)
+    }
+
+    /// Builds the active + completed chronological chat timeline, excluding queued items shown in the queue tray.
+    public static func buildNonQueued(question: AgentQuestion, allJobs: [AgentEditJob]) -> [QuestionThreadTimelineItem] {
+        build(question: question, allJobs: allJobs).filter { item in
+            switch item {
+            case let .turn(_, turn): return !turn.isQueued
+            case let .edit(_, job): return !job.isQueued
+            }
+        }
+    }
+
+    /// Returns all queued Ask turns and queued linked Fix jobs for `question` in exact execution order.
+    public static func queuedItems(question: AgentQuestion, allJobs: [AgentEditJob]) -> [QueuedThreadItem] {
+        struct Tagged {
+            let item: QueuedThreadItem
+            let order: Int
+            let seq: Int
+        }
+        var out: [Tagged] = []
+        for (idx, t) in question.turns.enumerated() where t.isQueued {
+            let ord = t.threadOrder > 0 ? t.threadOrder : (idx + 1)
+            out.append(Tagged(item: .turn(t), order: ord, seq: idx))
+        }
+        for (idx, j) in linkedJobs(for: question, from: allJobs).enumerated() where j.isQueued {
+            let ord = j.threadOrder > 0 ? j.threadOrder : (1_000_000 + idx)
+            out.append(Tagged(item: .edit(j), order: ord, seq: 1000 + idx))
+        }
+        out.sort { lhs, rhs in
+            if lhs.order != rhs.order {
+                return lhs.order < rhs.order
+            }
+            return compareTimestamps(lhs.item.createdAt, rhs.item.createdAt, fallbackOrder: lhs.seq < rhs.seq)
+        }
+        return out.map(\.item)
     }
 
     /// Resolves the freshest branch HEAD SHA for chained edits launched from the same open chat sheet,
@@ -783,6 +1023,209 @@ public enum QuestionThreadTimeline {
             return lhs < rhs
         }
         return fallbackOrder
+    }
+}
+
+/// Split location label that highlights the filename + line while keeping the directory prefix secondary.
+public struct CompactLocation: Equatable, Sendable {
+    public let primary: String
+    public let directory: String?
+
+    public init(primary: String, directory: String? = nil) {
+        self.primary = primary
+        self.directory = directory
+    }
+}
+
+/// Pure helpers for ordering, partitioning, and moving queued agent edit jobs and thread queue items.
+public enum AgentQueueHelper {
+    /// Returns queued edit jobs sorted in exact FIFO execution order (position 1, 2, ...).
+    public static func orderedQueuedEdits(from jobs: [AgentEditJob]) -> [AgentEditJob] {
+        jobs.filter(\.isQueued).sorted { lhs, rhs in
+            let lp = lhs.queuePosition > 0 ? lhs.queuePosition : Int.max
+            let rp = rhs.queuePosition > 0 ? rhs.queuePosition : Int.max
+            if lp != rp { return lp < rp }
+            let lo = lhs.queueOrder > 0 ? lhs.queueOrder : Int.max
+            let ro = rhs.queueOrder > 0 ? rhs.queueOrder : Int.max
+            if lo != ro { return lo < ro }
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+            return lhs.id < rhs.id
+        }
+    }
+
+    /// Returns actively running edit jobs (currently executing on the server).
+    public static func activeRunningEdits(from jobs: [AgentEditJob]) -> [AgentEditJob] {
+        jobs.filter(\.isActivelyRunning)
+    }
+
+    /// Returns completed, failed, cancelled, or reverted edit jobs (neither queued nor actively running).
+    public static func historyEdits(from jobs: [AgentEditJob]) -> [AgentEditJob] {
+        jobs.filter { !$0.isQueued && !$0.isActivelyRunning }
+    }
+
+    /// Returns running and completed/failed/cancelled/reverted edit jobs (excluding queued items).
+    public static func nonQueuedEdits(from jobs: [AgentEditJob]) -> [AgentEditJob] {
+        jobs.filter { !$0.isQueued }
+    }
+
+    /// Splits a comment or question anchor into a prominent primary label (basename:line or commit anchor)
+    /// and an optional muted parent directory prefix so adjacent cards in the same directory stay easy to tell apart.
+    public static func compactLocation(
+        filePath: String,
+        line: Int,
+        isCommitMessage: Bool,
+        isCommitLevel: Bool,
+        commitShortSha: String
+    ) -> CompactLocation {
+        if isCommitMessage {
+            return CompactLocation(primary: line <= 1 ? "Commit Subject" : "Commit Message:\(line)")
+        }
+        if isCommitLevel {
+            let sha = commitShortSha.trimmingCharacters(in: .whitespacesAndNewlines)
+            return CompactLocation(primary: sha.isEmpty ? "Whole Commit" : "Commit \(sha)")
+        }
+        var cleaned = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasSuffix("/") {
+            cleaned.removeLast()
+        }
+        guard !cleaned.isEmpty else {
+            return CompactLocation(primary: line > 0 ? "Line \(line)" : "Whole Commit")
+        }
+        let filename: String
+        let directory: String?
+        if let slash = cleaned.lastIndex(of: "/") {
+            let dirPart = String(cleaned[..<slash])
+            let basePart = String(cleaned[cleaned.index(after: slash)...])
+            filename = basePart.isEmpty ? cleaned : basePart
+            directory = dirPart.isEmpty ? nil : dirPart
+        } else {
+            filename = cleaned
+            directory = nil
+        }
+        let primary = line > 0 ? "\(filename):\(line)" : filename
+        return CompactLocation(primary: primary, directory: directory)
+    }
+
+    /// Condenses a multi-line Markdown answer into a clean single-paragraph preview string
+    /// while preserving inline Markdown (bold, inline code, italics) for SwiftUI AttributedString rendering.
+    public static func compactPreviewText(_ raw: String) -> String {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var collected: [String] = []
+        var fallbackCodeLines: [String] = []
+        var inCodeFence = false
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("```") {
+                inCodeFence.toggle()
+                continue
+            }
+            if trimmed.isEmpty {
+                continue
+            }
+            if inCodeFence {
+                if fallbackCodeLines.count < 2 {
+                    fallbackCodeLines.append(trimmed)
+                }
+                continue
+            }
+            // Skip Markdown horizontal rules ("---", "***", "___").
+            let compactRule = trimmed.replacingOccurrences(of: " ", with: "")
+            if compactRule.count >= 3,
+               let firstChar = compactRule.first,
+               (firstChar == "-" || firstChar == "*" || firstChar == "_"),
+               compactRule.allSatisfy({ $0 == firstChar }) {
+                continue
+            }
+
+            var cleaned = trimmed
+            var wasHeading = false
+            // Strip leading Markdown heading markers (e.g. "### Summary" -> "Summary:").
+            if cleaned.hasPrefix("#") {
+                var idx = cleaned.startIndex
+                while idx < cleaned.endIndex && cleaned[idx] == "#" {
+                    idx = cleaned.index(after: idx)
+                }
+                if idx < cleaned.endIndex && cleaned[idx] == " " {
+                    cleaned = String(cleaned[cleaned.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+                    wasHeading = !cleaned.isEmpty
+                }
+            } else if cleaned.hasPrefix("> ") {
+                cleaned = String(cleaned.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            } else if cleaned.hasPrefix("- ") || cleaned.hasPrefix("* ") {
+                cleaned = String(cleaned.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
+
+            if wasHeading,
+               let lastChar = cleaned.last,
+               !":.!?—–".contains(lastChar) {
+                cleaned += ":"
+            }
+
+            if !cleaned.isEmpty {
+                collected.append(cleaned)
+                if collected.count >= 4 {
+                    break
+                }
+            }
+        }
+
+        if !collected.isEmpty {
+            return collected.joined(separator: " ")
+        }
+        if !fallbackCodeLines.isEmpty {
+            return fallbackCodeLines.joined(separator: " ")
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Selects the highest-priority edit job to surface in the top status banner:
+    /// actively running first, then next queued job, then non-dismissed recent terminal job.
+    public static func preferredBannerJob(
+        from jobs: [AgentEditJob],
+        currentBanner: AgentEditJob?,
+        dismissedID: String?
+    ) -> AgentEditJob? {
+        if let active = jobs.first(where: \.isActivelyRunning) {
+            return active
+        }
+        if let nextQueued = orderedQueuedEdits(from: jobs).first {
+            return nextQueued
+        }
+        if let currentBanner,
+           currentBanner.id != dismissedID,
+           let refreshed = jobs.first(where: { $0.id == currentBanner.id }) {
+            return refreshed
+        }
+        if let latest = jobs.first, latest.id != dismissedID {
+            return latest
+        }
+        return nil
+    }
+
+    /// Destination slot when reordering a queued item up or down.
+    public enum ReorderTarget: Equatable, Sendable {
+        case beforeIndex(Int)
+        case end
+    }
+
+    /// Computes the destination slot for moving item at `index` up (`delta = -1`) or down (`delta = +1`)
+    /// within a list of `count` queued items. Returns `nil` when the requested move is out of bounds.
+    public static func reorderTarget(movingIndex index: Int, delta: Int, count: Int) -> ReorderTarget? {
+        guard count > 1, index >= 0, index < count else { return nil }
+        if delta < 0 {
+            guard index > 0 else { return nil }
+            return .beforeIndex(index - 1)
+        }
+        if delta > 0 {
+            guard index + 1 < count else { return nil }
+            if index + 2 < count {
+                return .beforeIndex(index + 2)
+            }
+            return .end
+        }
+        return nil
     }
 }
 

@@ -123,8 +123,12 @@ func runStatus(args []string) {
 			if r.CompareRef != "" {
 				cmpSuffix = fmt.Sprintf("  vs=%s", r.CompareRef)
 			}
-			fmt.Printf("%s %-14s %-28s %-24s commits=%d (yes=%d no=%d pending=%d)%s\n",
-				mark, r.ID, r.RepoName, r.Branch, r.CommitCount, r.Approved, r.Rejected, r.Pending, cmpSuffix)
+			agentSuffix := ""
+			if r.RunningEdits > 0 || r.QueuedEdits > 0 || r.RunningQuestions > 0 || r.QueuedQuestions > 0 {
+				agentSuffix = fmt.Sprintf("  agents(edit=%d/%dq ask=%d/%dq)", r.RunningEdits, r.QueuedEdits, r.RunningQuestions, r.QueuedQuestions)
+			}
+			fmt.Printf("%s %-14s %-28s %-24s commits=%d (yes=%d no=%d pending=%d)%s%s\n",
+				mark, r.ID, r.RepoName, r.Branch, r.CommitCount, r.Approved, r.Rejected, r.Pending, cmpSuffix, agentSuffix)
 		}
 		return
 	}

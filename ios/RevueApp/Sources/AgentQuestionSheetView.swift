@@ -34,6 +34,7 @@ struct AgentQuestionSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var speech = SpeechDictationController()
 
     @State private var activeQuestion: AgentQuestion?
@@ -51,6 +52,11 @@ struct AgentQuestionSheetView: View {
     @State private var copiedTurnID: String?
     @State private var foregroundTick: Int = 0
     @State private var pollGeneration: Int = 0
+    @State private var isQueueTrayExpanded: Bool = true
+    @State private var editingQueueItemID: String?
+    @State private var editingQueueDraftText: String = ""
+    @State private var editingQueueDraftBackend: String = "agy"
+    @State private var busyQueueItemID: String?
     @FocusState private var isComposerFocused: Bool
     @FocusState private var isFollowUpFocused: Bool
 
@@ -185,8 +191,11 @@ struct AgentQuestionSheetView: View {
     }
 
     private var activeRunningEditJob: AgentEditJob? {
-        if let local = localEditJobs.first(where: \.isRunning) {
-            return local
+        if let active = localEditJobs.first(where: \.isActivelyRunning) {
+            return active
+        }
+        if let queued = AgentQueueHelper.orderedQueuedEdits(from: localEditJobs).first {
+            return queued
         }
         return getRunningEditJob?()
     }
@@ -337,13 +346,18 @@ struct AgentQuestionSheetView: View {
                 }
 
                 if canFixInitialAnchor, let runningEdit = activeRunningEditJob {
-                    Text("Edit running (\(runningEdit.backend) on \(runningEdit.targetShortSha)) — Fix Instead will unlock when it finishes; Ask Only is available now.")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.orange)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.orange.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "clock.arrow.2.circlepath")
+                            .foregroundStyle(.cyan)
+                            .padding(.top, 1)
+                        Text("Edit running (\(runningEdit.backend) on \(runningEdit.targetShortSha)) — Queue Fix will run automatically when it finishes; Ask Only runs immediately.")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.cyan)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.cyan.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
 
                 if !localExistingQuestions.isEmpty {
@@ -656,11 +670,25 @@ struct AgentQuestionSheetView: View {
     }
 
     private var existingQuestionsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Previous Q&As (\(localExistingQuestions.count))")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            ForEach(localExistingQuestions) { item in
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("Previous Q&As")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                Text("\(localExistingQuestions.count)")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(indigoAccentColor.opacity(0.20))
+                    .foregroundStyle(indigoAccentColor)
+                    .clipShape(Capsule(style: .continuous))
+            }
+
+            ForEach(Array(localExistingQuestions.enumerated()), id: \.element.id) { idx, item in
+                let accent = questionStatusColor(for: item.status)
+                let loc = item.compactLocation
+                let isEmphasized = item.isRunning || item.status == "failed"
+
                 Button {
                     speech.stopRecording()
                     activeQuestion = item
@@ -669,14 +697,17 @@ struct AgentQuestionSheetView: View {
                     submitError = nil
                     queueFeedbackMessage = nil
                 } label: {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 7) {
                         HStack(spacing: 6) {
+                            Text("#\(idx + 1)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.secondary.opacity(colorScheme == .dark ? 0.22 : 0.14))
+                                .foregroundStyle(.secondary)
+                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                             statusBadge(for: item.status)
-                            Text(item.displayLocation)
-                                .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                                .foregroundStyle(.indigo)
-                                .lineLimit(1)
-                            Spacer()
+                            Spacer(minLength: 4)
                             if !item.editJobIds.isEmpty {
                                 Text("\(item.editJobIds.count) fix\(item.editJobIds.count == 1 ? "" : "es")")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -684,34 +715,81 @@ struct AgentQuestionSheetView: View {
                                     .padding(.vertical, 1.5)
                                     .background(Color.cyan.opacity(0.2))
                                     .foregroundStyle(.cyan)
-                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                             }
                             if item.turns.count > 1 {
                                 Text("\(item.turns.count) turns")
-                                    .font(.system(size: 10, design: .monospaced))
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.secondary.opacity(colorScheme == .dark ? 0.20 : 0.12))
                                     .foregroundStyle(.secondary)
+                                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                             }
                             Image(systemName: "chevron.right")
-                                .font(.caption2)
+                                .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.tertiary)
                         }
-                        Text(item.latestQuestionText)
-                            .font(.subheadline.weight(.medium))
+
+                        HStack(spacing: 5) {
+                            Text(loc.primary)
+                                .font(.system(.caption2, design: .monospaced).weight(.bold))
+                                .foregroundStyle(indigoAccentColor)
+                                .lineLimit(1)
+                            if let dir = loc.directory, !dir.isEmpty {
+                                Text(dir)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                            }
+                        }
+
+                        Divider()
+                            .opacity(colorScheme == .dark ? 0.45 : 0.6)
+
+                        Text(item.activeOrLatestQuestionText)
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
+
                         if let ans = item.latestAnswerText, !ans.isEmpty {
-                            Text(ans)
+                            compactPreviewLabel(AgentQueueHelper.compactPreviewText(ans))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
                         }
                     }
-                    .padding(10)
+                    .padding(.leading, 14)
+                    .padding(.trailing, 10)
+                    .padding(.vertical, 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(uiColor: .secondarySystemBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .background(
+                        ZStack {
+                            Color(uiColor: .secondarySystemBackground)
+                            if isEmphasized {
+                                accent.opacity(colorScheme == .dark ? 0.08 : 0.06)
+                            }
+                        }
+                    )
+                    .overlay(alignment: .leading) {
+                        Rectangle()
+                            .fill(accent.opacity(isEmphasized ? 0.95 : 0.72))
+                            .frame(width: 3.5)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(
+                                isEmphasized
+                                    ? accent.opacity(0.50)
+                                    : (colorScheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.10)),
+                                lineWidth: isEmphasized ? 1.25 : 1
+                            )
+                    )
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -719,19 +797,23 @@ struct AgentQuestionSheetView: View {
     }
 
     private var composeActionBar: some View {
-        HStack(spacing: 10) {
+        let willQueueFix = (activeRunningEditJob != nil)
+        return HStack(spacing: 10) {
             if canFixInitialAnchor {
                 Button {
                     submitFixInsteadOfAsk()
                 } label: {
-                    Label("Fix Instead", systemImage: "wand.and.stars")
-                        .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                        .frame(minWidth: 112)
-                        .padding(.vertical, 6)
+                    Label(
+                        willQueueFix ? "Queue Fix" : "Fix Instead",
+                        systemImage: willQueueFix ? "clock.arrow.2.circlepath" : "wand.and.stars"
+                    )
+                    .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                    .frame(minWidth: 112)
+                    .padding(.vertical, 6)
                 }
                 .buttonStyle(.bordered)
                 .tint(.cyan)
-                .disabled(trimmedQuestion.isEmpty || isSubmitting || anchor == nil || activeRunningEditJob != nil)
+                .disabled(trimmedQuestion.isEmpty || isSubmitting || anchor == nil)
                 .accessibilityIdentifier("revue.question.fixInsteadButton")
             }
 
@@ -765,8 +847,9 @@ struct AgentQuestionSheetView: View {
 
     private func conversationBody(_ q: AgentQuestion) -> some View {
         let linked = linkedJobs(for: q)
-        let timeline = QuestionThreadTimeline.build(question: q, allJobs: localEditJobs)
-        let lastTurnID = q.turns.last?.id ?? q.id
+        let timeline = QuestionThreadTimeline.buildNonQueued(question: q, allJobs: localEditJobs)
+        let queuedItems = QuestionThreadTimeline.queuedItems(question: q, allJobs: localEditJobs)
+        let lastNonQueuedTurnID = q.turns.last(where: { !$0.isQueued })?.id ?? q.id
         let allowFix = canFixQuestion(q)
 
         return ScrollViewReader { proxy in
@@ -780,8 +863,8 @@ struct AgentQuestionSheetView: View {
                             turnCard(
                                 index: idx,
                                 turn: turn,
-                                isLast: turn.id == lastTurnID,
-                                canFix: allowFix && !q.isRunning
+                                isLast: turn.id == lastNonQueuedTurnID,
+                                canFix: allowFix
                             )
                             .id(item.id)
                         case let .edit(idx, job):
@@ -816,7 +899,12 @@ struct AgentQuestionSheetView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            followUpBar(q)
+            VStack(spacing: 0) {
+                if !queuedItems.isEmpty {
+                    queuedTray(q, items: queuedItems)
+                }
+                followUpBar(q, queuedCount: queuedItems.count)
+            }
         }
     }
 
@@ -1224,15 +1312,273 @@ struct AgentQuestionSheetView: View {
         }
     }
 
-    private func followUpBar(_ q: AgentQuestion) -> some View {
+    // MARK: - T3-Code-Style Queued Tray
+
+    private func queuedTray(_ q: AgentQuestion, items: [QueuedThreadItem]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isQueueTrayExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock.arrow.2.circlepath")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(queuedAmberColor)
+                    Text("Queued")
+                        .font(.system(.caption, design: .rounded).weight(.bold))
+                        .foregroundStyle(.primary)
+                    Text("\(items.count)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(queuedAmberColor.opacity(0.22))
+                        .foregroundStyle(queuedAmberColor)
+                        .clipShape(Capsule(style: .continuous))
+                    Text("Runs automatically in order")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Image(systemName: isQueueTrayExpanded ? "chevron.down" : "chevron.up")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("revue.question.queuedTrayHeader")
+
+            if isQueueTrayExpanded {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                            queuedTrayRow(q, item: item, index: idx, allItems: items)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+                }
+                .frame(maxHeight: 224)
+            }
+        }
+        .background(Color(uiColor: .secondarySystemBackground).opacity(0.97))
+        .overlay(alignment: .top) {
+            Divider()
+        }
+        .accessibilityIdentifier("revue.question.queuedTray")
+    }
+
+    private func queuedTrayRow(
+        _ q: AgentQuestion,
+        item: QueuedThreadItem,
+        index: Int,
+        allItems: [QueuedThreadItem]
+    ) -> some View {
+        let isEditingThis = (editingQueueItemID == item.id)
+        let isBusyThis = (busyQueueItemID == item.id)
+        let isFix = (item.itemKind == "edit")
+        let isNext = (index == 0)
+        let tintColor: Color = isFix ? .cyan : indigoAccentColor
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text(isNext ? "#1 NEXT" : "#\(index + 1)")
+                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(isNext ? queuedAmberColor : queuedAmberColor.opacity(0.20))
+                    .foregroundStyle(isNext ? Color.black.opacity(0.88) : queuedAmberColor)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+                Text(isFix ? "FIX" : "ASK")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(tintColor.opacity(0.22))
+                    .foregroundStyle(tintColor)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+                Text(item.backend)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+
+                if let sha = item.targetShortSha, !sha.isEmpty {
+                    Text(sha)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if isBusyThis {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if !isEditingThis {
+                    if allItems.count > 1 {
+                        Button {
+                            moveQueuedThreadItem(q, items: allItems, index: index, delta: -1)
+                        } label: {
+                            Image(systemName: "chevron.up")
+                                .font(.caption2.weight(.bold))
+                                .frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(index == 0 || busyQueueItemID != nil)
+                        .accessibilityLabel("Move Queued Item Up")
+
+                        Button {
+                            moveQueuedThreadItem(q, items: allItems, index: index, delta: 1)
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.bold))
+                                .frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(index + 1 >= allItems.count || busyQueueItemID != nil)
+                        .accessibilityLabel("Move Queued Item Down")
+                    }
+
+                    if item.canEdit {
+                        Button {
+                            beginEditingQueueItem(item)
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.caption.weight(.semibold))
+                                .frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(busyQueueItemID != nil)
+                        .accessibilityLabel("Edit Queued Item")
+                    }
+
+                    Button(role: .destructive) {
+                        cancelQueuedThreadItem(q, item: item)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(busyQueueItemID != nil)
+                    .accessibilityLabel("Cancel Queued Item")
+                }
+            }
+
+            Divider()
+                .opacity(colorScheme == .dark ? 0.42 : 0.55)
+
+            if isEditingThis {
+                queuedItemInlineEditor(q, item: item, tint: tintColor)
+            } else {
+                Text(item.text)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 9)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            ZStack {
+                Color(uiColor: .tertiarySystemBackground)
+                if isNext {
+                    tintColor.opacity(colorScheme == .dark ? 0.08 : 0.05)
+                }
+            }
+        )
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(tintColor.opacity(isNext ? 0.95 : 0.72))
+                .frame(width: 3.5)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(tintColor.opacity(isNext ? 0.52 : 0.30), lineWidth: isNext ? 1.25 : 1)
+        )
+    }
+
+    private func queuedItemInlineEditor(_ q: AgentQuestion, item: QueuedThreadItem, tint: Color) -> some View {
+        let trimmedDraft = editingQueueDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 6) {
+            TextField("Edit queued prompt...", text: $editingQueueDraftText, axis: .vertical)
+                .lineLimit(1...4)
+                .textFieldStyle(.plain)
+                .font(.caption)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(Color(uiColor: .secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(tint.opacity(0.6), lineWidth: 1)
+                )
+
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(backendChoices) { backend in
+                        Button {
+                            editingQueueDraftBackend = backend.id
+                        } label: {
+                            let label = backend.available ? backend.name : "\(backend.name) (missing)"
+                            if backend.id == editingQueueDraftBackend {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(editingQueueDraftBackend)
+                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color(uiColor: .secondarySystemBackground))
+                    .foregroundStyle(.secondary)
+                    .clipShape(Capsule())
+                }
+
+                Spacer()
+
+                Button("Cancel") {
+                    editingQueueItemID = nil
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("Save") {
+                    saveEditingQueueItem(q, item: item)
+                }
+                .font(.caption.weight(.bold))
+                .buttonStyle(.borderedProminent)
+                .tint(item.itemKind == "edit" ? .cyan : .indigo)
+                .controlSize(.small)
+                .disabled(trimmedDraft.isEmpty || busyQueueItemID != nil)
+            }
+        }
+    }
+
+    private func followUpBar(_ q: AgentQuestion, queuedCount: Int) -> some View {
         let isFixMode = composerMode == .fix
         let allowFix = canFixQuestion(q)
         let runningEdit = activeRunningEditJob
         let accent: Color = isFixMode ? .cyan : .indigo
-        let inputDisabled = q.isRunning || isSubmitting
-        let canSendAsk = !trimmedFollowUp.isEmpty && !q.isRunning && !isSubmitting
-        let canSendFix = !trimmedFollowUp.isEmpty && !q.isRunning && !isSubmitting && allowFix && runningEdit == nil
-        let canQueueFix = !trimmedFollowUp.isEmpty && !isSubmitting && allowFix
+        let threadBusyForAsk = q.isRunning || hasRunningLinkedJob
+        let repoBusyForFix = q.isRunning || (runningEdit != nil)
+        let inputDisabled = isSubmitting
+        let canSendAsk = !trimmedFollowUp.isEmpty && !isSubmitting
+        let canSendFix = !trimmedFollowUp.isEmpty && !isSubmitting && allowFix
+        let canQueueNote = !trimmedFollowUp.isEmpty && !isSubmitting && allowFix
 
         return VStack(spacing: 8) {
             if let feedback = queueFeedbackMessage, !feedback.isEmpty {
@@ -1301,6 +1647,16 @@ struct AgentQuestionSheetView: View {
                 .background(Color(uiColor: .secondarySystemBackground))
                 .clipShape(Capsule())
 
+                if queuedCount > 0 {
+                    Text("+\(queuedCount) queued")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(accent.opacity(0.18))
+                        .foregroundStyle(accent)
+                        .clipShape(Capsule())
+                }
+
                 Spacer()
 
                 Menu {
@@ -1336,7 +1692,7 @@ struct AgentQuestionSheetView: View {
             if isFixMode {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        Image(systemName: "wand.and.stars")
+                        Image(systemName: repoBusyForFix ? "clock.arrow.2.circlepath" : "wand.and.stars")
                             .font(.caption2)
                             .foregroundStyle(.cyan)
                         let ctxTurns = q.completedAnswerCount
@@ -1351,14 +1707,19 @@ struct AgentQuestionSheetView: View {
                     }
                     .padding(.horizontal, 16)
 
-                    if let runningEdit {
-                        Text("Edit running (\(runningEdit.backend) on \(runningEdit.targetShortSha)) — wait, cancel it, or Queue.")
+                    if q.isRunning {
+                        Text("Queues behind active Q&A turn — carries its answer and runs automatically.")
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(.cyan)
+                            .padding(.horizontal, 16)
+                    } else if let runningEdit {
+                        Text("Queues behind \(runningEdit.backend) on \(runningEdit.targetShortSha) — runs automatically next.")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.cyan)
                             .padding(.horizontal, 16)
                     }
 
-                    if trimmedFollowUp.isEmpty && !q.isRunning {
+                    if trimmedFollowUp.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
                                 ForEach(Self.fixFromChatQuickChips, id: \.self) { chip in
@@ -1412,7 +1773,9 @@ struct AgentQuestionSheetView: View {
                 .accessibilityIdentifier("revue.question.followUpMicButton")
 
                 TextField(
-                    isFixMode ? "Describe the fix for \(q.targetShortSha)..." : "Ask a follow-up question...",
+                    isFixMode
+                        ? (repoBusyForFix ? "Queue a fix for \(q.targetShortSha)..." : "Describe the fix for \(q.targetShortSha)...")
+                        : (threadBusyForAsk ? "Queue a follow-up question..." : "Ask a follow-up question..."),
                     text: $followUpText,
                     axis: .vertical
                 )
@@ -1439,8 +1802,8 @@ struct AgentQuestionSheetView: View {
                             .frame(width: 34, height: 34)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(!canQueueFix)
-                    .accessibilityLabel("Queue Fix Comment")
+                    .disabled(!canQueueNote)
+                    .accessibilityLabel("Save Passive Fix Note")
                     .accessibilityIdentifier("revue.question.queueFixButton")
 
                     Button {
@@ -1452,10 +1815,10 @@ struct AgentQuestionSheetView: View {
                                     .tint(.white)
                                     .controlSize(.small)
                             } else {
-                                Image(systemName: "wand.and.stars")
+                                Image(systemName: repoBusyForFix ? "clock.arrow.2.circlepath" : "wand.and.stars")
                                     .font(.system(size: 13, weight: .bold))
                             }
-                            Text(isSubmitting ? "..." : "Fix")
+                            Text(isSubmitting ? "..." : (repoBusyForFix ? "Queue Fix" : "Fix"))
                                 .font(.system(.subheadline, design: .rounded).weight(.bold))
                         }
                         .padding(.horizontal, 10)
@@ -1465,6 +1828,29 @@ struct AgentQuestionSheetView: View {
                     .tint(.cyan)
                     .disabled(!canSendFix)
                     .accessibilityIdentifier("revue.question.fixSubmitButton")
+                } else if threadBusyForAsk {
+                    Button {
+                        submitFollowUp(q)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isSubmitting {
+                                ProgressView()
+                                    .tint(.white)
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "clock.arrow.2.circlepath")
+                                    .font(.system(size: 13, weight: .bold))
+                            }
+                            Text(isSubmitting ? "..." : "Queue")
+                                .font(.system(.subheadline, design: .rounded).weight(.bold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .disabled(!canSendAsk)
+                    .accessibilityIdentifier("revue.question.followUpSendButton")
                 } else {
                     Button {
                         submitFollowUp(q)
@@ -1578,7 +1964,7 @@ struct AgentQuestionSheetView: View {
 
     private func submitFollowUp(_ q: AgentQuestion) {
         let text = trimmedFollowUp
-        guard !text.isEmpty, !q.isRunning else { return }
+        guard !text.isEmpty else { return }
         speech.stopRecording()
         isFollowUpFocused = false
         isSubmitting = true
@@ -1610,7 +1996,7 @@ struct AgentQuestionSheetView: View {
 
     private func submitFixFromQuestion(_ q: AgentQuestion) {
         let text = trimmedFollowUp
-        guard !text.isEmpty, !q.isRunning else { return }
+        guard !text.isEmpty else { return }
         speech.stopRecording()
         isFollowUpFocused = false
         isSubmitting = true
@@ -1622,7 +2008,7 @@ struct AgentQuestionSheetView: View {
         let rawHead = getExpectedHeadSha?() ?? ""
         let expectedHead = QuestionThreadTimeline.effectiveExpectedHeadSha(
             currentHeadSha: rawHead,
-            linkedJobs: linkedJobs(for: q)
+            linkedJobs: localEditJobs
         )
         Task {
             defer { isSubmitting = false }
@@ -1640,12 +2026,151 @@ struct AgentQuestionSheetView: View {
                 followUpText = ""
                 upsertLocalEditJob(startedJob)
                 onEditJobStarted?(startedJob)
+                if let refreshedJobs = try? await api.listEditJobs(reviewId: reviewId) {
+                    localEditJobs = refreshedJobs
+                }
                 if let refreshedQ = try? await api.getQuestion(reviewId: reviewId, questionId: questionID) {
                     if activeQuestion?.id == refreshedQ.id {
                         activeQuestion = refreshedQ
                     }
                     upsertLocalQuestion(refreshedQ)
                     onQuestionUpdated(refreshedQ)
+                }
+                pollGeneration += 1
+            } catch {
+                submitError = error.localizedDescription
+            }
+        }
+    }
+
+    private func beginEditingQueueItem(_ item: QueuedThreadItem) {
+        editingQueueItemID = item.id
+        editingQueueDraftText = item.text
+        editingQueueDraftBackend = item.backend.isEmpty ? selectedBackend : item.backend
+        submitError = nil
+    }
+
+    private func saveEditingQueueItem(_ q: AgentQuestion, item: QueuedThreadItem) {
+        let trimmed = editingQueueDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let draftBackend = editingQueueDraftBackend
+        busyQueueItemID = item.id
+        submitError = nil
+        let qID = q.id
+        Task {
+            defer { busyQueueItemID = nil }
+            do {
+                switch item {
+                case let .turn(turn):
+                    let updated = try await api.updateQueuedQuestionTurn(
+                        reviewId: reviewId,
+                        questionId: qID,
+                        turnId: turn.id,
+                        question: trimmed,
+                        backend: draftBackend
+                    )
+                    if activeQuestion?.id == updated.id {
+                        activeQuestion = updated
+                    }
+                    upsertLocalQuestion(updated)
+                    onQuestionUpdated(updated)
+                case let .edit(job):
+                    let updated = try await api.updateQueuedEdit(
+                        reviewId: reviewId,
+                        jobId: job.id,
+                        instruction: trimmed,
+                        backend: draftBackend
+                    )
+                    upsertLocalEditJob(updated)
+                    onEditJobMutated?(updated)
+                }
+                editingQueueItemID = nil
+            } catch {
+                submitError = error.localizedDescription
+            }
+        }
+    }
+
+    private func cancelQueuedThreadItem(_ q: AgentQuestion, item: QueuedThreadItem) {
+        busyQueueItemID = item.id
+        submitError = nil
+        let qID = q.id
+        Task {
+            defer { busyQueueItemID = nil }
+            do {
+                switch item {
+                case let .turn(turn):
+                    let updated = try await api.cancelQuestionTurn(
+                        reviewId: reviewId,
+                        questionId: qID,
+                        turnId: turn.id
+                    )
+                    if activeQuestion?.id == updated.id {
+                        activeQuestion = updated
+                    }
+                    upsertLocalQuestion(updated)
+                    onQuestionUpdated(updated)
+                case let .edit(job):
+                    let cancelled = try await api.cancelEditJob(reviewId: reviewId, jobId: job.id)
+                    upsertLocalEditJob(cancelled)
+                    onEditJobMutated?(cancelled)
+                }
+                if editingQueueItemID == item.id {
+                    editingQueueItemID = nil
+                }
+                if let refreshedJobs = try? await api.listEditJobs(reviewId: reviewId) {
+                    localEditJobs = refreshedJobs
+                }
+                if let refreshedQ = try? await api.getQuestion(reviewId: reviewId, questionId: qID) {
+                    if activeQuestion?.id == refreshedQ.id {
+                        activeQuestion = refreshedQ
+                    }
+                    upsertLocalQuestion(refreshedQ)
+                    onQuestionUpdated(refreshedQ)
+                }
+                pollGeneration += 1
+            } catch {
+                submitError = error.localizedDescription
+            }
+        }
+    }
+
+    private func moveQueuedThreadItem(_ q: AgentQuestion, items: [QueuedThreadItem], index: Int, delta: Int) {
+        guard let target = AgentQueueHelper.reorderTarget(movingIndex: index, delta: delta, count: items.count) else {
+            return
+        }
+        let moving = items[index]
+        let beforeItem: QueuedThreadItem?
+        switch target {
+        case let .beforeIndex(bi):
+            beforeItem = items[bi]
+        case .end:
+            beforeItem = nil
+        }
+
+        busyQueueItemID = moving.id
+        submitError = nil
+        let qID = q.id
+        Task {
+            defer { busyQueueItemID = nil }
+            do {
+                let res = try await api.reorderQuestionQueue(
+                    reviewId: reviewId,
+                    questionId: qID,
+                    itemKind: moving.itemKind,
+                    itemId: moving.itemId,
+                    beforeKind: beforeItem?.itemKind,
+                    beforeId: beforeItem?.itemId
+                )
+                let previousByID = Dictionary(localEditJobs.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                localEditJobs = res.jobs
+                if activeQuestion?.id == res.question.id {
+                    activeQuestion = res.question
+                }
+                upsertLocalQuestion(res.question)
+                onQuestionUpdated(res.question)
+                for updatedJob in res.jobs where previousByID[updatedJob.id] != updatedJob {
+                    onEditJobMutated?(updatedJob)
                 }
                 pollGeneration += 1
             } catch {
@@ -1826,14 +2351,14 @@ struct AgentQuestionSheetView: View {
 
         while !Task.isCancelled {
             let curQ = activeQuestion
-            let runningJobs = localEditJobs.filter(\.isRunning)
+            let hasInFlightJobs = localEditJobs.contains(where: \.isRunning)
             let qRunning = curQ?.isRunning ?? false
-            guard qRunning || !runningJobs.isEmpty else { return }
+            guard qRunning || hasInFlightJobs else { return }
 
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled else { return }
 
-            if let curQ, curQ.isRunning {
+            if let curQ {
                 do {
                     let latest = try await client.getQuestion(reviewId: revID, questionId: curQ.id)
                     guard !Task.isCancelled else { return }
@@ -1847,37 +2372,42 @@ struct AgentQuestionSheetView: View {
                 }
             }
 
-            var anyJobCompleted = false
-            for running in runningJobs {
+            if hasInFlightJobs || (activeQuestion?.isRunning == true) {
                 do {
-                    let latestJob = try await client.getEditJob(reviewId: revID, jobId: running.id)
+                    let previousByID = Dictionary(localEditJobs.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                    let latestJobs = try await client.listEditJobs(reviewId: revID)
                     guard !Task.isCancelled else { return }
-                    let prevJob = localEditJobs.first(where: { $0.id == latestJob.id })
-                    if prevJob != latestJob {
-                        upsertLocalEditJob(latestJob)
-                        onEditJobMutated?(latestJob)
+                    localEditJobs = latestJobs
+                    var anyJobCompleted = false
+                    for latestJob in latestJobs {
+                        let prevJob = previousByID[latestJob.id]
+                        if prevJob != latestJob {
+                            onEditJobMutated?(latestJob)
+                        }
+                        if !latestJob.isRunning && (prevJob?.isRunning == true) {
+                            anyJobCompleted = true
+                        }
                     }
-                    if !latestJob.isRunning {
-                        anyJobCompleted = true
+                    if anyJobCompleted, let curQ = activeQuestion {
+                        // Re-fetch the question after a job finishes so remapped targetSha & commitKey update immediately.
+                        if let refreshedQ = try? await client.getQuestion(reviewId: revID, questionId: curQ.id),
+                           !Task.isCancelled,
+                           activeQuestion?.id == refreshedQ.id,
+                           refreshedQ != activeQuestion {
+                            activeQuestion = refreshedQ
+                            upsertLocalQuestion(refreshedQ)
+                            onQuestionUpdated(refreshedQ)
+                        }
                     }
                 } catch {
                     // Tolerate transient tailnet hiccups while polling.
                 }
             }
 
-            if anyJobCompleted {
-                // Re-fetch the question and full job list so remapped targetSha and revertible flags stay exact.
-                if let refreshedJobs = try? await client.listEditJobs(reviewId: revID), !Task.isCancelled {
-                    localEditJobs = refreshedJobs
-                }
-                if let curQ,
-                   let refreshedQ = try? await client.getQuestion(reviewId: revID, questionId: curQ.id),
-                   !Task.isCancelled {
-                    if activeQuestion?.id == refreshedQ.id && refreshedQ != activeQuestion {
-                        activeQuestion = refreshedQ
-                        upsertLocalQuestion(refreshedQ)
-                        onQuestionUpdated(refreshedQ)
-                    }
+            if let editingID = editingQueueItemID, let curQ = activeQuestion {
+                let currentQueuedIDs = Set(QuestionThreadTimeline.queuedItems(question: curQ, allJobs: localEditJobs).map(\.id))
+                if !currentQueuedIDs.contains(editingID) {
+                    editingQueueItemID = nil
                 }
             }
         }
@@ -1895,31 +2425,62 @@ struct AgentQuestionSheetView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    private func statusBadge(for status: String) -> some View {
-        let color: Color
+    private var queuedAmberColor: Color {
+        colorScheme == .dark
+            ? Color(red: 1.0, green: 0.72, blue: 0.20)
+            : Color(red: 0.76, green: 0.45, blue: 0.0)
+    }
+
+    private var indigoAccentColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.56, green: 0.60, blue: 1.0)
+            : Color.indigo
+    }
+
+    private func questionStatusColor(for status: String) -> Color {
         switch status {
-        case "running", "queued": color = .indigo
-        case "succeeded": color = .green
-        case "failed": color = .red
-        case "cancelled": color = .orange
-        default: color = .secondary
+        case "running": return indigoAccentColor
+        case "queued": return queuedAmberColor
+        case "succeeded": return .green
+        case "failed": return .red
+        case "cancelled": return .secondary
+        default: return .secondary
         }
+    }
+
+    @ViewBuilder
+    private func compactPreviewLabel(_ text: String) -> some View {
+        if let attr = try? AttributedString(
+            markdown: text,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace
+            )
+        ) {
+            Text(attr)
+        } else {
+            Text(text)
+        }
+    }
+
+    private func statusBadge(for status: String) -> some View {
+        let color = questionStatusColor(for: status)
         return Text(status.uppercased())
             .font(.system(size: 10, weight: .bold, design: .monospaced))
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(color.opacity(0.2))
             .foregroundStyle(color)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
     }
 
     private func editStatusBadge(for status: String) -> some View {
         let color: Color
         switch status {
-        case "running", "queued": color = .cyan
+        case "running": color = .cyan
+        case "queued": color = queuedAmberColor
         case "succeeded": color = .green
         case "failed": color = .red
-        case "cancelled": color = .orange
+        case "cancelled": color = .secondary
         case "reverted": color = .purple
         default: color = .secondary
         }
@@ -1929,7 +2490,7 @@ struct AgentQuestionSheetView: View {
             .padding(.vertical, 2)
             .background(color.opacity(0.2))
             .foregroundStyle(color)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
     }
 
     private func prefixSymbol(for kind: String) -> String {

@@ -244,11 +244,25 @@ func TestQuestionCommitLevelAndCommitMessageAndCancelFollowUp(t *testing.T) {
 	}
 	<-blockFollowUp
 
-	if _, err := mgr.AskFollowUp(ctx, reg.ID, done1.ID, FollowUpQuestionRequest{Question: "overlap"}); !errors.Is(err, ErrQuestionRunning) {
-		t.Fatalf("expected ErrQuestionRunning on overlapping follow-up, got %v", err)
+	// Overlapping follow-up queues cleanly instead of failing, and cancelling it removes it from the queue;
+	// DeleteQuestion still refuses while the thread is active.
+	queuedQ, err := mgr.AskFollowUp(ctx, reg.ID, done1.ID, FollowUpQuestionRequest{Question: "queued follow-up"})
+	if err != nil {
+		t.Fatalf("expected overlapping follow-up to queue cleanly, got %v", err)
+	}
+	if len(queuedQ.Turns) != 3 || queuedQ.Turns[2].Status != "queued" {
+		t.Fatalf("expected turn 3 queued, got %+v", queuedQ.Turns)
 	}
 	if err := mgr.DeleteQuestion(ctx, reg.ID, done1.ID); !errors.Is(err, ErrQuestionRunning) {
 		t.Fatalf("expected ErrQuestionRunning when deleting active question, got %v", err)
+	}
+	// Cancel the queued turn cleanly before cancelling the running turn so turn 3 does not run.
+	afterCancelQueued, err := mgr.CancelQuestionTurn(ctx, reg.ID, done1.ID, queuedQ.Turns[2].ID)
+	if err != nil {
+		t.Fatalf("CancelQuestionTurn: %v", err)
+	}
+	if len(afterCancelQueued.Turns) != 2 {
+		t.Fatalf("expected queued turn removed cleanly, got %d turns", len(afterCancelQueued.Turns))
 	}
 
 	if _, err := mgr.CancelQuestion(ctx, reg.ID, done1.ID); err != nil {
@@ -715,7 +729,7 @@ func TestRebasedDescendantQuestionsAndCommentsRemappedOnAmendAndRevert(t *testin
 	}
 }
 
-func TestStartFixFromQuestionRejectsWhileQuestionRunning(t *testing.T) {
+func TestStartFixFromQuestionQueuesWhileQuestionRunning(t *testing.T) {
 	ctx := context.Background()
 	repoDir, baseSHA, c1SHA, _, _ := initTestRepo(t)
 	stateDir := t.TempDir()
@@ -731,13 +745,21 @@ func TestStartFixFromQuestionRejectsWhileQuestionRunning(t *testing.T) {
 
 	startedRun := make(chan struct{})
 	releaseRun := make(chan struct{})
+	var fixPrompt string
 	mgr, err := NewManager(Config{
 		StateDir: stateDir,
 		Reviews:  revMgr,
 		Runner: funcRunner{fn: func(ctx context.Context, req RunRequest) (RunResult, error) {
-			close(startedRun)
-			<-releaseRun
-			return RunResult{Response: "Done."}, nil
+			if req.ReadOnly {
+				close(startedRun)
+				<-releaseRun
+				return RunResult{Response: "Alpha returns 10 instead of 42."}, nil
+			}
+			fixPrompt = req.Prompt
+			if err := os.WriteFile(filepath.Join(req.Workdir, "alpha.go"), []byte("package demo\n\nfunc Alpha() int {\n\treturn 42\n}\n"), 0644); err != nil {
+				return RunResult{}, err
+			}
+			return RunResult{Summary: "Updated Alpha to return 42."}, nil
 		}},
 	})
 	if err != nil {
@@ -753,12 +775,26 @@ func TestStartFixFromQuestionRejectsWhileQuestionRunning(t *testing.T) {
 	}
 	<-startedRun
 
-	if _, err := mgr.StartFixFromQuestion(ctx, reg.ID, q.ID, FixFromQuestionRequest{
-		Instruction: "Try to fix while running",
-	}); !errors.Is(err, ErrQuestionRunning) {
-		t.Fatalf("expected ErrQuestionRunning, got %v", err)
+	queuedFix, err := mgr.StartFixFromQuestion(ctx, reg.ID, q.ID, FixFromQuestionRequest{
+		Instruction: "Fix once answer is ready",
+	})
+	if err != nil {
+		t.Fatalf("expected fix to queue while question runs, got %v", err)
+	}
+	if queuedFix.Status != "queued" || queuedFix.QueuePosition != 1 {
+		t.Fatalf("expected queued fix at position 1, got status=%q pos=%d", queuedFix.Status, queuedFix.QueuePosition)
 	}
 
 	close(releaseRun)
-	_ = waitForQuestionTerminal(t, mgr, reg.ID, q.ID)
+	doneQ := waitForQuestionTerminal(t, mgr, reg.ID, q.ID)
+	if doneQ.Status != "succeeded" {
+		t.Fatalf("expected question succeeded, got %+v", doneQ)
+	}
+	doneFix := waitForJobTerminal(t, mgr, reg.ID, queuedFix.ID)
+	if doneFix.Status != "succeeded" {
+		t.Fatalf("expected queued fix to run and succeed after question finished, got %+v", doneFix)
+	}
+	if !strings.Contains(fixPrompt, "Alpha returns 10 instead of 42.") {
+		t.Fatalf("expected queued fix prompt to pick up freshly completed Q&A answer, got:\n%s", fixPrompt)
+	}
 }

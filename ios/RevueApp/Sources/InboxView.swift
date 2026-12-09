@@ -101,8 +101,8 @@ struct InboxView: View {
                                                     .foregroundStyle(.cyan)
                                                     .clipShape(RoundedRectangle(cornerRadius: 4))
                                             }
-                                            if rev.runningQuestions > 0 {
-                                                Text(rev.runningQuestions > 1 ? "ASKING (\(rev.runningQuestions))" : "ASKING")
+                                            if rev.runningQuestions > 0 || rev.queuedQuestions > 0 {
+                                                Text(Self.askBadgeLabel(running: rev.runningQuestions, queued: rev.queuedQuestions))
                                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                                     .padding(.horizontal, 5)
                                                     .padding(.vertical, 2)
@@ -110,8 +110,8 @@ struct InboxView: View {
                                                     .foregroundStyle(.indigo)
                                                     .clipShape(RoundedRectangle(cornerRadius: 4))
                                             }
-                                            if rev.runningEdits > 0 {
-                                                Text("EDITING")
+                                            if rev.runningEdits > 0 || rev.queuedEdits > 0 {
+                                                Text(Self.editBadgeLabel(running: rev.runningEdits, queued: rev.queuedEdits))
                                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                                     .padding(.horizontal, 5)
                                                     .padding(.vertical, 2)
@@ -465,6 +465,29 @@ struct InboxView: View {
         pendingRestoreCommitSha = snap.commitSha
         pendingRestoreQuestionId = snap.activeQuestionId
         activeTarget = .live(match)
+    }
+
+    private static func askBadgeLabel(running: Int, queued: Int) -> String {
+        if running > 0 && queued > 0 {
+            return "ASKING (+\(queued))"
+        }
+        if running > 1 {
+            return "ASKING (\(running))"
+        }
+        if running > 0 {
+            return "ASKING"
+        }
+        return "ASK QUEUED (\(queued))"
+    }
+
+    private static func editBadgeLabel(running: Int, queued: Int) -> String {
+        if running > 0 && queued > 0 {
+            return "EDITING (+\(queued))"
+        }
+        if running > 0 {
+            return "EDITING"
+        }
+        return "QUEUED (\(queued))"
     }
 }
 

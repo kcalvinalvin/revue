@@ -103,8 +103,10 @@ func NewServer(cfg Config) *Server {
 	s.mux.HandleFunc("DELETE /v1/reviews/{id}/comments/{commentId}", s.handleDeleteComment)
 	s.mux.HandleFunc("GET /v1/reviews/{id}/edits", s.handleListEdits)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/edits", s.handleStartEdit)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/edits/reorder", s.handleReorderQueuedEdits)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/commit-message", s.handleEditCommitMessage)
 	s.mux.HandleFunc("GET /v1/reviews/{id}/edits/{jobId}", s.handleGetEdit)
+	s.mux.HandleFunc("PATCH /v1/reviews/{id}/edits/{jobId}", s.handleUpdateQueuedEdit)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/edits/{jobId}/cancel", s.handleCancelEdit)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/edits/{jobId}/revert", s.handleRevertEdit)
 
@@ -115,6 +117,9 @@ func NewServer(cfg Config) *Server {
 	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/followup", s.handleFollowUpQuestion)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/fix", s.handleFixFromQuestion)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/cancel", s.handleCancelQuestion)
+	s.mux.HandleFunc("PATCH /v1/reviews/{id}/questions/{questionId}/turns/{turnId}", s.handleUpdateQueuedQuestionTurn)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/turns/{turnId}/cancel", s.handleCancelQuestionTurn)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/queue/reorder", s.handleReorderQuestionQueue)
 	s.mux.HandleFunc("DELETE /v1/reviews/{id}/questions/{questionId}", s.handleDeleteQuestion)
 
 	// Local speech-to-text transcription endpoints (backed by loopback whisper-server)
@@ -238,6 +243,8 @@ func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
 			if c, ok := counts[list[i].ID]; ok {
 				list[i].RunningEdits = c.RunningEdits
 				list[i].RunningQuestions = c.RunningQuestions
+				list[i].QueuedEdits = c.QueuedEdits
+				list[i].QueuedQuestions = c.QueuedQuestions
 			}
 		}
 	}
@@ -626,6 +633,48 @@ func (s *Server) handleRevertEdit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, job)
 }
 
+func (s *Server) handleUpdateQueuedEdit(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	jobID := r.PathValue("jobId")
+	var req agentedit.UpdateQueuedEditRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	job, err := s.cfg.AgentEdits.EditQueuedJob(r.Context(), id, jobID, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleReorderQueuedEdits(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	var req agentedit.ReorderQueuedEditsRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	jobs, err := s.cfg.AgentEdits.ReorderQueuedJobs(r.Context(), id, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	if jobs == nil {
+		jobs = []agentedit.Job{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+}
+
 func (s *Server) handleListQuestions(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.AgentEdits == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"questions": []any{}})
@@ -733,6 +782,66 @@ func (s *Server) handleCancelQuestion(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, q)
 }
 
+func (s *Server) handleUpdateQueuedQuestionTurn(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	questionID := r.PathValue("questionId")
+	turnID := r.PathValue("turnId")
+	var req agentedit.UpdateQueuedTurnRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	q, err := s.cfg.AgentEdits.EditQueuedQuestionTurn(r.Context(), id, questionID, turnID, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, q)
+}
+
+func (s *Server) handleCancelQuestionTurn(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	questionID := r.PathValue("questionId")
+	turnID := r.PathValue("turnId")
+	q, err := s.cfg.AgentEdits.CancelQuestionTurn(r.Context(), id, questionID, turnID)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, q)
+}
+
+func (s *Server) handleReorderQuestionQueue(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	questionID := r.PathValue("questionId")
+	var req agentedit.ReorderQuestionQueueRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	res, err := s.cfg.AgentEdits.ReorderQuestionQueue(r.Context(), id, questionID, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	if res.Jobs == nil {
+		res.Jobs = []agentedit.Job{}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleDeleteQuestion(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.AgentEdits == nil {
 		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
@@ -770,7 +879,9 @@ func writeReviewError(w http.ResponseWriter, err error) {
 		errors.Is(err, agentedit.ErrRebaseConflict),
 		errors.Is(err, agentedit.ErrNoMessageChanges),
 		errors.Is(err, agentedit.ErrQuestionRunning),
-		errors.Is(err, agentedit.ErrQuestionNotCancellable):
+		errors.Is(err, agentedit.ErrQuestionNotCancellable),
+		errors.Is(err, agentedit.ErrNotQueued),
+		errors.Is(err, agentedit.ErrCommentInUse):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		http.Error(w, err.Error(), http.StatusBadRequest)

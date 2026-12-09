@@ -50,38 +50,45 @@ type Job struct {
 	Branch           string                `json:"branch"`
 	Backend          string                `json:"backend"`
 	Model            string                `json:"model,omitempty"`
-	TargetSHA        string                `json:"targetSha"`
-	TargetShortSHA   string                `json:"targetShortSha"`
-	TargetSubject    string                `json:"targetSubject"`
-	OldHeadSHA       string                `json:"oldHeadSha"`
-	NewCommitSHA     string                `json:"newCommitSha,omitempty"`
-	NewShortSHA      string                `json:"newShortSha,omitempty"`
-	NewHeadSHA       string                `json:"newHeadSha,omitempty"`
-	BackupRef        string                `json:"backupRef,omitempty"`
-	RebasedCommits   int                   `json:"rebasedCommits,omitempty"`
-	CommentIDs       []string              `json:"commentIds"`
-	Comments         []review.LineComment  `json:"comments"`
-	SourceQuestionID string                `json:"sourceQuestionId,omitempty"`
-	QuestionContext  []QuestionContextTurn `json:"questionContext,omitempty"`
-	PriorFixes       []PriorFixSummary     `json:"priorFixes,omitempty"`
-	Status           string                `json:"status"` // queued, running, succeeded, failed, cancelled, reverted
-	Stage            string                `json:"stage,omitempty"`
-	Progress         []string              `json:"progress,omitempty"`
-	Summary          string                `json:"summary,omitempty"`
-	DiffStat         string                `json:"diffStat,omitempty"`
-	Error            string                `json:"error,omitempty"`
-	Revertible       bool                  `json:"revertible"`
-	RunID            string                `json:"runId,omitempty"`
-	MsgFileName      string                `json:"msgFileName,omitempty"`
-	CreatedAt        string                `json:"createdAt"`
-	UpdatedAt        string                `json:"updatedAt"`
-	CompletedAt      string                `json:"completedAt,omitempty"`
+	TargetSHA           string                `json:"targetSha"`
+	TargetShortSHA      string                `json:"targetShortSha"`
+	TargetSubject       string                `json:"targetSubject"`
+	TargetCommitKey     string                `json:"targetCommitKey,omitempty"`
+	OldHeadSHA          string                `json:"oldHeadSha"`
+	NewCommitSHA        string                `json:"newCommitSha,omitempty"`
+	NewShortSHA         string                `json:"newShortSha,omitempty"`
+	NewHeadSHA          string                `json:"newHeadSha,omitempty"`
+	BackupRef           string                `json:"backupRef,omitempty"`
+	RebasedCommits      int                   `json:"rebasedCommits,omitempty"`
+	CommentIDs          []string              `json:"commentIds"`
+	Comments            []review.LineComment  `json:"comments"`
+	SourceQuestionID    string                `json:"sourceQuestionId,omitempty"`
+	QuestionContext     []QuestionContextTurn `json:"questionContext,omitempty"`
+	PriorFixes          []PriorFixSummary     `json:"priorFixes,omitempty"`
+	Status              string                `json:"status"` // queued, running, succeeded, failed, cancelled, reverted
+	Stage               string                `json:"stage,omitempty"`
+	Progress            []string              `json:"progress,omitempty"`
+	Summary             string                `json:"summary,omitempty"`
+	DiffStat            string                `json:"diffStat,omitempty"`
+	Error               string                `json:"error,omitempty"`
+	Revertible          bool                  `json:"revertible"`
+	RunID               string                `json:"runId,omitempty"`
+	MsgFileName         string                `json:"msgFileName,omitempty"`
+	QueueOrder          int                   `json:"queueOrder,omitempty"`
+	QueuePosition       int                   `json:"queuePosition,omitempty"`
+	ThreadOrder         int                   `json:"threadOrder,omitempty"`
+	ExplicitInstruction bool                  `json:"explicitInstruction,omitempty"`
+	CreatedAt           string                `json:"createdAt"`
+	UpdatedAt           string                `json:"updatedAt"`
+	CompletedAt         string                `json:"completedAt,omitempty"`
 }
 
-// ReviewAgentCounts reports how many edit jobs and read-only questions are currently active for a review.
+// ReviewAgentCounts reports how many edit jobs and read-only questions are currently active or queued for a review.
 type ReviewAgentCounts struct {
 	RunningEdits     int
 	RunningQuestions int
+	QueuedEdits      int
+	QueuedQuestions  int
 }
 
 // StartEditRequest launches an agent edit on a target commit using either an inline comment,
@@ -101,9 +108,10 @@ type StartEditRequest struct {
 	OldLine     int    `json:"oldLine,omitempty"`
 	NewLine     int    `json:"newLine,omitempty"`
 	Side        string `json:"side,omitempty"`
-	LineText    string `json:"lineText,omitempty"`
-	TokenText   string `json:"tokenText,omitempty"`
-	Instruction string `json:"instruction,omitempty"`
+	LineText            string `json:"lineText,omitempty"`
+	TokenText           string `json:"tokenText,omitempty"`
+	Instruction         string `json:"instruction,omitempty"`
+	ExplicitInstruction *bool  `json:"-"`
 }
 
 // EditCommitMessageRequest directly rewrites a commit's message without invoking an LLM.
@@ -144,9 +152,11 @@ type Manager struct {
 	mu                    sync.Mutex
 	activeRepo            map[string]string             // repoPath -> running edit jobID
 	activeEditReviews     map[string]string             // edit jobID -> reviewID
+	queuedEditReviews     map[string]string             // queued edit jobID -> reviewID
 	cancels               map[string]context.CancelFunc // edit jobID -> cancel func
 	activeQuestions       map[string]bool               // questionID -> currently running
 	activeQuestionReviews map[string]string             // questionID -> reviewID
+	queuedTurnReviews     map[string]string             // queued turnID -> reviewID
 	questionCancels       map[string]context.CancelFunc // questionID -> cancel func
 	repoOps               map[string]*sync.Mutex        // repoPath -> serialized git mutation lock
 }
@@ -199,24 +209,56 @@ func NewManager(cfg Config) (*Manager, error) {
 		shutdownCh:            make(chan struct{}),
 		activeRepo:            make(map[string]string),
 		activeEditReviews:     make(map[string]string),
+		queuedEditReviews:     make(map[string]string),
 		cancels:               make(map[string]context.CancelFunc),
 		activeQuestions:       make(map[string]bool),
 		activeQuestionReviews: make(map[string]string),
+		queuedTurnReviews:     make(map[string]string),
 		questionCancels:       make(map[string]context.CancelFunc),
 		repoOps:               make(map[string]*sync.Mutex),
 	}
-	m.reattachRunningJobs()
-	m.reattachRunningQuestions()
+	editAttaches, reposToSched, qToSchedFromEdits := m.reattachRunningJobs()
+	questionAttaches, reposFromQs, qToSched := m.reattachRunningQuestions()
+	for r := range reposFromQs {
+		reposToSched[r] = true
+	}
+	for repoKey, qs := range qToSchedFromEdits {
+		if qToSched[repoKey] == nil {
+			qToSched[repoKey] = make(map[string]bool)
+		}
+		for qid := range qs {
+			qToSched[repoKey][qid] = true
+		}
+	}
 	m.pruneOrphanedRunDirs()
+	for _, item := range editAttaches {
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		m.mu.Lock()
+		m.cancels[item.job.ID] = cancel
+		m.watcherWG.Add(1)
+		m.mu.Unlock()
+		go m.executeJob(cancelCtx, cancel, item.reg, item.meta, item.job, true)
+	}
+	for _, item := range questionAttaches {
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		m.mu.Lock()
+		m.questionCancels[item.questionID] = cancel
+		m.watcherWG.Add(1)
+		m.mu.Unlock()
+		go m.executeQuestionTurn(cancelCtx, cancel, item.reg, item.meta, item.questionID, item.turnID, true)
+	}
+	m.scheduleAllPending(reposToSched, qToSched)
 	return m, nil
 }
 
 // Shutdown detaches from all running external agent workers WITHOUT cancelling or killing them,
 // while waiting for brief in-flight git-apply critical sections and watcher detach to finish.
 func (m *Manager) Shutdown(ctx context.Context) {
+	m.mu.Lock()
 	m.shutdownOnce.Do(func() {
 		close(m.shutdownCh)
 	})
+	m.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		m.criticalWG.Wait()
@@ -238,7 +280,7 @@ func (m *Manager) isShuttingDown() bool {
 	}
 }
 
-// ActiveCountsByReview returns a snapshot of currently running edit jobs and questions per reviewID.
+// ActiveCountsByReview returns a snapshot of currently running and queued edit jobs and questions per reviewID.
 func (m *Manager) ActiveCountsByReview() map[string]ReviewAgentCounts {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -257,6 +299,22 @@ func (m *Manager) ActiveCountsByReview() map[string]ReviewAgentCounts {
 		}
 		c := out[revID]
 		c.RunningQuestions++
+		out[revID] = c
+	}
+	for _, revID := range m.queuedEditReviews {
+		if revID == "" {
+			continue
+		}
+		c := out[revID]
+		c.QueuedEdits++
+		out[revID] = c
+	}
+	for _, revID := range m.queuedTurnReviews {
+		if revID == "" {
+			continue
+		}
+		c := out[revID]
+		c.QueuedQuestions++
 		out[revID] = c
 	}
 	return out
@@ -279,7 +337,9 @@ func (m *Manager) DefaultBackend() string {
 	return m.defaultBackend
 }
 
-// StartEdit validates git preconditions, persists a Job, and starts the isolated edit asynchronously.
+// StartEdit validates git preconditions, persists a Job, and starts the isolated edit asynchronously
+// (or queues it in FIFO order if another edit is already running on the repository or if a linked
+// Q&A thread is still producing an answer).
 func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditRequest) (Job, error) {
 	if m.isShuttingDown() {
 		return Job{}, ErrDetached
@@ -300,74 +360,69 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 
 	repoKey := filepath.Clean(reg.RepoPath)
 
-	// Guard against overlapping edits on the same repo while we perform preflight checks.
-	m.mu.Lock()
-	if existingID, busy := m.activeRepo[repoKey]; busy {
-		m.mu.Unlock()
-		return Job{}, fmt.Errorf("%w (job %s)", ErrEditInProgress, existingID)
-	}
-	jobID := newJobID()
-	m.activeRepo[repoKey] = jobID
-	m.activeEditReviews[jobID] = reviewID
-	m.mu.Unlock()
-
-	releaseActive := true
-	defer func() {
-		if releaseActive {
-			m.mu.Lock()
-			if m.activeRepo[repoKey] == jobID {
-				delete(m.activeRepo, repoKey)
-			}
-			delete(m.activeEditReviews, jobID)
-			m.mu.Unlock()
-		}
-	}()
-
 	// Reject detached HEAD cleanly.
 	if reg.Branch == "" || reg.Branch == "HEAD" {
 		return Job{}, ErrDetachedHead
 	}
 
-	// Verify branch HEAD and expectedHeadSHA.
-	oldHeadSHA, err := gitRun(ctx, reg.RepoPath, nil, "rev-parse", "--verify", "refs/heads/"+reg.Branch)
-	if err != nil {
-		return Job{}, fmt.Errorf("resolve branch %q: %w", reg.Branch, err)
+	// Snapshot whether the repo was already busy BEFORE git preflight so we never run directly
+	// against a potentially stale HEAD if an in-flight edit completes during preflight.
+	m.mu.Lock()
+	_, wasRepoBusy := m.activeRepo[repoKey]
+	priorJobsSnapshot, _ := m.loadJobsLocked(repoKey)
+	m.mu.Unlock()
+
+	// Verify branch HEAD and clean worktree under repoMutex so we never observe an in-flight applyBranchHead reset.
+	repoMu := m.repoMutex(repoKey)
+	repoMu.Lock()
+	oldHeadSHA, headErr := gitRun(ctx, reg.RepoPath, nil, "rev-parse", "--verify", "refs/heads/"+reg.Branch)
+	var cleanErr error
+	if headErr == nil {
+		if wtPath, checkedOut, wtErr := findBranchWorktree(ctx, reg.RepoPath, reg.Branch); wtErr != nil {
+			cleanErr = fmt.Errorf("inspect worktrees: %w", wtErr)
+		} else if checkedOut {
+			cleanErr = ensureWorktreeClean(ctx, wtPath)
+		}
+	}
+	repoMu.Unlock()
+
+	if headErr != nil {
+		return Job{}, fmt.Errorf("resolve branch %q: %w", reg.Branch, headErr)
 	}
 	oldHeadSHA = strings.TrimSpace(oldHeadSHA)
 	if exp := strings.TrimSpace(req.ExpectedHeadSHA); exp != "" && exp != oldHeadSHA {
-		return Job{}, fmt.Errorf("%w: expected %s, current %s", review.ErrHeadMoved, shortSHA(exp), shortSHA(oldHeadSHA))
-	}
-
-	// Verify checked-out worktree (if any) is clean before running the agent.
-	if wtPath, checkedOut, err := findBranchWorktree(ctx, reg.RepoPath, reg.Branch); err != nil {
-		return Job{}, fmt.Errorf("inspect worktrees: %w", err)
-	} else if checkedOut {
-		if err := ensureWorktreeClean(ctx, wtPath); err != nil {
-			return Job{}, err
+		// Allow when branch HEAD moved solely via Revue's own recent agent edits (e.g. a queued edit
+		// just landed milliseconds before the client refreshed), while still rejecting external moves.
+		m.mu.Lock()
+		latestJobs, _ := m.loadJobsLocked(repoKey)
+		knownChain := isKnownRecentHeadChainLocked(latestJobs, reviewID, exp, oldHeadSHA)
+		if knownChain {
+			priorJobsSnapshot = latestJobs
 		}
+		m.mu.Unlock()
+		if !knownChain {
+			return Job{}, fmt.Errorf("%w: expected %s, current %s", review.ErrHeadMoved, shortSHA(exp), shortSHA(oldHeadSHA))
+		}
+	}
+	if cleanErr != nil {
+		return Job{}, cleanErr
 	}
 
 	// Optional source read-only Q&A thread being escalated into a write-and-fix edit.
+	// When the Q&A thread is still running, this edit will queue cleanly behind it.
 	var (
 		srcQuestion     *Question
+		wasSrcQBusy     bool
 		questionContext []QuestionContextTurn
 		priorFixes      []PriorFixSummary
 	)
 	if srcQID := strings.TrimSpace(req.SourceQuestionID); srcQID != "" {
-		m.mu.Lock()
-		qRunning := m.activeQuestions[srcQID]
-		m.mu.Unlock()
-		if qRunning {
-			return Job{}, ErrQuestionRunning
-		}
 		q, err := m.GetQuestion(ctx, reviewID, srcQID)
 		if err != nil {
 			return Job{}, err
 		}
-		if q.Status == "running" {
-			return Job{}, ErrQuestionRunning
-		}
 		srcQuestion = &q
+		wasSrcQBusy = hasInFlightQuestionTurn(q)
 		questionContext = extractQuestionContextTurns(q)
 		priorFixes = m.loadPriorFixesForQuestion(repoKey, reviewID, q)
 	}
@@ -378,6 +433,11 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 		existing, err := m.reviews.GetCommentsByIDs(ctx, reviewID, req.CommentIDs)
 		if err != nil {
 			return Job{}, err
+		}
+		for _, c := range existing {
+			if c.Status == "running" || c.Status == "queued" {
+				return Job{}, ErrCommentInUse
+			}
 		}
 		comments = append(comments, existing...)
 	}
@@ -395,28 +455,50 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 	if targetArg == "" {
 		targetArg = oldHeadSHA
 	}
-	targetSHA, err := gitRun(ctx, reg.RepoPath, nil, "rev-parse", "--verify", targetArg+"^{commit}")
-	if err != nil {
+	resolveTargetOnBranch := func(rawArg string) (string, error) {
+		sha, err := gitRun(ctx, reg.RepoPath, nil, "rev-parse", "--verify", rawArg+"^{commit}")
+		if err == nil {
+			sha = strings.TrimSpace(sha)
+			if _, ancErr := gitRun(ctx, reg.RepoPath, nil, "merge-base", "--is-ancestor", sha, oldHeadSHA); ancErr == nil {
+				return sha, nil
+			}
+		}
+		// Walk recent Revue edit rewrites in case a prior queued edit just amended targetArg.
+		if remapped := remapTargetThroughRecentJobsLocked(priorJobsSnapshot, reviewID, rawArg); remapped != "" && remapped != rawArg {
+			if sha2, err2 := gitRun(ctx, reg.RepoPath, nil, "rev-parse", "--verify", remapped+"^{commit}"); err2 == nil {
+				sha2 = strings.TrimSpace(sha2)
+				if _, ancErr := gitRun(ctx, reg.RepoPath, nil, "merge-base", "--is-ancestor", sha2, oldHeadSHA); ancErr == nil {
+					return sha2, nil
+				}
+			}
+		}
+		// If rawArg was a descendant commit rebased by an earlier Revue edit, map it by content-addressed CommitKey.
+		if err == nil && sha != "" {
+			if rawKey, keyErr := review.ComputeCommitKey(ctx, reg.RepoPath, sha); keyErr == nil && rawKey != "" {
+				if remapped := resolveBranchCommitByKey(ctx, reg.RepoPath, reg.BaseRef, oldHeadSHA, rawKey); remapped != "" {
+					return remapped, nil
+				}
+			}
+		}
 		if srcQuestion != nil && srcQuestion.CommitKey != "" {
 			if remapped := resolveBranchCommitByKey(ctx, reg.RepoPath, reg.BaseRef, oldHeadSHA, srcQuestion.CommitKey); remapped != "" {
-				targetSHA = remapped
-				err = nil
+				return remapped, nil
+			}
+		}
+		if len(comments) > 0 && comments[0].CommitKey != "" {
+			if remapped := resolveBranchCommitByKey(ctx, reg.RepoPath, reg.BaseRef, oldHeadSHA, comments[0].CommitKey); remapped != "" {
+				return remapped, nil
 			}
 		}
 		if err != nil {
-			return Job{}, fmt.Errorf("resolve target commit %q: %w", targetArg, err)
+			return "", fmt.Errorf("resolve target commit %q: %w", rawArg, err)
 		}
+		return "", review.ErrCommitNotInBranch
 	}
-	targetSHA = strings.TrimSpace(targetSHA)
-	if _, err := gitRun(ctx, reg.RepoPath, nil, "merge-base", "--is-ancestor", targetSHA, oldHeadSHA); err != nil {
-		remapped := ""
-		if srcQuestion != nil && srcQuestion.CommitKey != "" {
-			remapped = resolveBranchCommitByKey(ctx, reg.RepoPath, reg.BaseRef, oldHeadSHA, srcQuestion.CommitKey)
-		}
-		if remapped == "" {
-			return Job{}, review.ErrCommitNotInBranch
-		}
-		targetSHA = remapped
+
+	targetSHA, err := resolveTargetOnBranch(targetArg)
+	if err != nil {
+		return Job{}, err
 	}
 
 	meta, err := readCommitMeta(ctx, reg.RepoPath, targetSHA)
@@ -434,6 +516,13 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 	for _, c := range comments {
 		if c.CommitSHA != targetSHA && (targetKey == "" || c.CommitKey != targetKey) {
 			return Job{}, fmt.Errorf("comment %s belongs to commit %s, not %s", c.ID, shortSHA(c.CommitSHA), shortSHA(targetSHA))
+		}
+	}
+
+	var createdCommentID string
+	cleanupCreatedComment := func() {
+		if createdCommentID != "" {
+			_ = m.reviews.DeleteComment(context.Background(), reviewID, createdCommentID)
 		}
 	}
 
@@ -475,6 +564,7 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 		if err != nil {
 			return Job{}, err
 		}
+		createdCommentID = created.ID
 		comments = append(comments, created)
 	}
 
@@ -487,64 +577,187 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 		commentIDs = append(commentIDs, c.ID)
 	}
 
+	explicitInstr := true
+	if req.ExplicitInstruction != nil {
+		explicitInstr = *req.ExplicitInstruction
+	}
+
+	jobID := newJobID()
 	now := time.Now().UTC().Format(time.RFC3339)
-	startProgress := fmt.Sprintf("Starting %s edit on %s (%d comment%s)...", backend, shortSHA(targetSHA), len(comments), pluralS(len(comments)))
 	srcQID := ""
 	if srcQuestion != nil {
 		srcQID = srcQuestion.ID
-		startProgress = fmt.Sprintf("Starting %s fix from Q&A on %s...", backend, shortSHA(targetSHA))
-	}
-	job := Job{
-		ID:               jobID,
-		ReviewID:         reviewID,
-		RepoPath:         repoKey,
-		Branch:           reg.Branch,
-		Backend:          backend,
-		Model:            model,
-		TargetSHA:        targetSHA,
-		TargetShortSHA:   shortSHA(targetSHA),
-		TargetSubject:    meta.Subject,
-		OldHeadSHA:       oldHeadSHA,
-		BackupRef:        fmt.Sprintf("refs/revue/backups/%s/%s", reviewID, jobID),
-		CommentIDs:       commentIDs,
-		Comments:         comments,
-		SourceQuestionID: srcQID,
-		QuestionContext:  questionContext,
-		PriorFixes:       priorFixes,
-		Status:           "running",
-		Stage:            "preparing",
-		Progress:         []string{startProgress},
-		CreatedAt:        now,
-		UpdatedAt:        now,
 	}
 
-	if err := m.saveJob(repoKey, job); err != nil {
-		return Job{}, err
+	job := Job{
+		ID:                  jobID,
+		ReviewID:            reviewID,
+		RepoPath:            repoKey,
+		Branch:              reg.Branch,
+		Backend:             backend,
+		Model:               model,
+		TargetSHA:           targetSHA,
+		TargetShortSHA:      shortSHA(targetSHA),
+		TargetSubject:       meta.Subject,
+		TargetCommitKey:     targetKey,
+		OldHeadSHA:          oldHeadSHA,
+		BackupRef:           fmt.Sprintf("refs/revue/backups/%s/%s", reviewID, jobID),
+		CommentIDs:          commentIDs,
+		Comments:            comments,
+		SourceQuestionID:    srcQID,
+		QuestionContext:     questionContext,
+		PriorFixes:          priorFixes,
+		ExplicitInstruction: explicitInstr,
+		CreatedAt:           now,
+		UpdatedAt:           now,
 	}
-	if srcQID != "" {
-		m.linkEditJobToQuestion(repoKey, reviewID, srcQID, job.ID)
+
+	// Atomically decide whether to run immediately or enqueue under m.mu.
+	m.mu.Lock()
+	if m.isShuttingDown() {
+		m.mu.Unlock()
+		cleanupCreatedComment()
+		return Job{}, ErrDetached
 	}
-	_ = m.reviews.UpdateCommentsStatus(ctx, reviewID, commentIDs, "running", jobID, "", "")
+	jobsList, _ := m.loadJobsLocked(repoKey)
+	if len(commentIDs) > 0 {
+		wantedComments := make(map[string]bool, len(commentIDs))
+		for _, cid := range commentIDs {
+			wantedComments[cid] = true
+		}
+		for _, existingJob := range jobsList {
+			if existingJob.Status != "running" && existingJob.Status != "queued" {
+				continue
+			}
+			for _, cid := range existingJob.CommentIDs {
+				if wantedComments[cid] {
+					m.mu.Unlock()
+					cleanupCreatedComment()
+					return Job{}, ErrCommentInUse
+				}
+			}
+		}
+	}
+	questionsList, _ := m.loadQuestionsLocked(repoKey)
+	qByID := make(map[string]Question, len(questionsList))
+	srcQIdx := -1
+	for i := range questionsList {
+		qByID[questionsList[i].ID] = questionsList[i]
+		if srcQID != "" && questionsList[i].ID == srcQID {
+			srcQIdx = i
+		}
+	}
+	if srcQID != "" && srcQIdx >= 0 {
+		job.ThreadOrder = nextThreadOrderLocked(questionsList[srcQIdx], jobsList)
+	}
+
+	// If another edit completed during our git preflight or a source Q&A turn was in-flight when
+	// we read it, enqueue so prepareAndExecuteQueuedJob re-reads fresh HEAD and Q&A context.
+	headMutatedDuringPreflight := hasNewHeadMutationLocked(priorJobsSnapshot, jobsList, reviewID)
+	blockedByQ := m.isEditBlockedByQuestionLocked(job, qByID, jobsList)
+	_, repoBusyNow := m.activeRepo[repoKey]
+	hasPriorEligible := m.hasEligibleQueuedEditLocked(jobsList, questionsList)
+	canStartNow := !wasRepoBusy && !repoBusyNow && !blockedByQ && !hasPriorEligible && !wasSrcQBusy && !headMutatedDuringPreflight
 
 	var (
 		runCtx context.Context
 		cancel context.CancelFunc
 	)
-	if m.detached != nil {
-		runCtx, cancel = context.WithCancel(context.Background())
+	if canStartNow {
+		startProgress := fmt.Sprintf("Starting %s edit on %s (%d comment%s)...", backend, shortSHA(targetSHA), len(comments), pluralS(len(comments)))
+		if srcQID != "" {
+			startProgress = fmt.Sprintf("Starting %s fix from Q&A on %s...", backend, shortSHA(targetSHA))
+		}
+		job.Status = "running"
+		job.Stage = "preparing"
+		job.Progress = []string{startProgress}
+		if m.detached != nil {
+			runCtx, cancel = context.WithCancel(context.Background())
+		} else {
+			runCtx, cancel = context.WithTimeout(context.Background(), m.timeout)
+		}
 	} else {
-		runCtx, cancel = context.WithTimeout(context.Background(), m.timeout)
+		job.Status = "queued"
+		job.Stage = "queued"
+		job.QueueOrder = nextQueueOrderLocked(jobsList)
 	}
-	m.mu.Lock()
-	m.cancels[jobID] = cancel
+
+	jobsList = append(jobsList, job)
+	jobsList = trimJobsPreservingActive(jobsList, 60)
+	if !canStartNow {
+		populateQueuePositions(jobsList)
+		for i := range jobsList {
+			if jobsList[i].ID == jobID {
+				pos := jobsList[i].QueuePosition
+				var qMsg string
+				if blockedByQ {
+					qMsg = fmt.Sprintf("Queued (#%d) — waiting for Q&A answer...", pos)
+				} else {
+					qMsg = fmt.Sprintf("Queued (#%d) — waiting for active edit to finish...", pos)
+				}
+				jobsList[i].Progress = []string{qMsg}
+				job = jobsList[i]
+				break
+			}
+		}
+	}
+
+	if err := m.saveJobsLocked(repoKey, jobsList); err != nil {
+		m.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		cleanupCreatedComment()
+		return Job{}, err
+	}
+
+	linkedQUpdated := false
+	if srcQID != "" && srcQIdx >= 0 {
+		alreadyLinked := false
+		for _, eid := range questionsList[srcQIdx].EditJobIDs {
+			if eid == jobID {
+				alreadyLinked = true
+				break
+			}
+		}
+		if !alreadyLinked {
+			questionsList[srcQIdx].EditJobIDs = append(questionsList[srcQIdx].EditJobIDs, jobID)
+			questionsList[srcQIdx].UpdatedAt = now
+			_ = m.saveQuestionsLocked(repoKey, questionsList)
+			linkedQUpdated = true
+		}
+	}
+
+	if canStartNow {
+		m.activeRepo[repoKey] = jobID
+		m.activeEditReviews[jobID] = reviewID
+		m.cancels[jobID] = cancel
+		m.watcherWG.Add(1)
+	} else {
+		m.queuedEditReviews[jobID] = reviewID
+	}
 	m.mu.Unlock()
 
-	releaseActive = false
-	m.emit("agent_edit_started", reviewID+":"+jobID)
+	if linkedQUpdated {
+		m.emit("agent_question_updated", reviewID+":"+srcQID)
+	}
 
-	m.watcherWG.Add(1)
-	go m.executeJob(runCtx, cancel, reg, meta, job, false)
+	if canStartNow {
+		_ = m.reviews.UpdateCommentsStatus(context.Background(), reviewID, commentIDs, "running", jobID, "", "")
+		m.emit("agent_edit_started", reviewID+":"+jobID)
+		go m.executeJob(runCtx, cancel, reg, meta, job, false)
+		return job, nil
+	}
 
+	_ = m.reviews.MarkCommentsQueued(context.Background(), reviewID, commentIDs, jobID)
+	m.emit("agent_edit_queued", reviewID+":"+jobID)
+	// If the repo became idle during preflight (or a source Q&A turn finished), promote immediately with fresh preflight.
+	if !blockedByQ {
+		m.scheduleRepo(repoKey)
+		if fresh, err := m.GetJob(ctx, reviewID, jobID); err == nil {
+			return fresh, nil
+		}
+	}
 	return job, nil
 }
 
@@ -578,6 +791,7 @@ func (m *Manager) EditCommitMessage(ctx context.Context, reviewID string, req Ed
 			delete(m.activeRepo, repoKey)
 		}
 		m.mu.Unlock()
+		m.scheduleRepo(repoKey)
 	}()
 
 	if reg.Branch == "" || reg.Branch == "HEAD" {
@@ -693,6 +907,7 @@ func (m *Manager) EditCommitMessage(ctx context.Context, reviewID string, req Ed
 
 	newSubject := strings.TrimSpace(strings.SplitN(newMsg, "\n", 2)[0])
 	m.remapQuestionsForCommit(repoKey, reviewID, targetSHA, oldKey, amendedSHA, newKey, newSubject)
+	m.remapQueuedJobsForCommit(repoKey, reviewID, targetSHA, oldKey, amendedSHA, newKey, newSubject)
 	if rebasedCount > 0 {
 		m.remapRebasedDescendants(context.Background(), repoKey, reviewID, targetSHA, oldHeadSHA, amendedSHA, newHeadSHA)
 	}
@@ -756,6 +971,7 @@ func (m *Manager) ListJobs(ctx context.Context, reviewID string) ([]Job, error) 
 	m.mu.Lock()
 	all, _ := m.loadJobsLocked(repoKey)
 	m.mu.Unlock()
+	populateQueuePositions(all)
 
 	out := make([]Job, 0, len(all))
 	for _, j := range all {
@@ -784,6 +1000,7 @@ func (m *Manager) GetJob(ctx context.Context, reviewID, jobID string) (Job, erro
 	m.mu.Lock()
 	all, _ := m.loadJobsLocked(repoKey)
 	m.mu.Unlock()
+	populateQueuePositions(all)
 
 	for _, j := range all {
 		if j.ReviewID == reviewID && j.ID == jobID {
@@ -794,27 +1011,64 @@ func (m *Manager) GetJob(ctx context.Context, reviewID, jobID string) (Job, erro
 	return Job{}, ErrJobNotFound
 }
 
-// CancelJob cancels an actively running agent edit job without modifying the real branch.
+// CancelJob cancels an actively running or queued agent edit job without modifying the real branch.
 func (m *Manager) CancelJob(ctx context.Context, reviewID, jobID string) (Job, error) {
-	job, err := m.GetJob(ctx, reviewID, jobID)
+	reg, err := m.reviews.ResolveReview(ctx, reviewID)
 	if err != nil {
 		return Job{}, err
 	}
-	if job.Status != "running" && job.Status != "queued" {
+	repoKey := filepath.Clean(reg.RepoPath)
+
+	m.mu.Lock()
+	list, _ := m.loadJobsLocked(repoKey)
+	idx := -1
+	for i := range list {
+		if list[i].ReviewID == reviewID && list[i].ID == jobID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		m.mu.Unlock()
+		return Job{}, ErrJobNotFound
+	}
+	j := &list[idx]
+	if j.Status == "queued" {
+		now := time.Now().UTC().Format(time.RFC3339)
+		j.Status = "cancelled"
+		j.Stage = "cancelled"
+		j.QueueOrder = 0
+		j.QueuePosition = 0
+		j.Error = "cancelled by reviewer"
+		j.CompletedAt = now
+		j.UpdatedAt = now
+		j.appendProgress("Cancelled from queue")
+		updated := *j
+		commentIDs := append([]string(nil), j.CommentIDs...)
+		srcQID := j.SourceQuestionID
+		delete(m.queuedEditReviews, jobID)
+		_ = m.saveJobsLocked(repoKey, list)
+		m.mu.Unlock()
+
+		_ = m.reviews.UpdateCommentsStatus(context.Background(), reviewID, commentIDs, "open", jobID, "", "")
+		m.emit("agent_edit_cancelled", reviewID+":"+jobID)
+		m.scheduleAfterEdit(repoKey, srcQID)
+		return updated, nil
+	}
+	if j.Status != "running" {
+		m.mu.Unlock()
 		return Job{}, ErrNotCancellable
 	}
-	m.mu.Lock()
 	cancel := m.cancels[jobID]
+	j.Stage = "cancelling"
+	j.appendProgress("Cancellation requested...")
+	j.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	_ = m.saveJobsLocked(repoKey, list)
 	m.mu.Unlock()
+
 	if cancel != nil {
 		cancel()
 	}
-	m.updateJob(job.RepoPath, jobID, func(j *Job) {
-		if j.Status == "running" || j.Status == "queued" {
-			j.Stage = "cancelling"
-			j.appendProgress("Cancellation requested...")
-		}
-	})
 	return m.GetJob(ctx, reviewID, jobID)
 }
 
@@ -825,6 +1079,13 @@ func (m *Manager) RevertJob(ctx context.Context, reviewID, jobID string) (Job, e
 		return Job{}, err
 	}
 	repoKey := filepath.Clean(reg.RepoPath)
+
+	scheduleAfterRevert := false
+	defer func() {
+		if scheduleAfterRevert {
+			m.scheduleRepo(repoKey)
+		}
+	}()
 
 	repoMu := m.repoMutex(repoKey)
 	repoMu.Lock()
@@ -838,6 +1099,7 @@ func (m *Manager) RevertJob(ctx context.Context, reviewID, jobID string) (Job, e
 	revertToken := "revert:" + jobID
 	m.activeRepo[repoKey] = revertToken
 	m.mu.Unlock()
+	scheduleAfterRevert = true
 	defer func() {
 		m.mu.Lock()
 		if m.activeRepo[repoKey] == revertToken {
@@ -874,6 +1136,7 @@ func (m *Manager) RevertJob(ctx context.Context, reviewID, jobID string) (Job, e
 		newCommitKey, _ := review.ComputeCommitKey(ctx, repoKey, job.NewCommitSHA)
 		_ = m.reviews.RemapOpenCommentsForCommit(ctx, reviewID, job.NewCommitSHA, newCommitKey, job.TargetSHA, origKey)
 		m.remapQuestionsForCommit(repoKey, reviewID, job.NewCommitSHA, newCommitKey, job.TargetSHA, origKey, job.TargetSubject)
+		m.remapQueuedJobsForCommit(repoKey, reviewID, job.NewCommitSHA, newCommitKey, job.TargetSHA, origKey, job.TargetSubject)
 		if job.NewHeadSHA != "" && job.OldHeadSHA != "" && job.NewHeadSHA != job.NewCommitSHA {
 			m.remapRebasedDescendants(ctx, repoKey, reviewID, job.NewCommitSHA, job.NewHeadSHA, job.TargetSHA, job.OldHeadSHA)
 		}
@@ -920,6 +1183,33 @@ func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg
 			m.mu.Lock()
 			delete(m.cancels, job.ID)
 			delete(m.activeEditReviews, job.ID)
+			delete(m.queuedEditReviews, job.ID)
+			if m.activeRepo[repoKey] == job.ID {
+				delete(m.activeRepo, repoKey)
+			}
+			m.mu.Unlock()
+		})
+	}
+	// finishAtomically persists the terminal job state AND releases activeRepo/cancels under
+	// the same mutex acquisition so scheduled follow-up jobs and Q&A turns observe a consistent state.
+	finishAtomically := func(mutate func(j *Job)) {
+		cleanupArtifacts()
+		releaseOnce.Do(func() {
+			m.mu.Lock()
+			list, _ := m.loadJobsLocked(repoKey)
+			now := time.Now().UTC().Format(time.RFC3339)
+			for i := range list {
+				if list[i].ID == job.ID {
+					mutate(&list[i])
+					list[i].QueueOrder = 0
+					list[i].UpdatedAt = now
+					break
+				}
+			}
+			_ = m.saveJobsLocked(repoKey, list)
+			delete(m.cancels, job.ID)
+			delete(m.activeEditReviews, job.ID)
+			delete(m.queuedEditReviews, job.ID)
 			if m.activeRepo[repoKey] == job.ID {
 				delete(m.activeRepo, repoKey)
 			}
@@ -938,14 +1228,12 @@ func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg
 			status = "failed"
 			msg = fmt.Sprintf("agent timed out after %s", m.timeout)
 		}
-		cleanupArtifacts()
-		releaseActive()
 		commentStatus := "failed"
 		if status == "cancelled" {
 			commentStatus = "open"
 		}
 		_ = m.reviews.UpdateCommentsStatus(context.Background(), job.ReviewID, job.CommentIDs, commentStatus, job.ID, "", "")
-		m.updateJob(repoKey, job.ID, func(j *Job) {
+		finishAtomically(func(j *Job) {
 			j.Status = status
 			j.Stage = status
 			j.Error = msg
@@ -957,6 +1245,7 @@ func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg
 			evKind = "agent_edit_cancelled"
 		}
 		m.emit(evKind, job.ReviewID+":"+job.ID)
+		m.scheduleAfterEdit(repoKey, job.SourceQuestionID)
 	}
 
 	wtBase := filepath.Join(m.stateDir, "edit-worktrees")
@@ -1165,16 +1454,14 @@ func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg
 	_ = m.reviews.RemapOpenCommentsForCommit(context.Background(), job.ReviewID, job.TargetSHA, oldKey, amendedSHA, newKey)
 	newSubject := strings.TrimSpace(strings.SplitN(normalizeCommitMessage(newMsg), "\n", 2)[0])
 	m.remapQuestionsForCommit(repoKey, job.ReviewID, job.TargetSHA, oldKey, amendedSHA, newKey, newSubject)
+	m.remapQueuedJobsForCommit(repoKey, job.ReviewID, job.TargetSHA, oldKey, amendedSHA, newKey, newSubject)
 	if rebasedCount > 0 {
 		m.remapRebasedDescendants(context.Background(), repoKey, job.ReviewID, job.TargetSHA, job.OldHeadSHA, amendedSHA, newHeadSHA)
 	}
 
-	// Clean up isolated worktree and release the per-repo edit lock BEFORE exposing terminal status,
-	// so immediate follow-up actions (like 1-tap Revert or a direct commit-message edit) never hit ErrEditInProgress.
-	cleanupArtifacts()
-	releaseActive()
-
-	m.updateJob(repoKey, job.ID, func(j *Job) {
+	// Clean up isolated worktree, persist terminal status, and release the per-repo edit lock atomically
+	// so immediate follow-up actions (Revert, direct commit-message edit, or queued edits/turns) observe clean state.
+	finishAtomically(func(j *Job) {
 		j.Status = "succeeded"
 		j.Stage = "done"
 		j.NewCommitSHA = amendedSHA
@@ -1188,6 +1475,7 @@ func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg
 		j.appendProgress(fmt.Sprintf("Updated %s -> %s (%s)", j.TargetShortSHA, shortSHA(amendedSHA), compactDiffStatLine(diffStat)))
 	})
 	m.emit("agent_edit_completed", job.ReviewID+":"+job.ID)
+	m.scheduleAfterEdit(repoKey, job.SourceQuestionID)
 }
 
 func hasCommitMessageComment(comments []review.LineComment) bool {
@@ -1455,10 +1743,8 @@ func (m *Manager) saveJob(repoKey string, job Job) error {
 	if !replaced {
 		list = append(list, job)
 	}
-	// Keep the most recent 60 jobs per repo.
-	if len(list) > 60 {
-		list = list[len(list)-60:]
-	}
+	// Keep the most recent 60 jobs per repo without ever dropping running or queued jobs.
+	list = trimJobsPreservingActive(list, 60)
 	return m.saveJobsLocked(repoKey, list)
 }
 
@@ -1537,20 +1823,33 @@ func (m *Manager) saveJobsLocked(repoPath string, list []Job) error {
 	return os.Rename(tmp, p)
 }
 
-func (m *Manager) reattachRunningJobs() {
+type pendingEditAttach struct {
+	reg  review.RegisteredReview
+	meta commitMeta
+	job  Job
+}
+
+func (m *Manager) reattachRunningJobs() ([]pendingEditAttach, map[string]bool, map[string]map[string]bool) {
+	reposToSchedule := make(map[string]bool)
+	questionsToSchedule := make(map[string]map[string]bool)
+	markQuestion := func(repoKey, qID string) {
+		if repoKey == "" || qID == "" {
+			return
+		}
+		if questionsToSchedule[repoKey] == nil {
+			questionsToSchedule[repoKey] = make(map[string]bool)
+		}
+		questionsToSchedule[repoKey][qID] = true
+	}
+
 	editsDir := filepath.Join(m.stateDir, "edits")
 	entries, err := os.ReadDir(editsDir)
 	if err != nil {
-		return
+		return nil, reposToSchedule, questionsToSchedule
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	type pendingAttach struct {
-		reg  review.RegisteredReview
-		meta commitMeta
-		job  Job
-	}
-	var toAttach []pendingAttach
+	var toAttach []pendingEditAttach
 
 	for _, de := range entries {
 		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
@@ -1568,7 +1867,18 @@ func (m *Manager) reattachRunningJobs() {
 		changed := false
 		for i := range list {
 			j := &list[i]
-			if j.Status != "running" && j.Status != "queued" {
+			if j.Status == "queued" {
+				// Preserve queued edits across revued restarts so the queue resumes automatically.
+				if j.RepoPath != "" && j.ReviewID != "" {
+					repoKey := filepath.Clean(j.RepoPath)
+					m.mu.Lock()
+					m.queuedEditReviews[j.ID] = j.ReviewID
+					m.mu.Unlock()
+					reposToSchedule[repoKey] = true
+				}
+				continue
+			}
+			if j.Status != "running" {
 				continue
 			}
 
@@ -1591,7 +1901,29 @@ func (m *Manager) reattachRunningJobs() {
 					if j.RunID != "" {
 						_ = os.RemoveAll(m.detached.RunDir(j.RunID))
 					}
+					reposToSchedule[repoKey] = true
+					markQuestion(repoKey, j.SourceQuestionID)
 					continue
+				}
+				// If a queued edit was promoted right before a hard crash (RunID == "" & Stage == "preparing"),
+				// re-queue it cleanly so prepareAndExecuteQueuedJob re-resolves fresh HEAD and target commit.
+				if j.RunID == "" && j.Stage == "preparing" && j.Branch != "" {
+					if curHead, hErr := gitRun(context.Background(), repoKey, nil, "rev-parse", "--verify", "refs/heads/"+j.Branch); hErr == nil {
+						curHead = strings.TrimSpace(curHead)
+						if j.OldHeadSHA == "" || curHead == j.OldHeadSHA || isKnownRecentHeadChainLocked(list, j.ReviewID, j.OldHeadSHA, curHead) {
+							j.Status = "queued"
+							j.Stage = "queued"
+							j.QueueOrder = 1
+							j.UpdatedAt = now
+							j.appendProgress("Re-queued after restart during preparation")
+							changed = true
+							m.mu.Lock()
+							m.queuedEditReviews[j.ID] = j.ReviewID
+							m.mu.Unlock()
+							reposToSchedule[repoKey] = true
+							continue
+						}
+					}
 				}
 				if m.canResumeEditJob(repoKey, *j) {
 					reg, regErr := m.reviews.ResolveReview(context.Background(), j.ReviewID)
@@ -1605,7 +1937,7 @@ func (m *Manager) reattachRunningJobs() {
 						}
 						m.mu.Unlock()
 						if !busy {
-							toAttach = append(toAttach, pendingAttach{reg: reg, meta: meta, job: *j})
+							toAttach = append(toAttach, pendingEditAttach{reg: reg, meta: meta, job: *j})
 							resumed = true
 						}
 					}
@@ -1625,7 +1957,10 @@ func (m *Manager) reattachRunningJobs() {
 			_ = m.reviews.UpdateCommentsStatus(context.Background(), j.ReviewID, j.CommentIDs, "open", j.ID, "", "")
 			wtDir := filepath.Join(m.stateDir, "edit-worktrees", j.ID)
 			if j.RepoPath != "" {
+				repoKey := filepath.Clean(j.RepoPath)
 				m.removeDetachedWorktree(j.RepoPath, wtDir)
+				reposToSchedule[repoKey] = true
+				markQuestion(repoKey, j.SourceQuestionID)
 			} else {
 				_ = os.RemoveAll(wtDir)
 			}
@@ -1643,14 +1978,7 @@ func (m *Manager) reattachRunningJobs() {
 		}
 	}
 
-	for _, item := range toAttach {
-		cancelCtx, cancel := context.WithCancel(context.Background())
-		m.mu.Lock()
-		m.cancels[item.job.ID] = cancel
-		m.mu.Unlock()
-		m.watcherWG.Add(1)
-		go m.executeJob(cancelCtx, cancel, item.reg, item.meta, item.job, true)
-	}
+	return toAttach, reposToSchedule, questionsToSchedule
 }
 
 func (m *Manager) detectAlreadyAppliedEdit(repoKey string, j Job) (string, bool) {

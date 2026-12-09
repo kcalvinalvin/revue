@@ -70,6 +70,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private var defaultAgentBackend: String = "agy"
     private var reviewComments: [LineComment] = []
     private var recentEditJobs: [AgentEditJob] = []
+    private var trackedInFlightEditIDs: Set<String> = []
     private var handledTerminalEditJobStates: [String: String] = [:]
     private var bannerJob: AgentEditJob?
     private var bannerDismissedJobID: String?
@@ -2677,18 +2678,23 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         if liveReviewID != nil {
             askToolbarBtn.isHidden = false
             let qCount = questionsForCurrentCommit().count
-            let isAsking = reviewQuestions.contains(where: \.isRunning) || (bannerQuestion?.isRunning == true)
+            let isActivelyAsking = reviewQuestions.contains(where: \.isActivelyRunning) || (bannerQuestion?.isActivelyRunning == true)
+            let queuedQTurns = reviewQuestions.reduce(0) { $0 + $1.queuedTurnCount }
             let askTitle: String?
             if compactLabels {
-                askTitle = qCount > 0 ? "\(qCount)" : nil
-            } else if isAsking {
+                askTitle = queuedQTurns > 0 ? "+\(queuedQTurns)" : (qCount > 0 ? "\(qCount)" : nil)
+            } else if isActivelyAsking && queuedQTurns > 0 {
+                askTitle = "Asking +\(queuedQTurns)"
+            } else if isActivelyAsking {
                 askTitle = "Asking…"
+            } else if queuedQTurns > 0 {
+                askTitle = "Ask (\(queuedQTurns))"
             } else if qCount > 0 && !compactDecisionLabels {
                 askTitle = "Ask (\(qCount))"
             } else {
                 askTitle = "Ask"
             }
-            let askHighlight = isAsking || qCount > 0
+            let askHighlight = isActivelyAsking || queuedQTurns > 0 || qCount > 0
             styleToolbarChip(
                 askToolbarBtn,
                 title: askTitle,
@@ -2699,19 +2705,28 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             )
 
             editsToolbarBtn.isHidden = false
-            let queueCount = queuedCommentCountForCurrentCommit()
-            let isEditing = (bannerJob?.isRunning == true)
+            let noteCount = queuedCommentCountForCurrentCommit()
+            let queuedEditCount = recentEditJobs.filter(\.isQueued).count
+            let isActivelyEditing = recentEditJobs.contains(where: \.isActivelyRunning) || (bannerJob?.isActivelyRunning == true)
             let editsTitle: String?
             if compactLabels {
-                editsTitle = queueCount > 0 ? "\(queueCount)" : nil
-            } else if isEditing {
+                if queuedEditCount > 0 {
+                    editsTitle = "+\(queuedEditCount)"
+                } else {
+                    editsTitle = noteCount > 0 ? "\(noteCount)" : nil
+                }
+            } else if isActivelyEditing && queuedEditCount > 0 {
+                editsTitle = "Editing +\(queuedEditCount)"
+            } else if isActivelyEditing {
                 editsTitle = "Editing…"
-            } else if queueCount > 0 {
-                editsTitle = "Queue \(queueCount)"
+            } else if queuedEditCount > 0 {
+                editsTitle = "Queued (\(queuedEditCount))"
+            } else if noteCount > 0 {
+                editsTitle = "Notes \(noteCount)"
             } else {
                 editsTitle = "Edits"
             }
-            let highlight = isEditing || queueCount > 0
+            let highlight = isActivelyEditing || queuedEditCount > 0 || noteCount > 0
             styleToolbarChip(
                 editsToolbarBtn,
                 title: editsTitle,
@@ -4886,10 +4901,13 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         if let jobs = try? await api.listEditJobs(reviewId: reviewID) {
             recentEditJobs = jobs
-            if let running = jobs.first(where: \.isRunning) {
-                bannerJob = running
+            for j in jobs where j.isRunning {
+                trackedInFlightEditIDs.insert(j.id)
+            }
+            if jobs.contains(where: \.isRunning) {
+                bannerJob = AgentQueueHelper.preferredBannerJob(from: jobs, currentBanner: bannerJob, dismissedID: nil)
                 bannerDismissedJobID = nil
-                startPollingEditJob(jobId: running.id)
+                startPollingEditQueue()
             } else if let latest = jobs.first, latest.id != bannerDismissedJobID {
                 let isSameBanner = (bannerJob?.id == latest.id)
                 let finishedRecently = surfaceRecentCompletions && ReviewSessionContinuity.shouldSurfaceRecentCompletion(
@@ -5272,8 +5290,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             },
             getRunningEditJob: { [weak self] in
                 guard let self else { return nil }
-                if let running = self.recentEditJobs.first(where: \.isRunning) {
-                    return running
+                if let active = self.recentEditJobs.first(where: \.isActivelyRunning) {
+                    return active
+                }
+                if let queued = AgentQueueHelper.orderedQueuedEdits(from: self.recentEditJobs).first {
+                    return queued
                 }
                 if let banner = self.bannerJob, banner.isRunning {
                     return banner
@@ -5350,12 +5371,21 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private func presentLineEditComposer(for anchor: LineCommentAnchor) {
         guard let reviewID = liveReviewID else { return }
-        let expectedHead = liveDetail?.headSha ?? fixture?.headSha ?? ""
+        let expectedHead = QuestionThreadTimeline.effectiveExpectedHeadSha(
+            currentHeadSha: liveDetail?.headSha ?? fixture?.headSha ?? "",
+            linkedJobs: recentEditJobs
+        )
         let initialBackend = preferences.preferredAgentBackend ?? defaultAgentBackend
         let existingLineNotes = commentsMatching(anchor: anchor)
-        let running = recentEditJobs.first(where: \.isRunning) ?? (bannerJob?.isRunning == true ? bannerJob : nil)
-        let disabledReason = running.map {
-            "An edit (\($0.backend) on \($0.targetShortSha)) is already running. You can still Queue this comment, Ask Only (read-only), or cancel the active edit from the banner."
+        let inFlightJobs = recentEditJobs.filter(\.isRunning)
+        let activeOrQueued = recentEditJobs.first(where: \.isActivelyRunning)
+            ?? AgentQueueHelper.orderedQueuedEdits(from: recentEditJobs).first
+            ?? (bannerJob?.isRunning == true ? bannerJob : nil)
+        let queuedNotice: String? = activeOrQueued.map { job in
+            if inFlightJobs.count > 1 {
+                return "Edit queue busy (\(job.backend) on \(job.targetShortSha), \(inFlightJobs.count) in flight) — this edit will queue and run automatically in order."
+            }
+            return "An edit (\(job.backend) on \(job.targetShortSha)) is running — this edit will queue and run automatically right after it."
         }
 
         let composer = LineEditComposerView(
@@ -5364,7 +5394,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             availableBackends: availableBackends,
             initialBackend: initialBackend,
             api: api,
-            isSubmittingDisabledReason: disabledReason,
+            queuedNotice: queuedNotice,
             onFixNow: { [weak self] instruction, backend in
                 guard let self else { return }
                 let job = try await RevueBackgroundTask.run(name: "RevueStartInlineEdit") {
@@ -5446,9 +5476,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
 
         let expectedHead = liveDetail?.headSha ?? fixture?.headSha ?? ""
-        let running = recentEditJobs.first(where: \.isRunning) ?? (bannerJob?.isRunning == true ? bannerJob : nil)
+        let running = recentEditJobs.first(where: \.isActivelyRunning) ?? (bannerJob?.isActivelyRunning == true ? bannerJob : nil)
         let disabledReason = running.map {
-            "An edit (\($0.backend) on \($0.targetShortSha)) is already running. Wait for it to finish or cancel it before editing the commit message."
+            "An edit (\($0.backend) on \($0.targetShortSha)) is currently running. Wait for it to finish or cancel it before editing the commit message directly."
         }
         let identifiers = LineCommentAnchor.fromCommitMessage(commit: commit, line: 1, in: displayMap).contextualIdentifiers
 
@@ -5579,17 +5609,25 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private func acceptStartedEditJob(_ job: AgentEditJob) {
         upsertJob(job)
-        bannerJob = job
+        if job.isRunning {
+            trackedInFlightEditIDs.insert(job.id)
+        }
+        bannerJob = AgentQueueHelper.preferredBannerJob(
+            from: recentEditJobs,
+            currentBanner: job,
+            dismissedID: nil
+        ) ?? job
         bannerDismissedJobID = nil
         state.pane = .closed
         triggerLivePeekIfNeeded()
         refreshAllUI()
-        startPollingEditJob(jobId: job.id)
+        startPollingEditQueue()
         if let reviewID = liveReviewID {
             Task { [weak self] in
-                if let comments = try? await self?.api.listComments(reviewId: reviewID) {
-                    self?.reviewComments = comments
-                    self?.refreshAllUI()
+                guard let self else { return }
+                if let comments = try? await self.api.listComments(reviewId: reviewID) {
+                    self.reviewComments = comments
+                    self.refreshAllUI()
                 }
             }
         }
@@ -5603,21 +5641,45 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
     }
 
-    private func startPollingEditJob(jobId: String) {
+    private func startPollingEditQueue() {
         guard let reviewID = liveReviewID else { return }
+        for j in recentEditJobs where j.isRunning {
+            trackedInFlightEditIDs.insert(j.id)
+        }
         editPollTask?.cancel()
         editPollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 do {
-                    let latest = try await self.api.getEditJob(reviewId: reviewID, jobId: jobId)
+                    let latestJobs = try await self.api.listEditJobs(reviewId: reviewID)
                     guard !Task.isCancelled else { return }
-                    self.upsertJob(latest)
-                    self.bannerJob = latest
-                    self.updateAgentBanner()
+                    for j in latestJobs where j.isRunning {
+                        self.trackedInFlightEditIDs.insert(j.id)
+                    }
+                    self.recentEditJobs = latestJobs
 
-                    if !latest.isRunning {
-                        await self.handleEditJobFinished(latest)
+                    let newlyFinished = latestJobs.filter { job in
+                        !job.isRunning &&
+                            self.trackedInFlightEditIDs.contains(job.id) &&
+                            self.handledTerminalEditJobStates[job.id] != job.status
+                    }
+                    for finished in newlyFinished.reversed() {
+                        guard !Task.isCancelled else { return }
+                        self.trackedInFlightEditIDs.remove(finished.id)
+                        await self.handleEditJobFinished(finished)
+                    }
+                    guard !Task.isCancelled else { return }
+
+                    self.bannerJob = AgentQueueHelper.preferredBannerJob(
+                        from: self.recentEditJobs,
+                        currentBanner: self.bannerJob,
+                        dismissedID: self.bannerDismissedJobID
+                    )
+                    self.updateAgentBanner()
+                    self.updateBottomToolbar()
+
+                    if !self.recentEditJobs.contains(where: \.isRunning) {
+                        self.editPollTask = nil
                         return
                     }
                 } catch {
@@ -5630,6 +5692,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private func handleEditJobFinished(_ job: AgentEditJob) async {
         guard let reviewID = liveReviewID else { return }
+        trackedInFlightEditIDs.remove(job.id)
         if handledTerminalEditJobStates[job.id] == job.status {
             return
         }
@@ -5640,14 +5703,23 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         if let jobs = try? await api.listEditJobs(reviewId: reviewID) {
             recentEditJobs = jobs
-            if let refreshed = jobs.first(where: { $0.id == job.id }) {
+            if jobs.contains(where: \.isRunning) {
+                bannerJob = AgentQueueHelper.preferredBannerJob(from: jobs, currentBanner: bannerJob, dismissedID: nil)
+                bannerDismissedJobID = nil
+            } else if let refreshed = jobs.first(where: { $0.id == job.id }) {
                 bannerJob = refreshed
             }
         }
         if let questions = try? await api.listQuestions(reviewId: reviewID) {
             reviewQuestions = questions
-            if let bannerQ = bannerQuestion,
-               let refreshedQ = questions.first(where: { $0.id == bannerQ.id }) {
+            if let runningQ = questions.first(where: \.isRunning) {
+                bannerQuestion = runningQ
+                bannerDismissedQuestionID = nil
+                if pollingQuestionID != runningQ.id || questionPollTask == nil {
+                    startPollingQuestion(questionId: runningQ.id)
+                }
+            } else if let bannerQ = bannerQuestion,
+                      let refreshedQ = questions.first(where: { $0.id == bannerQ.id }) {
                 bannerQuestion = refreshedQ
             }
         }
@@ -5668,7 +5740,15 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private func handleJobMutation(_ job: AgentEditJob) {
         upsertJob(job)
-        bannerJob = job
+        if job.status == "reverted" {
+            bannerJob = job
+        } else {
+            bannerJob = AgentQueueHelper.preferredBannerJob(
+                from: recentEditJobs,
+                currentBanner: job,
+                dismissedID: bannerDismissedJobID
+            ) ?? job
+        }
         if job.status == "reverted" {
             guard handledTerminalEditJobStates[job.id] != "reverted" else {
                 refreshAllUI()
@@ -5692,7 +5772,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     }
                     if let jobs = try? await self.api.listEditJobs(reviewId: reviewID) {
                         self.recentEditJobs = jobs
-                        if let refreshed = jobs.first(where: { $0.id == job.id }) {
+                        if jobs.contains(where: \.isRunning) {
+                            self.bannerJob = AgentQueueHelper.preferredBannerJob(
+                                from: jobs,
+                                currentBanner: self.bannerJob,
+                                dismissedID: nil
+                            )
+                            self.startPollingEditQueue()
+                        } else if let refreshed = jobs.first(where: { $0.id == job.id }) {
                             self.bannerJob = refreshed
                         }
                     }
@@ -5711,7 +5798,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 await self?.handleEditJobFinished(job)
             }
         } else {
+            if editPollTask == nil {
+                startPollingEditQueue()
+            }
             updateAgentBanner()
+            updateBottomToolbar()
         }
     }
 
@@ -5918,10 +6009,16 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             return q
         }()
 
-        if let job = visibleJob, job.isRunning {
+        if let job = visibleJob, job.isActivelyRunning {
             return .edit(job)
         }
-        if let q = visibleQuestion, q.isRunning {
+        if let q = visibleQuestion, q.isActivelyRunning {
+            return .question(q)
+        }
+        if let job = visibleJob, job.isQueued {
+            return .edit(job)
+        }
+        if let q = visibleQuestion, q.isQueued {
             return .question(q)
         }
         if let job = visibleJob, let q = visibleQuestion {
@@ -5950,11 +6047,25 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
         switch item {
         case let .edit(job):
-            if job.isRunning {
+            let queuedCount = recentEditJobs.filter(\.isQueued).count
+            if job.isActivelyRunning {
                 agentBanner.layer.borderColor = pal.pickHighlightStroke.cgColor
                 agentSpinner.startAnimating()
-                agentBannerLabel.text = "\(job.backend) • \(job.targetShortSha) • \(job.latestProgressLine)"
-                agentPrimaryBtn.setTitle("Log", for: .normal)
+                let queueSuffix = queuedCount > 0 ? " (+\(queuedCount) queued)" : ""
+                agentBannerLabel.text = "\(job.backend) • \(job.targetShortSha) • \(job.latestProgressLine)\(queueSuffix)"
+                agentPrimaryBtn.setTitle(queuedCount > 0 ? "Queue" : "Log", for: .normal)
+                agentPrimaryBtn.setTitleColor(pal.textPrimary, for: .normal)
+                agentPrimaryBtn.isHidden = false
+                agentSecondaryBtn.setTitle("Cancel", for: .normal)
+                agentSecondaryBtn.setTitleColor(.systemOrange, for: .normal)
+                agentSecondaryBtn.isHidden = false
+                agentDismissBtn.isHidden = true
+            } else if job.isQueued {
+                agentBanner.layer.borderColor = pal.pickHighlightStroke.cgColor
+                agentSpinner.startAnimating()
+                let moreSuffix = queuedCount > 1 ? " (+\(queuedCount - 1) more)" : ""
+                agentBannerLabel.text = "Queued • \(job.backend) • \(job.targetShortSha) • \(job.latestProgressLine)\(moreSuffix)"
+                agentPrimaryBtn.setTitle("Queue", for: .normal)
                 agentPrimaryBtn.setTitleColor(pal.textPrimary, for: .normal)
                 agentPrimaryBtn.isHidden = false
                 agentSecondaryBtn.setTitle("Cancel", for: .normal)
@@ -5999,7 +6110,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             if q.isRunning {
                 agentBanner.layer.borderColor = UIColor.systemIndigo.cgColor
                 agentSpinner.startAnimating()
-                agentBannerLabel.text = "Ask • \(q.backend) • \(q.displayLocation) • \(q.latestProgressLine)"
+                let prefix = q.isQueued ? "Queued Ask" : "Ask"
+                let qSuffix: String
+                if q.isQueued {
+                    qSuffix = q.queuedTurnCount > 1 ? " (+\(q.queuedTurnCount - 1) more)" : ""
+                } else {
+                    qSuffix = q.queuedTurnCount > 0 ? " (+\(q.queuedTurnCount) queued)" : ""
+                }
+                agentBannerLabel.text = "\(prefix) • \(q.backend) • \(q.displayLocation) • \(q.latestProgressLine)\(qSuffix)"
                 agentPrimaryBtn.setTitle("View", for: .normal)
                 agentPrimaryBtn.setTitleColor(.systemIndigo, for: .normal)
                 agentPrimaryBtn.isHidden = false
@@ -6061,10 +6179,20 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 guard let self else { return }
                 do {
                     let updated = try await self.api.cancelQuestion(reviewId: reviewID, questionId: q.id)
-                    self.upsertQuestion(updated)
-                    self.bannerQuestion = updated
-                    self.updateAgentBanner()
-                    self.updateBottomToolbar()
+                    self.handleQuestionUpdated(updated)
+                    if let jobs = try? await self.api.listEditJobs(reviewId: reviewID) {
+                        self.recentEditJobs = jobs
+                        if jobs.contains(where: \.isRunning), self.editPollTask == nil {
+                            self.startPollingEditQueue()
+                        }
+                        self.bannerJob = AgentQueueHelper.preferredBannerJob(
+                            from: jobs,
+                            currentBanner: self.bannerJob,
+                            dismissedID: self.bannerDismissedJobID
+                        )
+                        self.updateAgentBanner()
+                        self.updateBottomToolbar()
+                    }
                 } catch {
                     let alert = UIAlertController(title: "Cancel Failed", message: error.localizedDescription, preferredStyle: .alert)
                     alert.addAction(UIAlertAction(title: "OK", style: .default))
@@ -6078,9 +6206,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     guard let self else { return }
                     do {
                         let updated = try await self.api.cancelEditJob(reviewId: reviewID, jobId: job.id)
-                        self.upsertJob(updated)
-                        self.bannerJob = updated
-                        self.updateAgentBanner()
+                        self.handleJobMutation(updated)
                     } catch {
                         let alert = UIAlertController(title: "Cancel Failed", message: error.localizedDescription, preferredStyle: .alert)
                         alert.addAction(UIAlertAction(title: "OK", style: .default))

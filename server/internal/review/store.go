@@ -48,6 +48,8 @@ type ReviewSummary struct {
 	CompareSHA       string `json:"compareSha,omitempty"`
 	RunningEdits     int    `json:"runningEdits,omitempty"`
 	RunningQuestions int    `json:"runningQuestions,omitempty"`
+	QueuedEdits      int    `json:"queuedEdits,omitempty"`
+	QueuedQuestions  int    `json:"queuedQuestions,omitempty"`
 }
 
 // CommitWithState extends diff.Commit with its content-addressed key and current decision.

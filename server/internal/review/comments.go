@@ -26,7 +26,7 @@ const (
 
 var (
 	ErrCommentNotFound = errors.New("comment not found")
-	ErrCommentRunning  = errors.New("cannot delete a comment while an agent edit is running")
+	ErrCommentRunning  = errors.New("cannot delete a comment while an agent edit is running or queued")
 )
 
 // LineComment is a reviewer note anchored to a file line, commit message line, or whole commit.
@@ -43,7 +43,7 @@ type LineComment struct {
 	LineText  string `json:"lineText,omitempty"`
 	TokenText string `json:"tokenText,omitempty"`
 	Body      string `json:"body"`
-	Status    string `json:"status"` // "open", "running", "applied", "failed", "resolved"
+	Status    string `json:"status"` // "open", "queued", "running", "applied", "failed", "resolved"
 	JobID     string `json:"jobId,omitempty"`
 	CreatedAt string `json:"createdAt"`
 	UpdatedAt string `json:"updatedAt"`
@@ -248,7 +248,7 @@ func (m *Manager) GetCommentsByIDs(ctx context.Context, reviewID string, ids []s
 	return out, nil
 }
 
-// DeleteComment removes a comment from a review unless an edit job is actively running on it.
+// DeleteComment removes a comment from a review unless an edit job is actively running or queued on it.
 func (m *Manager) DeleteComment(ctx context.Context, reviewID, commentID string) error {
 	reg, err := m.ResolveReview(ctx, reviewID)
 	if err != nil {
@@ -262,7 +262,7 @@ func (m *Manager) DeleteComment(ctx context.Context, reviewID, commentID string)
 	next := make([]LineComment, 0, len(all))
 	for _, c := range all {
 		if c.ReviewID == reviewID && c.ID == commentID {
-			if c.Status == "running" {
+			if c.Status == "running" || c.Status == "queued" {
 				return ErrCommentRunning
 			}
 			found = true
@@ -274,6 +274,35 @@ func (m *Manager) DeleteComment(ctx context.Context, reviewID, commentID string)
 		return ErrCommentNotFound
 	}
 	return m.saveCommentsLocked(reg.RepoPath, next)
+}
+
+// UpdateCommentBody updates the text of an existing comment (used when editing a queued edit job).
+func (m *Manager) UpdateCommentBody(ctx context.Context, reviewID, commentID, newBody string) (LineComment, error) {
+	body := strings.TrimSpace(newBody)
+	if body == "" {
+		return LineComment{}, fmt.Errorf("comment body is required")
+	}
+	reg, err := m.ResolveReview(ctx, reviewID)
+	if err != nil {
+		return LineComment{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	all, _ := m.loadCommentsLocked(reg.RepoPath)
+	for i := range all {
+		if all[i].ReviewID == reviewID && all[i].ID == commentID {
+			all[i].Body = body
+			all[i].UpdatedAt = now
+			updated := all[i]
+			if err := m.saveCommentsLocked(reg.RepoPath, all); err != nil {
+				return LineComment{}, err
+			}
+			return updated, nil
+		}
+	}
+	return LineComment{}, ErrCommentNotFound
 }
 
 // UpdateCommentsStatus updates status/jobId (and optionally remaps commitSHA/commitKey) on a set of comments.
@@ -317,8 +346,46 @@ func (m *Manager) UpdateCommentsStatus(ctx context.Context, reviewID string, com
 	return m.saveCommentsLocked(reg.RepoPath, all)
 }
 
-// RemapOpenCommentsForCommit moves remaining open/failed comments anchored to (oldSHA, oldKey)
-// onto (newSHA, newKey) after a commit amend or revert so queued notes are never orphaned.
+// MarkCommentsQueued marks comments as "queued" for jobID unless this same jobID has already
+// transitioned them (e.g. promoted to "running", completed as "applied"/"failed", or cancelled
+// back to "open"), preventing late post-enqueue writes from clobbering newer state.
+func (m *Manager) MarkCommentsQueued(ctx context.Context, reviewID string, commentIDs []string, jobID string) error {
+	if len(commentIDs) == 0 || jobID == "" {
+		return nil
+	}
+	reg, err := m.ResolveReview(ctx, reviewID)
+	if err != nil {
+		return err
+	}
+	wanted := make(map[string]bool, len(commentIDs))
+	for _, id := range commentIDs {
+		wanted[id] = true
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	all, _ := m.loadCommentsLocked(reg.RepoPath)
+	changed := false
+	for i := range all {
+		if all[i].ReviewID == reviewID && wanted[all[i].ID] {
+			if all[i].JobID == jobID {
+				continue
+			}
+			all[i].Status = "queued"
+			all[i].JobID = jobID
+			all[i].UpdatedAt = now
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return m.saveCommentsLocked(reg.RepoPath, all)
+}
+
+// RemapOpenCommentsForCommit moves remaining open/failed/queued comments anchored to (oldSHA, oldKey)
+// onto (newSHA, newKey) after a commit amend or revert so queued notes and edits are never orphaned.
 func (m *Manager) RemapOpenCommentsForCommit(ctx context.Context, reviewID, oldSHA, oldKey, newSHA, newKey string) error {
 	if oldSHA == "" || newSHA == "" || (oldSHA == newSHA && oldKey == newKey) {
 		return nil
@@ -338,7 +405,7 @@ func (m *Manager) RemapOpenCommentsForCommit(ctx context.Context, reviewID, oldS
 		if c.ReviewID != reviewID {
 			continue
 		}
-		if c.Status != "open" && c.Status != "failed" {
+		if c.Status != "open" && c.Status != "failed" && c.Status != "queued" {
 			continue
 		}
 		if c.CommitSHA != oldSHA && (oldKey == "" || c.CommitKey != oldKey) {

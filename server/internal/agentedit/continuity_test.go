@@ -381,14 +381,28 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"Updated Alpha
 	if counts := mgr2.ActiveCountsByReview(); counts[reg.ID].RunningEdits != 1 {
 		t.Fatalf("expected 1 active edit after restart, got %+v", counts)
 	}
-	if _, err := mgr2.StartEdit(ctx, reg.ID, StartEditRequest{
+	if _, err := mgr2.EditCommitMessage(ctx, reg.ID, EditCommitMessageRequest{
+		CommitSHA: c1SHA,
+		Message:   "direct edit while running",
+	}); !errors.Is(err, ErrEditInProgress) {
+		t.Fatalf("expected ErrEditInProgress for direct commit message edit while reattached edit runs, got %v", err)
+	}
+	queuedAfterRestart, err := mgr2.StartEdit(ctx, reg.ID, StartEditRequest{
 		CommitSHA:   c1SHA,
 		FilePath:    "alpha.go",
 		Line:        4,
 		Side:        "new",
-		Instruction: "overlapping edit",
-	}); !errors.Is(err, ErrEditInProgress) {
-		t.Fatalf("expected ErrEditInProgress while reattached edit runs, got %v", err)
+		Instruction: "queued edit while reattached edit runs",
+	})
+	if err != nil {
+		t.Fatalf("expected second edit to queue cleanly while reattached edit runs, got %v", err)
+	}
+	if queuedAfterRestart.Status != "queued" || queuedAfterRestart.QueuePosition != 1 {
+		t.Fatalf("expected queued job at position 1, got status=%q pos=%d", queuedAfterRestart.Status, queuedAfterRestart.QueuePosition)
+	}
+	// Cancel the queued edit so this test validates only the original reattached job's commit rewrite.
+	if cancelledQ, err := mgr2.CancelJob(ctx, reg.ID, queuedAfterRestart.ID); err != nil || cancelledQ.Status != "cancelled" {
+		t.Fatalf("CancelJob queued: err=%v job=%+v", err, cancelledQ)
 	}
 
 	// Let the detached agent finish editing alpha.go.

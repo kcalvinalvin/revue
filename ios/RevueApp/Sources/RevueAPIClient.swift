@@ -333,6 +333,40 @@ final class RevueAPIClient: Sendable {
         return try await decode(AgentEditJob.self, from: req)
     }
 
+    func updateQueuedEdit(
+        reviewId: String,
+        jobId: String,
+        instruction: String?,
+        backend: String? = nil
+    ) async throws -> AgentEditJob {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/edits/\(jobId)"), timeoutInterval: 15)
+        req.httpMethod = "PATCH"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct UpdateQueuedEditBody: Encodable {
+            let instruction: String?
+            let backend: String?
+        }
+        req.httpBody = try JSONEncoder().encode(UpdateQueuedEditBody(instruction: instruction, backend: backend))
+        return try await decode(AgentEditJob.self, from: req)
+    }
+
+    func reorderQueuedEdits(
+        reviewId: String,
+        jobId: String,
+        beforeJobId: String?
+    ) async throws -> [AgentEditJob] {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/edits/reorder"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct ReorderEditsBody: Encodable {
+            let jobId: String
+            let beforeJobId: String?
+        }
+        req.httpBody = try JSONEncoder().encode(ReorderEditsBody(jobId: jobId, beforeJobId: beforeJobId))
+        let resp = try await decode(AgentEditJobsResponse.self, from: req)
+        return resp.jobs
+    }
+
     // MARK: - Read-Only AI Questions & Follow-Ups
 
     func listQuestions(reviewId: String, commitSha: String? = nil) async throws -> [AgentQuestion] {
@@ -434,6 +468,60 @@ final class RevueAPIClient: Sendable {
         var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)/cancel"), timeoutInterval: 15)
         req.httpMethod = "POST"
         return try await decode(AgentQuestion.self, from: req)
+    }
+
+    func updateQueuedQuestionTurn(
+        reviewId: String,
+        questionId: String,
+        turnId: String,
+        question: String?,
+        backend: String? = nil
+    ) async throws -> AgentQuestion {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)/turns/\(turnId)"), timeoutInterval: 15)
+        req.httpMethod = "PATCH"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct UpdateTurnBody: Encodable {
+            let question: String?
+            let backend: String?
+        }
+        req.httpBody = try JSONEncoder().encode(UpdateTurnBody(question: question, backend: backend))
+        return try await decode(AgentQuestion.self, from: req)
+    }
+
+    func cancelQuestionTurn(
+        reviewId: String,
+        questionId: String,
+        turnId: String
+    ) async throws -> AgentQuestion {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)/turns/\(turnId)/cancel"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        return try await decode(AgentQuestion.self, from: req)
+    }
+
+    func reorderQuestionQueue(
+        reviewId: String,
+        questionId: String,
+        itemKind: String,
+        itemId: String,
+        beforeKind: String?,
+        beforeId: String?
+    ) async throws -> ReorderQuestionQueueResponse {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)/queue/reorder"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct ReorderQuestionQueueBody: Encodable {
+            let itemKind: String
+            let itemId: String
+            let beforeKind: String?
+            let beforeId: String?
+        }
+        req.httpBody = try JSONEncoder().encode(ReorderQuestionQueueBody(
+            itemKind: itemKind,
+            itemId: itemId,
+            beforeKind: beforeKind,
+            beforeId: beforeId
+        ))
+        return try await decode(ReorderQuestionQueueResponse.self, from: req)
     }
 
     func deleteQuestion(reviewId: String, questionId: String) async throws {

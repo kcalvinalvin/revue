@@ -9,7 +9,7 @@ struct LineEditComposerView: View {
     let availableBackends: [AgentBackendInfo]
     let initialBackend: String
     let api: RevueAPIClient?
-    let isSubmittingDisabledReason: String?
+    let queuedNotice: String?
     let onFixNow: @MainActor (String, String) async throws -> Void
     let onQueueComment: @MainActor (String) async throws -> Void
     let onAskInstead: (@MainActor (String, String) async throws -> Void)?
@@ -53,7 +53,7 @@ struct LineEditComposerView: View {
         availableBackends: [AgentBackendInfo],
         initialBackend: String,
         api: RevueAPIClient? = nil,
-        isSubmittingDisabledReason: String? = nil,
+        queuedNotice: String? = nil,
         onFixNow: @escaping @MainActor (String, String) async throws -> Void,
         onQueueComment: @escaping @MainActor (String) async throws -> Void,
         onAskInstead: (@MainActor (String, String) async throws -> Void)? = nil
@@ -63,7 +63,7 @@ struct LineEditComposerView: View {
         self.availableBackends = availableBackends
         self.initialBackend = initialBackend
         self.api = api
-        self.isSubmittingDisabledReason = isSubmittingDisabledReason
+        self.queuedNotice = queuedNotice
         self.onFixNow = onFixNow
         self.onQueueComment = onQueueComment
         self.onAskInstead = onAskInstead
@@ -100,14 +100,19 @@ struct LineEditComposerView: View {
                         existingCommentsSection
                     }
 
-                    if let disabledReason = isSubmittingDisabledReason {
-                        Text(disabledReason)
-                            .font(.system(.footnote, design: .monospaced))
-                            .foregroundStyle(.orange)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.orange.opacity(0.14))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    if let queuedNotice {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "clock.arrow.2.circlepath")
+                                .foregroundStyle(.cyan)
+                                .padding(.top, 2)
+                            Text(queuedNotice)
+                                .font(.system(.footnote, design: .monospaced))
+                                .foregroundStyle(.cyan)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.cyan.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
 
                     if let submitError {
@@ -451,13 +456,22 @@ struct LineEditComposerView: View {
     }
 
     private var actionBar: some View {
-        HStack(spacing: 10) {
+        let willQueue = (queuedNotice != nil)
+        let primaryLabel: String
+        if isSubmitting {
+            primaryLabel = willQueue ? "Queueing..." : "Starting..."
+        } else if willQueue {
+            primaryLabel = anchor.isCommitMessage ? "Queue AI Update" : "Queue Edit"
+        } else {
+            primaryLabel = anchor.isCommitMessage ? "Update with AI" : "Fix Commit Now"
+        }
+        return HStack(spacing: 10) {
             Button {
                 submitQueue()
             } label: {
-                Label("Queue", systemImage: "text.badge.plus")
+                Label("Save Note", systemImage: "text.badge.plus")
                     .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                    .frame(minWidth: 88)
+                    .frame(minWidth: 96)
                     .padding(.vertical, 6)
             }
             .buttonStyle(.bordered)
@@ -470,7 +484,7 @@ struct LineEditComposerView: View {
                 } label: {
                     Label("Ask Only", systemImage: "questionmark.bubble")
                         .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                        .frame(minWidth: 102)
+                        .frame(minWidth: 98)
                         .padding(.vertical, 6)
                 }
                 .buttonStyle(.bordered)
@@ -487,9 +501,9 @@ struct LineEditComposerView: View {
                         ProgressView()
                             .tint(.white)
                     } else {
-                        Image(systemName: "wand.and.stars")
+                        Image(systemName: willQueue ? "clock.arrow.2.circlepath" : "wand.and.stars")
                     }
-                    Text(isSubmitting ? "Starting..." : (anchor.isCommitMessage ? "Update with AI" : "Fix Commit Now"))
+                    Text(primaryLabel)
                         .font(.system(.subheadline, design: .rounded).weight(.bold))
                 }
                 .frame(maxWidth: .infinity)
@@ -497,7 +511,7 @@ struct LineEditComposerView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(.cyan)
-            .disabled(trimmedInstruction.isEmpty || isSubmitting || isSubmittingDisabledReason != nil)
+            .disabled(trimmedInstruction.isEmpty || isSubmitting)
             .accessibilityIdentifier("revue.composer.fixNowButton")
         }
         .padding(.horizontal, 16)

@@ -3449,6 +3449,366 @@ final class RevueCoreTests: XCTestCase {
         )
     }
 
+    func testSessionQueueModelsTimelinePartitioningBannerPriorityAndReorderMath() throws {
+        // 1. ReviewSummary decodes queuedEdits & queuedQuestions with backward-compatible 0 defaults.
+        let summaryJSON = """
+        {
+          "id": "rev_q",
+          "repoName": "revue",
+          "repoPath": "/tmp/revue",
+          "branch": "feat/queue",
+          "baseRef": "main",
+          "headSha": "abc1234567890",
+          "shortHead": "abc1234567",
+          "commitCount": 2,
+          "approved": 0,
+          "rejected": 0,
+          "pending": 2,
+          "registered": true,
+          "updatedAt": "2026-12-09T08:00:00Z",
+          "runningEdits": 1,
+          "runningQuestions": 1,
+          "queuedEdits": 3,
+          "queuedQuestions": 2
+        }
+        """
+        let summary = try JSONDecoder().decode(ReviewSummary.self, from: Data(summaryJSON.utf8))
+        XCTAssertEqual(summary.runningEdits, 1)
+        XCTAssertEqual(summary.runningQuestions, 1)
+        XCTAssertEqual(summary.queuedEdits, 3)
+        XCTAssertEqual(summary.queuedQuestions, 2)
+        XCTAssertTrue(summary.hasRunningAgents)
+        XCTAssertTrue(summary.hasQueuedAgents)
+        XCTAssertTrue(summary.hasActiveOrQueuedAgents)
+
+        // 2. LineComment status "queued" stays active for gutter markers but is NOT actionable as a passive note.
+        let queuedComment = LineComment(
+            id: "cmt_q",
+            reviewId: "rev_q",
+            commitSha: "sha_1",
+            commitKey: "key_1",
+            filePath: "alpha.go",
+            line: 4,
+            side: "new",
+            body: "Fix alpha",
+            status: "queued",
+            jobId: "edit_q1",
+            createdAt: "2026-12-09T08:01:00Z",
+            updatedAt: "2026-12-09T08:01:00Z"
+        )
+        XCTAssertTrue(queuedComment.isActive)
+        XCTAssertFalse(queuedComment.isActionable)
+
+        // 3. Mixed thread queue separates running/completed items from queued Ask + Fix items ordered by threadOrder.
+        let q = AgentQuestion(
+            id: "ask_q",
+            reviewId: "rev_q",
+            targetSha: "sha_1",
+            targetShortSha: "sha_1",
+            question: "Q1 running",
+            turns: [
+                AgentQuestionTurn(id: "t1", question: "Q1 running", backend: "agy", status: "running", threadOrder: 1, createdAt: "2026-12-09T08:00:00Z"),
+                AgentQuestionTurn(id: "t2", question: "Q2 queued after fix", backend: "claude", status: "queued", threadOrder: 3, createdAt: "2026-12-09T08:02:00Z"),
+                AgentQuestionTurn(id: "t3", question: "Q3 queued before fix", backend: "agy", status: "queued", threadOrder: 2, createdAt: "2026-12-09T08:03:00Z"),
+            ],
+            editJobIds: ["edit_q2"],
+            status: "running",
+            createdAt: "2026-12-09T08:00:00Z",
+            updatedAt: "2026-12-09T08:03:00Z"
+        )
+
+        let runningEdit = AgentEditJob(
+            id: "edit_run",
+            reviewId: "rev_q",
+            repoPath: "/tmp/revue",
+            branch: "feat/queue",
+            backend: "agy",
+            targetSha: "sha_1",
+            targetShortSha: "sha_1",
+            targetSubject: "commit 1",
+            oldHeadSha: "head_1",
+            status: "running",
+            createdAt: "2026-12-09T08:00:10Z",
+            updatedAt: "2026-12-09T08:00:10Z"
+        )
+        let queuedEdit1 = AgentEditJob(
+            id: "edit_q1",
+            reviewId: "rev_q",
+            repoPath: "/tmp/revue",
+            branch: "feat/queue",
+            backend: "agy",
+            targetSha: "sha_2",
+            targetShortSha: "sha_2",
+            targetSubject: "commit 2",
+            oldHeadSha: "head_1",
+            comments: [queuedComment],
+            status: "queued",
+            queueOrder: 1,
+            queuePosition: 1,
+            createdAt: "2026-12-09T08:01:00Z",
+            updatedAt: "2026-12-09T08:01:00Z"
+        )
+        let queuedLinkedFix = AgentEditJob(
+            id: "edit_q2",
+            reviewId: "rev_q",
+            repoPath: "/tmp/revue",
+            branch: "feat/queue",
+            backend: "claude",
+            targetSha: "sha_1",
+            targetShortSha: "sha_1",
+            targetSubject: "commit 1",
+            oldHeadSha: "head_1",
+            comments: [queuedComment],
+            sourceQuestionId: "ask_q",
+            status: "queued",
+            queueOrder: 2,
+            queuePosition: 2,
+            threadOrder: 4,
+            createdAt: "2026-12-09T08:01:30Z",
+            updatedAt: "2026-12-09T08:01:30Z"
+        )
+
+        let nonQueuedTimeline = QuestionThreadTimeline.buildNonQueued(question: q, allJobs: [queuedLinkedFix, runningEdit])
+        XCTAssertEqual(nonQueuedTimeline.map(\.id), ["turn:t1"])
+
+        let queuedTray = QuestionThreadTimeline.queuedItems(question: q, allJobs: [queuedLinkedFix, runningEdit, queuedEdit1])
+        XCTAssertEqual(queuedTray.map(\.id), ["turn:t3", "turn:t2", "edit:edit_q2"])
+        XCTAssertEqual(queuedTray[2].itemKind, "edit")
+        XCTAssertTrue(queuedTray[2].canEdit)
+        XCTAssertEqual(q.queuedTurnCount, 2)
+
+        // 4. Repo queue ordering & banner preference (running > queued #1 > recent terminal).
+        let orderedEdits = AgentQueueHelper.orderedQueuedEdits(from: [queuedLinkedFix, runningEdit, queuedEdit1])
+        XCTAssertEqual(orderedEdits.map(\.id), ["edit_q1", "edit_q2"])
+        XCTAssertEqual(AgentQueueHelper.nonQueuedEdits(from: [queuedLinkedFix, runningEdit, queuedEdit1]).map(\.id), ["edit_run"])
+
+        let bannerWithRunning = AgentQueueHelper.preferredBannerJob(
+            from: [queuedLinkedFix, queuedEdit1, runningEdit],
+            currentBanner: queuedEdit1,
+            dismissedID: nil
+        )
+        XCTAssertEqual(bannerWithRunning?.id, "edit_run")
+
+        let bannerOnlyQueued = AgentQueueHelper.preferredBannerJob(
+            from: [queuedLinkedFix, queuedEdit1],
+            currentBanner: nil,
+            dismissedID: nil
+        )
+        XCTAssertEqual(bannerOnlyQueued?.id, "edit_q1")
+
+        // 5. Reorder index math for up/down moves across a 4-item queue [0, 1, 2, 3].
+        XCTAssertNil(AgentQueueHelper.reorderTarget(movingIndex: 0, delta: -1, count: 4))
+        XCTAssertEqual(AgentQueueHelper.reorderTarget(movingIndex: 1, delta: -1, count: 4), .beforeIndex(0))
+        XCTAssertEqual(AgentQueueHelper.reorderTarget(movingIndex: 3, delta: -1, count: 4), .beforeIndex(2))
+        XCTAssertEqual(AgentQueueHelper.reorderTarget(movingIndex: 0, delta: 1, count: 4), .beforeIndex(2))
+        XCTAssertEqual(AgentQueueHelper.reorderTarget(movingIndex: 1, delta: 1, count: 4), .beforeIndex(3))
+        XCTAssertEqual(AgentQueueHelper.reorderTarget(movingIndex: 2, delta: 1, count: 4), .end)
+        XCTAssertNil(AgentQueueHelper.reorderTarget(movingIndex: 3, delta: 1, count: 4))
+
+        // 6. Queued question latestProgressLine surfaces next queued turn progress instead of stale "Answer ready",
+        //    and completed reordered timeline items render by threadOrder instead of original createdAt.
+        let queuedQ = AgentQuestion(
+            id: "ask_reordered",
+            reviewId: "rev_q",
+            targetSha: "sha_1",
+            targetShortSha: "sha_1",
+            question: "Q1 done",
+            turns: [
+                AgentQuestionTurn(id: "tr1", question: "Q1 done", answer: "A1", backend: "agy", status: "succeeded", threadOrder: 1, createdAt: "2026-12-09T08:00:00Z"),
+                AgentQuestionTurn(id: "tr2", question: "Q2 moved before fix", answer: "A2", backend: "agy", status: "succeeded", threadOrder: 2, createdAt: "2026-12-09T08:02:00Z"),
+                AgentQuestionTurn(id: "tr3", question: "Q3 waiting on fix", backend: "agy", status: "queued", progress: ["Queued — waiting for linked fix edit to finish..."], threadOrder: 4, createdAt: "2026-12-09T08:03:00Z"),
+            ],
+            editJobIds: ["edit_reordered"],
+            status: "queued",
+            progress: ["Answer ready"],
+            createdAt: "2026-12-09T08:00:00Z",
+            updatedAt: "2026-12-09T08:03:00Z"
+        )
+        XCTAssertEqual(queuedQ.latestProgressLine, "Queued — waiting for linked fix edit to finish...")
+
+        let reorderedFix = AgentEditJob(
+            id: "edit_reordered",
+            reviewId: "rev_q",
+            repoPath: "/tmp/revue",
+            branch: "feat/queue",
+            backend: "agy",
+            targetSha: "sha_1",
+            targetShortSha: "sha_1",
+            targetSubject: "commit 1",
+            oldHeadSha: "head_1",
+            sourceQuestionId: "ask_reordered",
+            status: "succeeded",
+            threadOrder: 3,
+            createdAt: "2026-12-09T08:01:00Z", // earlier createdAt than tr2, but higher threadOrder!
+            updatedAt: "2026-12-09T08:02:30Z"
+        )
+        let reorderedTimeline = QuestionThreadTimeline.buildNonQueued(question: queuedQ, allJobs: [reorderedFix])
+        XCTAssertEqual(reorderedTimeline.map(\.id), ["turn:tr1", "turn:tr2", "edit:edit_reordered"])
+    }
+
+    func testQueuePartitioningCompactLocationsAndPreviewFormatting() {
+        let running = AgentEditJob(
+            id: "j_run",
+            reviewId: "rev_1",
+            repoPath: "/tmp/repo",
+            branch: "main",
+            backend: "agy",
+            targetSha: "aaa111",
+            targetShortSha: "aaa111",
+            targetSubject: "run",
+            oldHeadSha: "head_0",
+            status: "running",
+            createdAt: "2026-12-09T09:00:00Z",
+            updatedAt: "2026-12-09T09:00:00Z"
+        )
+        let queued = AgentEditJob(
+            id: "j_q",
+            reviewId: "rev_1",
+            repoPath: "/tmp/repo",
+            branch: "main",
+            backend: "claude",
+            targetSha: "aaa111",
+            targetShortSha: "aaa111",
+            targetSubject: "queued",
+            oldHeadSha: "head_0",
+            status: "queued",
+            queueOrder: 1,
+            queuePosition: 1,
+            createdAt: "2026-12-09T09:01:00Z",
+            updatedAt: "2026-12-09T09:01:00Z"
+        )
+        let done = AgentEditJob(
+            id: "j_done",
+            reviewId: "rev_1",
+            repoPath: "/tmp/repo",
+            branch: "main",
+            backend: "agy",
+            targetSha: "aaa111",
+            targetShortSha: "aaa111",
+            targetSubject: "done",
+            oldHeadSha: "head_0",
+            status: "succeeded",
+            createdAt: "2026-12-09T08:50:00Z",
+            updatedAt: "2026-12-09T08:55:00Z"
+        )
+        let all = [queued, running, done]
+        XCTAssertEqual(AgentQueueHelper.activeRunningEdits(from: all).map(\.id), ["j_run"])
+        XCTAssertEqual(AgentQueueHelper.orderedQueuedEdits(from: all).map(\.id), ["j_q"])
+        XCTAssertEqual(AgentQueueHelper.historyEdits(from: all).map(\.id), ["j_done"])
+
+        let fileComment = LineComment(
+            id: "c1",
+            reviewId: "rev_1",
+            commitSha: "de2f977c0f1234",
+            commitKey: "k1",
+            filePath: "blockchain/indexers/flatutreexoproofindex.go",
+            line: 442,
+            side: "new",
+            body: "check off-by-one",
+            status: "open",
+            createdAt: "2026-12-09T09:00:00Z",
+            updatedAt: "2026-12-09T09:00:00Z"
+        )
+        XCTAssertEqual(
+            fileComment.compactLocation,
+            CompactLocation(primary: "flatutreexoproofindex.go:442", directory: "blockchain/indexers")
+        )
+
+        let rootFileLoc = AgentQueueHelper.compactLocation(
+            filePath: "README.md",
+            line: 12,
+            isCommitMessage: false,
+            isCommitLevel: false,
+            commitShortSha: "de2f977c0f"
+        )
+        XCTAssertEqual(rootFileLoc, CompactLocation(primary: "README.md:12", directory: nil))
+
+        let commitMsgLoc = AgentQueueHelper.compactLocation(
+            filePath: LineComment.commitMessageFilePath,
+            line: 1,
+            isCommitMessage: true,
+            isCommitLevel: false,
+            commitShortSha: "de2f977c0f"
+        )
+        XCTAssertEqual(commitMsgLoc, CompactLocation(primary: "Commit Subject", directory: nil))
+
+        let wholeCommitQ = AgentQuestion(
+            id: "q_commit",
+            reviewId: "rev_1",
+            targetSha: "de2f977c0f1234",
+            targetShortSha: "de2f977c0f",
+            side: AgentQuestion.commitSide,
+            question: "What does this commit change?",
+            status: "succeeded",
+            createdAt: "2026-12-09T09:00:00Z",
+            updatedAt: "2026-12-09T09:00:00Z"
+        )
+        XCTAssertEqual(wholeCommitQ.compactLocation, CompactLocation(primary: "Commit de2f977c0f", directory: nil))
+
+        let markdownAnswer = """
+        ### Summary
+        ---
+
+        ```go
+        ignoredCode()
+        ```
+
+        - **Yes — it does trigger the empty-block panic bug**, though `ttlState` is archival-only.
+        > Additional context here.
+        """
+        XCTAssertEqual(
+            AgentQueueHelper.compactPreviewText(markdownAnswer),
+            "Summary: **Yes — it does trigger the empty-block panic bug**, though `ttlState` is archival-only. Additional context here."
+        )
+
+        let codeOnlyAnswer = """
+        ```go
+        if height == 0 { return 0 }
+        return height - 1
+        ```
+        """
+        XCTAssertEqual(
+            AgentQueueHelper.compactPreviewText(codeOnlyAnswer),
+            "if height == 0 { return 0 } return height - 1"
+        )
+
+        // Running Q&A with a queued follow-up must surface the actively running turn as headline (no duplicate with "Next queued").
+        let runningWithQueued = AgentQuestion(
+            id: "q_run_queued",
+            reviewId: "rev_1",
+            targetSha: "de2f977c0f1234",
+            targetShortSha: "de2f977c0f",
+            question: "Why the negative one?",
+            turns: [
+                AgentQuestionTurn(id: "t1", question: "Why the negative one?", backend: "agy", status: "running", threadOrder: 1, createdAt: "2026-12-09T09:00:00Z"),
+                AgentQuestionTurn(id: "t2", question: "Also check height 0", backend: "agy", status: "queued", threadOrder: 2, createdAt: "2026-12-09T09:00:10Z"),
+            ],
+            status: "running",
+            createdAt: "2026-12-09T09:00:00Z",
+            updatedAt: "2026-12-09T09:00:10Z"
+        )
+        XCTAssertEqual(runningWithQueued.activeOrLatestQuestionText, "Why the negative one?")
+        XCTAssertEqual(runningWithQueued.queuedTurns.first?.question, "Also check height 0")
+
+        // Queued Q&A with reordered queued turns surfaces the first turn in execution order (threadOrder).
+        let queuedReordered = AgentQuestion(
+            id: "q_queued_reordered",
+            reviewId: "rev_1",
+            targetSha: "de2f977c0f1234",
+            targetShortSha: "de2f977c0f",
+            question: "Initial question",
+            turns: [
+                AgentQuestionTurn(id: "t1", question: "Initial question", answer: "Done", backend: "agy", status: "succeeded", threadOrder: 1, createdAt: "2026-12-09T09:00:00Z"),
+                AgentQuestionTurn(id: "t2", question: "Second queued", backend: "agy", status: "queued", threadOrder: 3, createdAt: "2026-12-09T09:00:10Z"),
+                AgentQuestionTurn(id: "t3", question: "First queued after reorder", backend: "agy", status: "queued", threadOrder: 2, createdAt: "2026-12-09T09:00:20Z"),
+            ],
+            status: "queued",
+            createdAt: "2026-12-09T09:00:00Z",
+            updatedAt: "2026-12-09T09:00:20Z"
+        )
+        XCTAssertEqual(queuedReordered.activeOrLatestQuestionText, "First queued after reorder")
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -3485,5 +3845,7 @@ final class RevueCoreTests: XCTestCase {
         ("testSideAwareLineMarkersAndAnchorMatchingAvoidOldNewCollisions", testSideAwareLineMarkersAndAnchorMatchingAvoidOldNewCollisions),
         ("testSessionContinuityAndReviewSummaryRunningAgentCounts", testSessionContinuityAndReviewSummaryRunningAgentCounts),
         ("testQuestionToFixTimelineWholeCommitCommentsAndChainedHeadResolution", testQuestionToFixTimelineWholeCommitCommentsAndChainedHeadResolution),
+        ("testSessionQueueModelsTimelinePartitioningBannerPriorityAndReorderMath", testSessionQueueModelsTimelinePartitioningBannerPriorityAndReorderMath),
+        ("testQueuePartitioningCompactLocationsAndPreviewFormatting", testQueuePartitioningCompactLocationsAndPreviewFormatting),
     ]
 }

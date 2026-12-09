@@ -37,11 +37,12 @@ type QuestionTurn struct {
 	Answer      string   `json:"answer,omitempty"`
 	Backend     string   `json:"backend"`
 	Model       string   `json:"model,omitempty"`
-	Status      string   `json:"status"` // running, succeeded, failed, cancelled
+	Status      string   `json:"status"` // queued, running, succeeded, failed, cancelled
 	Stage       string   `json:"stage,omitempty"`
 	Progress    []string `json:"progress,omitempty"`
 	Error       string   `json:"error,omitempty"`
 	RunID       string   `json:"runId,omitempty"`
+	ThreadOrder int      `json:"threadOrder,omitempty"`
 	CreatedAt   string   `json:"createdAt"`
 	CompletedAt string   `json:"completedAt,omitempty"`
 }
@@ -181,14 +182,15 @@ func (m *Manager) StartQuestion(ctx context.Context, reviewID string, req StartQ
 	startMsg := fmt.Sprintf("Asking %s about %s...", backend, formatQuestionTargetLabel(filePath, side, line, shortSHA(targetSHA)))
 
 	turn := QuestionTurn{
-		ID:        turnID,
-		Question:  qText,
-		Backend:   backend,
-		Model:     model,
-		Status:    "running",
-		Stage:     "preparing",
-		Progress:  []string{startMsg},
-		CreatedAt: now,
+		ID:          turnID,
+		Question:    qText,
+		Backend:     backend,
+		Model:       model,
+		Status:      "running",
+		Stage:       "preparing",
+		Progress:    []string{startMsg},
+		ThreadOrder: 1,
+		CreatedAt:   now,
 	}
 
 	q := Question{
@@ -228,29 +230,33 @@ func (m *Manager) StartQuestion(ctx context.Context, reviewID string, req StartQ
 		runCtx, cancel = context.WithTimeout(context.Background(), m.timeout)
 	}
 	m.mu.Lock()
+	if m.isShuttingDown() {
+		m.mu.Unlock()
+		cancel()
+		return Question{}, ErrDetached
+	}
+	list, _ := m.loadQuestionsLocked(repoKey)
+	list = append(list, q)
+	list = trimQuestionsPreservingActive(list, 80)
+	if err := m.saveQuestionsLocked(repoKey, list); err != nil {
+		m.mu.Unlock()
+		cancel()
+		return Question{}, err
+	}
 	m.activeQuestions[qID] = true
 	m.activeQuestionReviews[qID] = reviewID
 	m.questionCancels[qID] = cancel
+	m.watcherWG.Add(1)
 	m.mu.Unlock()
 
-	if err := m.saveQuestion(repoKey, q); err != nil {
-		cancel()
-		m.mu.Lock()
-		delete(m.activeQuestions, qID)
-		delete(m.activeQuestionReviews, qID)
-		delete(m.questionCancels, qID)
-		m.mu.Unlock()
-		return Question{}, err
-	}
-
 	m.emit("agent_question_started", reviewID+":"+qID)
-	m.watcherWG.Add(1)
 	go m.executeQuestionTurn(runCtx, cancel, reg, meta, qID, turnID, false)
 
 	return q, nil
 }
 
-// AskFollowUp appends a follow-up question to an existing read-only Q&A thread and executes it asynchronously.
+// AskFollowUp appends a follow-up question to an existing read-only Q&A thread and executes it
+// asynchronously — or queues it in thread order if the thread already has a running/queued turn or linked fix.
 func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, req FollowUpQuestionRequest) (Question, error) {
 	if m.isShuttingDown() {
 		return Question{}, ErrDetached
@@ -266,32 +272,9 @@ func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, 
 	}
 	repoKey := filepath.Clean(reg.RepoPath)
 
-	m.mu.Lock()
-	if m.activeQuestions[questionID] {
-		m.mu.Unlock()
-		return Question{}, ErrQuestionRunning
-	}
-	m.activeQuestions[questionID] = true
-	m.activeQuestionReviews[questionID] = reviewID
-	m.mu.Unlock()
-
-	releaseOnErr := true
-	defer func() {
-		if releaseOnErr {
-			m.mu.Lock()
-			delete(m.activeQuestions, questionID)
-			delete(m.activeQuestionReviews, questionID)
-			delete(m.questionCancels, questionID)
-			m.mu.Unlock()
-		}
-	}()
-
 	existing, err := m.GetQuestion(ctx, reviewID, questionID)
 	if err != nil {
 		return Question{}, err
-	}
-	if existing.Status == "running" {
-		return Question{}, ErrQuestionRunning
 	}
 
 	fallbackBackend := existing.Backend
@@ -317,31 +300,90 @@ func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, 
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	turnID := newTurnID()
-	startMsg := fmt.Sprintf("Asking %s follow-up on %s...", backend, formatQuestionTargetLabel(existing.FilePath, existing.Side, existing.Line, existing.TargetShortSHA))
 
-	turn := QuestionTurn{
-		ID:        turnID,
-		Question:  qText,
-		Backend:   backend,
-		Model:     model,
-		Status:    "running",
-		Stage:     "preparing",
-		Progress:  []string{startMsg},
-		CreatedAt: now,
+	m.mu.Lock()
+	if m.isShuttingDown() {
+		m.mu.Unlock()
+		return Question{}, ErrDetached
 	}
-
-	updated := m.updateQuestion(repoKey, questionID, func(q *Question) {
-		q.Backend = backend
-		q.Model = model
-		q.Turns = append(q.Turns, turn)
-		q.Status = "running"
-		q.Stage = "preparing"
-		q.Error = ""
-		q.Progress = []string{startMsg}
-	})
-	if updated.ID == "" {
+	questionsList, _ := m.loadQuestionsLocked(repoKey)
+	qIdx := -1
+	for i := range questionsList {
+		if questionsList[i].ReviewID == reviewID && questionsList[i].ID == questionID {
+			qIdx = i
+			break
+		}
+	}
+	if qIdx < 0 {
+		m.mu.Unlock()
 		return Question{}, ErrQuestionNotFound
 	}
+	jobsList, _ := m.loadJobsLocked(repoKey)
+	q := &questionsList[qIdx]
+	threadOrder := nextThreadOrderLocked(*q, jobsList)
+	hasLinkedInFlight := m.hasInFlightLinkedEditLocked(questionID, jobsList)
+	isBusy := m.activeQuestions[questionID] || hasInFlightQuestionTurn(*q) || hasLinkedInFlight
+
+	if isBusy {
+		queueMsg := "Queued — waiting for current turn to finish..."
+		if hasLinkedInFlight && !questionHasRunningTurn(*q) {
+			queueMsg = "Queued — waiting for linked fix edit to finish..."
+		}
+		turn := QuestionTurn{
+			ID:          turnID,
+			Question:    qText,
+			Backend:     backend,
+			Model:       model,
+			Status:      "queued",
+			Stage:       "queued",
+			Progress:    []string{queueMsg},
+			ThreadOrder: threadOrder,
+			CreatedAt:   now,
+		}
+		q.Turns = append(q.Turns, turn)
+		if !questionHasRunningTurn(*q) {
+			q.Status = "queued"
+			q.Stage = "queued"
+		}
+		q.UpdatedAt = now
+		updated := *q
+		if err := m.saveQuestionsLocked(repoKey, questionsList); err != nil {
+			m.mu.Unlock()
+			return Question{}, err
+		}
+		m.queuedTurnReviews[turnID] = reviewID
+		m.mu.Unlock()
+
+		m.emit("agent_question_queued", reviewID+":"+questionID)
+		m.scheduleQuestion(repoKey, questionID)
+		if fresh, err := m.GetQuestion(ctx, reviewID, questionID); err == nil {
+			return fresh, nil
+		}
+		return updated, nil
+	}
+
+	// Thread is idle — start immediately!
+	startMsg := fmt.Sprintf("Asking %s follow-up on %s...", backend, formatQuestionTargetLabel(q.FilePath, q.Side, q.Line, q.TargetShortSHA))
+	turn := QuestionTurn{
+		ID:          turnID,
+		Question:    qText,
+		Backend:     backend,
+		Model:       model,
+		Status:      "running",
+		Stage:       "preparing",
+		Progress:    []string{startMsg},
+		ThreadOrder: threadOrder,
+		CreatedAt:   now,
+	}
+	q.Backend = backend
+	q.Model = model
+	q.Turns = append(q.Turns, turn)
+	q.Status = "running"
+	q.Stage = "preparing"
+	q.Error = ""
+	q.Progress = []string{startMsg}
+	q.UpdatedAt = now
+	updated := *q
 
 	var (
 		runCtx context.Context
@@ -352,13 +394,25 @@ func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, 
 	} else {
 		runCtx, cancel = context.WithTimeout(context.Background(), m.timeout)
 	}
-	m.mu.Lock()
+	if err := m.saveQuestionsLocked(repoKey, questionsList); err != nil {
+		m.mu.Unlock()
+		cancel()
+		return Question{}, err
+	}
+	m.activeQuestions[questionID] = true
+	m.activeQuestionReviews[questionID] = reviewID
 	m.questionCancels[questionID] = cancel
+	m.watcherWG.Add(1)
 	m.mu.Unlock()
-	releaseOnErr = false
+
+	// Re-read commitMeta if targetSHA was remapped right before acquiring m.mu.
+	if updated.TargetSHA != existing.TargetSHA {
+		if freshMeta, metaErr := readCommitMeta(ctx, repoKey, updated.TargetSHA); metaErr == nil {
+			meta = freshMeta
+		}
+	}
 
 	m.emit("agent_question_started", reviewID+":"+questionID)
-	m.watcherWG.Add(1)
 	go m.executeQuestionTurn(runCtx, cancel, reg, meta, questionID, turnID, false)
 
 	return updated, nil
@@ -366,6 +420,7 @@ func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, 
 
 // StartFixFromQuestion escalates an existing read-only Q&A thread into a write-and-fix
 // agent edit job, carrying the completed Q&A diagnosis and anchor into the edit prompt.
+// If the Q&A thread or repository edit lane is currently busy, the fix queues cleanly in order.
 func (m *Manager) StartFixFromQuestion(ctx context.Context, reviewID, questionID string, req FixFromQuestionRequest) (Job, error) {
 	if m.isShuttingDown() {
 		return Job{}, ErrDetached
@@ -373,24 +428,16 @@ func (m *Manager) StartFixFromQuestion(ctx context.Context, reviewID, questionID
 	if strings.HasPrefix(strings.TrimSpace(req.CommitSHA), "-") {
 		return Job{}, fmt.Errorf("invalid target commit %q", strings.TrimSpace(req.CommitSHA))
 	}
-	m.mu.Lock()
-	qRunning := m.activeQuestions[questionID]
-	m.mu.Unlock()
-	if qRunning {
-		return Job{}, ErrQuestionRunning
-	}
 
 	q, err := m.GetQuestion(ctx, reviewID, questionID)
 	if err != nil {
 		return Job{}, err
 	}
-	if q.Status == "running" {
-		return Job{}, ErrQuestionRunning
-	}
 
 	instr := strings.TrimSpace(req.Instruction)
+	explicitInstr := instr != ""
 	if instr == "" {
-		if hasCompletedQuestionTurn(q) {
+		if hasCompletedQuestionTurn(q) || hasInFlightQuestionTurn(q) {
 			instr = "Fix the issue identified in the Q&A discussion above."
 		} else {
 			return Job{}, fmt.Errorf("fix instruction is required")
@@ -419,12 +466,13 @@ func (m *Manager) StartFixFromQuestion(ctx context.Context, reviewID, questionID
 	}
 
 	editReq := StartEditRequest{
-		CommitSHA:        commitSHA,
-		ExpectedHeadSHA:  req.ExpectedHeadSHA,
-		Backend:          backend,
-		Model:            model,
-		SourceQuestionID: q.ID,
-		Instruction:      instr,
+		CommitSHA:           commitSHA,
+		ExpectedHeadSHA:     req.ExpectedHeadSHA,
+		Backend:             backend,
+		Model:               model,
+		SourceQuestionID:    q.ID,
+		Instruction:         instr,
+		ExplicitInstruction: &explicitInstr,
 	}
 	switch {
 	case q.IsCommitMessage():
@@ -519,45 +567,77 @@ func (m *Manager) GetQuestion(ctx context.Context, reviewID, questionID string) 
 	return Question{}, ErrQuestionNotFound
 }
 
-// CancelQuestion cancels an actively running read-only question turn.
+// CancelQuestion cancels an actively running read-only question turn (or clears queued turns if none is running).
 func (m *Manager) CancelQuestion(ctx context.Context, reviewID, questionID string) (Question, error) {
-	q, err := m.GetQuestion(ctx, reviewID, questionID)
+	reg, err := m.reviews.ResolveReview(ctx, reviewID)
 	if err != nil {
 		return Question{}, err
 	}
-	if q.Status != "running" {
-		return Question{}, ErrQuestionNotCancellable
-	}
-	var targetTurnID string
-	if n := len(q.Turns); n > 0 && q.Turns[n-1].Status == "running" {
-		targetTurnID = q.Turns[n-1].ID
-	}
+	repoKey := filepath.Clean(reg.RepoPath)
+
 	m.mu.Lock()
-	cancel := m.questionCancels[questionID]
-	m.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	list, _ := m.loadQuestionsLocked(repoKey)
+	qIdx := -1
+	for i := range list {
+		if list[i].ReviewID == reviewID && list[i].ID == questionID {
+			qIdx = i
+			break
+		}
 	}
-	m.updateQuestion(q.RepoPath, questionID, func(cur *Question) {
-		if cur.Status != "running" {
-			return
+	if qIdx < 0 {
+		m.mu.Unlock()
+		return Question{}, ErrQuestionNotFound
+	}
+	cur := &list[qIdx]
+
+	runningIdx := -1
+	for i := range cur.Turns {
+		if cur.Turns[i].Status == "running" {
+			runningIdx = i
+			break
 		}
-		if n := len(cur.Turns); n > 0 {
-			if targetTurnID != "" && cur.Turns[n-1].ID != targetTurnID {
-				return
-			}
-			if cur.Turns[n-1].Status == "running" {
-				cur.Stage = "cancelling"
-				cur.appendProgress("Cancellation requested...")
-				cur.Turns[n-1].Stage = "cancelling"
-				cur.Turns[n-1].appendProgress("Cancellation requested...")
-			}
+	}
+	if runningIdx >= 0 {
+		cancel := m.questionCancels[questionID]
+		cur.Stage = "cancelling"
+		cur.appendProgress("Cancellation requested...")
+		cur.Turns[runningIdx].Stage = "cancelling"
+		cur.Turns[runningIdx].appendProgress("Cancellation requested...")
+		cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		_ = m.saveQuestionsLocked(repoKey, list)
+		m.mu.Unlock()
+		if cancel != nil {
+			cancel()
 		}
-	})
-	return m.GetQuestion(ctx, reviewID, questionID)
+		return m.GetQuestion(ctx, reviewID, questionID)
+	}
+
+	// No turn is running — if queued turns exist (e.g. waiting on a linked edit), clear them cleanly.
+	if questionHasQueuedTurn(*cur) {
+		kept := make([]QuestionTurn, 0, len(cur.Turns))
+		for _, t := range cur.Turns {
+			if t.Status == "queued" {
+				delete(m.queuedTurnReviews, t.ID)
+				continue
+			}
+			kept = append(kept, t)
+		}
+		cur.Turns = kept
+		recomputeQuestionStatusFromTurns(cur)
+		cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		updated := *cur
+		_ = m.saveQuestionsLocked(repoKey, list)
+		m.mu.Unlock()
+		m.emit("agent_question_updated", reviewID+":"+questionID)
+		m.scheduleRepo(repoKey)
+		return updated, nil
+	}
+
+	m.mu.Unlock()
+	return Question{}, ErrQuestionNotCancellable
 }
 
-// DeleteQuestion deletes a persisted Q&A thread unless it is actively running.
+// DeleteQuestion deletes a persisted Q&A thread unless it is actively running, has queued turns, or has an in-flight linked fix.
 func (m *Manager) DeleteQuestion(ctx context.Context, reviewID, questionID string) error {
 	reg, err := m.reviews.ResolveReview(ctx, reviewID)
 	if err != nil {
@@ -570,12 +650,17 @@ func (m *Manager) DeleteQuestion(ctx context.Context, reviewID, questionID strin
 		m.mu.Unlock()
 		return ErrQuestionRunning
 	}
+	jobs, _ := m.loadJobsLocked(repoKey)
+	if m.hasInFlightLinkedEditLocked(questionID, jobs) {
+		m.mu.Unlock()
+		return ErrQuestionRunning
+	}
 	all, _ := m.loadQuestionsLocked(repoKey)
 	found := false
 	next := make([]Question, 0, len(all))
 	for _, q := range all {
 		if q.ReviewID == reviewID && q.ID == questionID {
-			if q.Status == "running" {
+			if hasInFlightQuestionTurn(q) {
 				m.mu.Unlock()
 				return ErrQuestionRunning
 			}
@@ -678,11 +763,6 @@ func (m *Manager) executeQuestionTurn(
 
 		now := time.Now().UTC().Format(time.RFC3339)
 		finishAtomically(func(q *Question) {
-			q.Status = status
-			q.Stage = status
-			q.Error = msg
-			q.CompletedAt = now
-			q.appendProgress(fmt.Sprintf("Stopped (%s): %s", status, msg))
 			if t := findQuestionTurn(q, turnID); t != nil {
 				t.Status = status
 				t.Stage = status
@@ -690,12 +770,25 @@ func (m *Manager) executeQuestionTurn(
 				t.CompletedAt = now
 				t.appendProgress(fmt.Sprintf("Stopped (%s): %s", status, msg))
 			}
+			q.appendProgress(fmt.Sprintf("Stopped (%s): %s", status, msg))
+			if questionHasQueuedTurn(*q) {
+				q.Status = "queued"
+				q.Stage = "queued"
+				q.Error = ""
+			} else {
+				q.Status = status
+				q.Stage = status
+				q.Error = msg
+				q.CompletedAt = now
+			}
 		})
 		evKind := "agent_question_failed"
 		if status == "cancelled" {
 			evKind = "agent_question_cancelled"
 		}
 		m.emit(evKind, reg.ID+":"+questionID)
+		m.scheduleQuestion(repoKey, questionID)
+		m.scheduleRepo(repoKey)
 	}
 
 	snap, err := m.GetQuestion(context.Background(), reg.ID, questionID)
@@ -829,14 +922,10 @@ func (m *Manager) executeQuestionTurn(
 	}
 
 	// Clean up isolated worktree, persist terminal state, and release active marker atomically
-	// so an immediate follow-up or delete never races with ErrQuestionRunning.
+	// so queued follow-ups or linked fixes wake cleanly with the newly completed answer.
 	now := time.Now().UTC().Format(time.RFC3339)
 	finishAtomically(func(q *Question) {
-		q.Status = "succeeded"
-		q.Stage = "done"
-		q.Error = ""
 		q.Answer = answer
-		q.CompletedAt = now
 		q.appendProgress("Answer ready")
 		if t := findQuestionTurn(q, turnID); t != nil {
 			t.Status = "succeeded"
@@ -846,8 +935,20 @@ func (m *Manager) executeQuestionTurn(
 			t.CompletedAt = now
 			t.appendProgress("Answer ready")
 		}
+		if questionHasQueuedTurn(*q) {
+			q.Status = "queued"
+			q.Stage = "queued"
+			q.Error = ""
+		} else {
+			q.Status = "succeeded"
+			q.Stage = "done"
+			q.Error = ""
+			q.CompletedAt = now
+		}
 	})
 	m.emit("agent_question_completed", reg.ID+":"+questionID)
+	m.scheduleQuestion(repoKey, questionID)
+	m.scheduleRepo(repoKey)
 }
 
 func buildQuestionPrompt(
@@ -1151,10 +1252,8 @@ func (m *Manager) saveQuestion(repoKey string, q Question) error {
 	if !replaced {
 		list = append(list, q)
 	}
-	// Keep the most recent 80 Q&A threads per repo.
-	if len(list) > 80 {
-		list = list[len(list)-80:]
-	}
+	// Keep the most recent 80 Q&A threads per repo without ever dropping running or queued threads.
+	list = trimQuestionsPreservingActive(list, 80)
 	return m.saveQuestionsLocked(repoKey, list)
 }
 
@@ -1191,20 +1290,33 @@ func (m *Manager) saveQuestionsLocked(repoPath string, list []Question) error {
 	return os.Rename(tmp, p)
 }
 
-func (m *Manager) reattachRunningQuestions() {
+type pendingQuestionAttach struct {
+	reg        review.RegisteredReview
+	meta       commitMeta
+	questionID string
+	turnID     string
+}
+
+func (m *Manager) reattachRunningQuestions() ([]pendingQuestionAttach, map[string]bool, map[string]map[string]bool) {
+	reposToSchedule := make(map[string]bool)
+	questionsToSchedule := make(map[string]map[string]bool)
+	markQuestion := func(repoKey, qID string) {
+		if repoKey == "" || qID == "" {
+			return
+		}
+		if questionsToSchedule[repoKey] == nil {
+			questionsToSchedule[repoKey] = make(map[string]bool)
+		}
+		questionsToSchedule[repoKey][qID] = true
+	}
+
 	dir := filepath.Join(m.stateDir, "questions")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return nil, reposToSchedule, questionsToSchedule
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	type pendingQuestionAttach struct {
-		reg        review.RegisteredReview
-		meta       commitMeta
-		questionID string
-		turnID     string
-	}
 	var toAttach []pendingQuestionAttach
 
 	for _, de := range entries {
@@ -1223,21 +1335,39 @@ func (m *Manager) reattachRunningQuestions() {
 		changed := false
 		for i := range list {
 			q := &list[i]
-			var activeTurn *QuestionTurn
+			repoKey := ""
+			if q.RepoPath != "" {
+				repoKey = filepath.Clean(q.RepoPath)
+			}
+
+			// Register all queued turns so they survive restarts intact and resume automatically.
+			hasQueued := false
+			for j := range q.Turns {
+				if q.Turns[j].Status == "queued" {
+					hasQueued = true
+					if q.ReviewID != "" {
+						m.mu.Lock()
+						m.queuedTurnReviews[q.Turns[j].ID] = q.ReviewID
+						m.mu.Unlock()
+					}
+				}
+			}
+
+			var runningTurn *QuestionTurn
 			for j := len(q.Turns) - 1; j >= 0; j-- {
-				if q.Turns[j].Status == "running" || q.Turns[j].Status == "queued" {
-					activeTurn = &q.Turns[j]
+				if q.Turns[j].Status == "running" {
+					runningTurn = &q.Turns[j]
 					break
 				}
 			}
-			if q.Status != "running" && q.Status != "queued" && activeTurn == nil {
+
+			if runningTurn == nil && !hasQueued && q.Status != "running" && q.Status != "queued" {
 				continue
 			}
 
 			resumed := false
-			if m.detached != nil && activeTurn != nil && q.ReviewID != "" && q.RepoPath != "" {
-				repoKey := filepath.Clean(q.RepoPath)
-				if m.canResumeQuestionTurn(*activeTurn) {
+			if runningTurn != nil && m.detached != nil && q.ReviewID != "" && repoKey != "" {
+				if m.canResumeQuestionTurn(*runningTurn) {
 					reg, regErr := m.reviews.ResolveReview(context.Background(), q.ReviewID)
 					meta, metaErr := readCommitMeta(context.Background(), repoKey, q.TargetSHA)
 					if regErr == nil && metaErr == nil {
@@ -1249,13 +1379,53 @@ func (m *Manager) reattachRunningQuestions() {
 							reg:        reg,
 							meta:       meta,
 							questionID: q.ID,
-							turnID:     activeTurn.ID,
+							turnID:     runningTurn.ID,
 						})
 						resumed = true
 					}
 				}
 			}
 			if resumed {
+				continue
+			}
+
+			// Mark any non-resumable RUNNING turns as failed, while preserving QUEUED turns intact.
+			failedAnyRunning := false
+			for j := range q.Turns {
+				t := &q.Turns[j]
+				if t.Status == "running" {
+					t.Status = "failed"
+					t.Stage = "failed"
+					t.Error = "agent question stopped before completion"
+					t.CompletedAt = now
+					t.appendProgress("Stopped before completion")
+					changed = true
+					failedAnyRunning = true
+
+					wtDir := filepath.Join(m.stateDir, "question-worktrees", t.ID)
+					if repoKey != "" {
+						m.removeDetachedWorktree(repoKey, wtDir)
+					} else {
+						_ = os.RemoveAll(wtDir)
+					}
+					if t.RunID != "" && m.detached != nil {
+						_ = os.RemoveAll(m.detached.RunDir(t.RunID))
+					}
+				}
+			}
+
+			if hasQueued {
+				if q.Status != "queued" || failedAnyRunning {
+					q.Status = "queued"
+					q.Stage = "queued"
+					q.Error = ""
+					q.UpdatedAt = now
+					changed = true
+				}
+				if repoKey != "" {
+					markQuestion(repoKey, q.ID)
+					reposToSchedule[repoKey] = true
+				}
 				continue
 			}
 
@@ -1267,26 +1437,8 @@ func (m *Manager) reattachRunningQuestions() {
 				q.CompletedAt = now
 				q.appendProgress("Stopped before completion")
 				changed = true
-			}
-			for j := range q.Turns {
-				t := &q.Turns[j]
-				if t.Status == "running" || t.Status == "queued" {
-					t.Status = "failed"
-					t.Stage = "failed"
-					t.Error = "agent question stopped before completion"
-					t.CompletedAt = now
-					t.appendProgress("Stopped before completion")
-					changed = true
-
-					wtDir := filepath.Join(m.stateDir, "question-worktrees", t.ID)
-					if q.RepoPath != "" {
-						m.removeDetachedWorktree(q.RepoPath, wtDir)
-					} else {
-						_ = os.RemoveAll(wtDir)
-					}
-					if t.RunID != "" && m.detached != nil {
-						_ = os.RemoveAll(m.detached.RunDir(t.RunID))
-					}
+				if repoKey != "" {
+					reposToSchedule[repoKey] = true
 				}
 			}
 		}
@@ -1300,14 +1452,7 @@ func (m *Manager) reattachRunningQuestions() {
 		}
 	}
 
-	for _, item := range toAttach {
-		cancelCtx, cancel := context.WithCancel(context.Background())
-		m.mu.Lock()
-		m.questionCancels[item.questionID] = cancel
-		m.mu.Unlock()
-		m.watcherWG.Add(1)
-		go m.executeQuestionTurn(cancelCtx, cancel, item.reg, item.meta, item.questionID, item.turnID, true)
-	}
+	return toAttach, reposToSchedule, questionsToSchedule
 }
 
 func (m *Manager) canResumeQuestionTurn(t QuestionTurn) bool {
@@ -1570,6 +1715,7 @@ func (m *Manager) remapRebasedDescendants(ctx context.Context, repoKey, reviewID
 		newKey, _ := review.ComputeCommitKey(ctx, repoKey, p.newSHA)
 		_ = m.reviews.RemapOpenCommentsForCommit(ctx, reviewID, p.oldSHA, "", p.newSHA, newKey)
 		m.remapQuestionsForCommit(repoKey, reviewID, p.oldSHA, "", p.newSHA, newKey, "")
+		m.remapQueuedJobsForCommit(repoKey, reviewID, p.oldSHA, "", p.newSHA, newKey, "")
 	}
 }
 
