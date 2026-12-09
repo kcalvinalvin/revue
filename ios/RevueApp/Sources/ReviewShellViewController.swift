@@ -5092,6 +5092,21 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             return canEditCurrentView()
         }()
         let allowSwitchToFix = anchorCommitOnBranch
+        let switchToFixHandler: (@MainActor (LineCommentAnchor) -> Void)?
+        if allowSwitchToFix {
+            switchToFixHandler = { [weak self] fixAnchor in
+                guard let self else { return }
+                if self.presentedViewController != nil {
+                    self.dismiss(animated: true) { [weak self] in
+                        self?.presentLineEditComposer(for: fixAnchor)
+                    }
+                } else {
+                    self.presentLineEditComposer(for: fixAnchor)
+                }
+            }
+        } else {
+            switchToFixHandler = nil
+        }
 
         let sheet = AgentQuestionSheetView(
             reviewId: reviewID,
@@ -5107,16 +5122,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             onQuestionDeleted: { [weak self] deletedID in
                 self?.handleQuestionDeleted(questionId: deletedID)
             },
-            onSwitchToFix: allowSwitchToFix ? { [weak self] fixAnchor in
-                guard let self else { return }
-                if self.presentedViewController != nil {
-                    self.dismiss(animated: true) { [weak self] in
-                        self?.presentLineEditComposer(for: fixAnchor)
-                    }
-                } else {
-                    self.presentLineEditComposer(for: fixAnchor)
-                }
-            } : nil
+            onSwitchToFix: switchToFixHandler
         )
 
         let host = UIHostingController(rootView: sheet)
@@ -5283,6 +5289,21 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     @objc private func tapOpenAgentJobs() {
         guard let reviewID = liveReviewID else { return }
         let initialBackend = preferences.preferredAgentBackend ?? defaultAgentBackend
+        let editCommitMessageHandler: (@MainActor () -> Void)?
+        if canEditCurrentView() {
+            editCommitMessageHandler = { [weak self] in
+                guard let self else { return }
+                if self.presentedViewController != nil {
+                    self.dismiss(animated: true) { [weak self] in
+                        self?.presentDirectCommitMessageEditor()
+                    }
+                } else {
+                    self.presentDirectCommitMessageEditor()
+                }
+            }
+        } else {
+            editCommitMessageHandler = nil
+        }
 
         let sheet = AgentJobsSheetView(
             reviewId: reviewID,
@@ -5321,16 +5342,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 self.reviewComments = updated
                 self.refreshAllUI()
             },
-            onEditCommitMessage: canEditCurrentView() ? { [weak self] in
-                guard let self else { return }
-                if self.presentedViewController != nil {
-                    self.dismiss(animated: true) { [weak self] in
-                        self?.presentDirectCommitMessageEditor()
-                    }
-                } else {
-                    self.presentDirectCommitMessageEditor()
-                }
-            } : nil,
+            onEditCommitMessage: editCommitMessageHandler,
             onQuestionsChanged: { [weak self] updated in
                 guard let self else { return }
                 self.reviewQuestions = updated
