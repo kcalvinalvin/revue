@@ -46,6 +46,7 @@ public struct AgentBackendsResponse: Codable, Equatable, Sendable {
 public struct LineComment: Codable, Equatable, Identifiable, Sendable {
     public static let commitMessageFilePath = "COMMIT_MSG"
     public static let commitMessageSide = "commit_message"
+    public static let commitSide = "commit"
 
     public let id: String
     public let reviewId: String
@@ -112,9 +113,16 @@ public struct LineComment: Codable, Equatable, Identifiable, Sendable {
         side == Self.commitMessageSide
     }
 
+    public var isCommitLevel: Bool {
+        side == Self.commitSide || (filePath.isEmpty && !isCommitMessage)
+    }
+
     public var displayLocation: String {
         if isCommitMessage {
             return line <= 1 ? "Commit Subject" : "Commit Message:\(line)"
+        }
+        if isCommitLevel {
+            return "Whole Commit"
         }
         return "\(filePath):\(line)"
     }
@@ -122,6 +130,9 @@ public struct LineComment: Codable, Equatable, Identifiable, Sendable {
     /// Returns whether this comment is anchored to the same line and diff side as `anchor`.
     public func matches(anchor: LineCommentAnchor) -> Bool {
         if anchor.isCommitLevel {
+            return isCommitLevel
+        }
+        if isCommitLevel {
             return false
         }
         if anchor.isCommitMessage {
@@ -170,6 +181,7 @@ public struct AgentEditJob: Codable, Equatable, Identifiable, Sendable {
     public let rebasedCommits: Int
     public let commentIds: [String]
     public let comments: [LineComment]
+    public let sourceQuestionId: String?
     public let status: String // queued, running, succeeded, failed, cancelled, reverted
     public let stage: String?
     public let progress: [String]
@@ -213,6 +225,7 @@ public struct AgentEditJob: Codable, Equatable, Identifiable, Sendable {
         rebasedCommits: Int = 0,
         commentIds: [String] = [],
         comments: [LineComment] = [],
+        sourceQuestionId: String? = nil,
         status: String,
         stage: String? = nil,
         progress: [String] = [],
@@ -241,6 +254,7 @@ public struct AgentEditJob: Codable, Equatable, Identifiable, Sendable {
         self.rebasedCommits = rebasedCommits
         self.commentIds = commentIds
         self.comments = comments
+        self.sourceQuestionId = sourceQuestionId
         self.status = status
         self.stage = stage
         self.progress = progress
@@ -272,6 +286,7 @@ public struct AgentEditJob: Codable, Equatable, Identifiable, Sendable {
         self.rebasedCommits = try c.decodeIfPresent(Int.self, forKey: .rebasedCommits) ?? 0
         self.commentIds = try c.decodeIfPresent([String].self, forKey: .commentIds) ?? []
         self.comments = try c.decodeIfPresent([LineComment].self, forKey: .comments) ?? []
+        self.sourceQuestionId = try c.decodeIfPresent(String.self, forKey: .sourceQuestionId)
         self.status = try c.decode(String.self, forKey: .status)
         self.stage = try c.decodeIfPresent(String.self, forKey: .stage)
         self.progress = try c.decodeIfPresent([String].self, forKey: .progress) ?? []
@@ -392,6 +407,7 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
     public let question: String
     public let answer: String?
     public let turns: [AgentQuestionTurn]
+    public let editJobIds: [String]
     public let status: String // running, succeeded, failed, cancelled
     public let stage: String?
     public let progress: [String]
@@ -471,6 +487,18 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
         return nil
     }
 
+    public var completedAnswerCount: Int {
+        let fromTurns = turns.filter { $0.status == "succeeded" && ($0.answer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) }.count
+        if fromTurns > 0 {
+            return fromTurns
+        }
+        return (answer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? 1 : 0
+    }
+
+    public var hasCompletedAnswer: Bool {
+        completedAnswerCount > 0
+    }
+
     public init(
         id: String,
         reviewId: String,
@@ -492,6 +520,7 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
         question: String,
         answer: String? = nil,
         turns: [AgentQuestionTurn] = [],
+        editJobIds: [String] = [],
         status: String,
         stage: String? = nil,
         progress: [String] = [],
@@ -520,6 +549,7 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
         self.question = question
         self.answer = answer
         self.turns = turns
+        self.editJobIds = editJobIds
         self.status = status
         self.stage = stage
         self.progress = progress
@@ -551,6 +581,7 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
         self.question = try c.decodeIfPresent(String.self, forKey: .question) ?? ""
         self.answer = try c.decodeIfPresent(String.self, forKey: .answer)
         self.turns = try c.decodeIfPresent([AgentQuestionTurn].self, forKey: .turns) ?? []
+        self.editJobIds = try c.decodeIfPresent([String].self, forKey: .editJobIds) ?? []
         self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "running"
         self.stage = try c.decodeIfPresent(String.self, forKey: .stage)
         self.progress = try c.decodeIfPresent([String].self, forKey: .progress) ?? []
@@ -571,6 +602,187 @@ public struct AgentQuestionsResponse: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.questions = try c.decodeIfPresent([AgentQuestion].self, forKey: .questions) ?? []
+    }
+}
+
+/// One chronological entry rendered inside a Q&A thread that may escalate into write-and-fix edits.
+public enum QuestionThreadTimelineItem: Equatable, Identifiable, Sendable {
+    case turn(index: Int, turn: AgentQuestionTurn)
+    case edit(index: Int, job: AgentEditJob)
+
+    public var id: String {
+        switch self {
+        case let .turn(_, turn): return "turn:\(turn.id)"
+        case let .edit(_, job): return "edit:\(job.id)"
+        }
+    }
+
+    public var createdAt: String {
+        switch self {
+        case let .turn(_, turn): return turn.createdAt
+        case let .edit(_, job): return job.createdAt
+        }
+    }
+}
+
+/// Pure helpers for combining read-only Q&A turns with write-and-fix jobs escalated from the same thread.
+public enum QuestionThreadTimeline {
+    public static let defaultFixInstruction = "Fix the issue identified in the Q&A discussion above."
+
+    /// Returns unique edit jobs belonging to `question`, sorted oldest-to-newest.
+    public static func linkedJobs(for question: AgentQuestion, from allJobs: [AgentEditJob]) -> [AgentEditJob] {
+        let linkedIDs = Set(question.editJobIds)
+        var seen: Set<String> = []
+        var matched: [AgentEditJob] = []
+        for job in allJobs {
+            guard !seen.contains(job.id) else { continue }
+            if job.sourceQuestionId == question.id || linkedIDs.contains(job.id) {
+                seen.insert(job.id)
+                matched.append(job)
+            }
+        }
+        return matched.sorted { lhs, rhs in
+            compareTimestamps(lhs.createdAt, rhs.createdAt, fallbackOrder: lhs.id < rhs.id)
+        }
+    }
+
+    /// Merges a question's turns and any linked fix jobs into a single chronological chat timeline.
+    public static func build(question: AgentQuestion, allJobs: [AgentEditJob]) -> [QuestionThreadTimelineItem] {
+        let turns: [AgentQuestionTurn] = question.turns.isEmpty
+            ? [AgentQuestionTurn(
+                id: question.id,
+                question: question.question,
+                answer: question.answer,
+                backend: question.backend,
+                model: question.model,
+                status: question.status,
+                stage: question.stage,
+                progress: question.progress,
+                error: question.error,
+                createdAt: question.createdAt,
+                completedAt: question.completedAt
+            )]
+            : question.turns
+
+        let edits = linkedJobs(for: question, from: allJobs)
+
+        struct TaggedEntry {
+            let item: QuestionThreadTimelineItem
+            let kindRank: Int // 0 = turn, 1 = edit (turns sort before edits on exact tie)
+            let seq: Int
+        }
+
+        var entries: [TaggedEntry] = []
+        entries.reserveCapacity(turns.count + edits.count)
+        for (idx, t) in turns.enumerated() {
+            entries.append(TaggedEntry(item: .turn(index: idx, turn: t), kindRank: 0, seq: idx))
+        }
+        for (idx, j) in edits.enumerated() {
+            entries.append(TaggedEntry(item: .edit(index: idx, job: j), kindRank: 1, seq: idx))
+        }
+
+        entries.sort { lhs, rhs in
+            let lEpoch = ReviewSessionContinuity.parseISO8601EpochSec(lhs.item.createdAt)
+            let rEpoch = ReviewSessionContinuity.parseISO8601EpochSec(rhs.item.createdAt)
+            if let lEpoch, let rEpoch, lEpoch != rEpoch {
+                return lEpoch < rEpoch
+            }
+            if lhs.item.createdAt != rhs.item.createdAt {
+                return lhs.item.createdAt < rhs.item.createdAt
+            }
+            if lhs.kindRank != rhs.kindRank {
+                return lhs.kindRank < rhs.kindRank
+            }
+            return lhs.seq < rhs.seq
+        }
+        return entries.map(\.item)
+    }
+
+    /// Resolves the freshest branch HEAD SHA for chained edits launched from the same open chat sheet,
+    /// avoiding a transient 409 mismatch if a prior linked edit just landed before the parent reloaded.
+    public static func effectiveExpectedHeadSha(
+        currentHeadSha: String,
+        linkedJobs: [AgentEditJob]
+    ) -> String {
+        let trimmed = currentHeadSha.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let succeeded = linkedJobs
+            .filter { $0.status == "succeeded" && ($0.newHeadSha?.isEmpty == false) }
+            .sorted { compareTimestamps($0.createdAt, $1.createdAt, fallbackOrder: $0.id < $1.id) }
+        var tracked = trimmed
+        for _ in 0..<8 {
+            if let next = succeeded.first(where: { $0.oldHeadSha == tracked }),
+               let nextHead = next.newHeadSha,
+               !nextHead.isEmpty,
+               nextHead != tracked {
+                tracked = nextHead
+            } else {
+                break
+            }
+        }
+        return tracked
+    }
+
+    /// Returns whether `targetSha`/`commitKey` corresponds to an editable commit on the branch,
+    /// walking recent succeeded/reverted linked edit rewrites so open chat sheets never get stuck
+    /// disabled during the brief window before the parent review controller reloads `liveDetail`.
+    public static func isQuestionCommitEditable(
+        targetSha: String,
+        commitKey: String?,
+        branchCommitSHAs: Set<String>,
+        branchCommitKeys: Set<String>,
+        linkedJobs: [AgentEditJob]
+    ) -> Bool {
+        let trimmedSha = targetSha.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSha.isEmpty && branchCommitSHAs.contains(trimmedSha) {
+            return true
+        }
+        if let commitKey, !commitKey.isEmpty, branchCommitKeys.contains(commitKey) {
+            return true
+        }
+        guard !trimmedSha.isEmpty, !branchCommitSHAs.isEmpty else {
+            return false
+        }
+        var reachable = branchCommitSHAs
+        var changed = true
+        var hops = 0
+        while changed && hops < 8 {
+            changed = false
+            hops += 1
+            for job in linkedJobs {
+                if job.status == "succeeded",
+                   let nextSha = job.newCommitSha,
+                   !nextSha.isEmpty,
+                   reachable.contains(job.targetSha),
+                   !reachable.contains(nextSha) {
+                    reachable.insert(nextSha)
+                    changed = true
+                } else if job.status == "reverted",
+                          let prevNewSha = job.newCommitSha,
+                          !prevNewSha.isEmpty,
+                          reachable.contains(prevNewSha),
+                          !reachable.contains(job.targetSha) {
+                    reachable.insert(job.targetSha)
+                    changed = true
+                }
+            }
+            if reachable.contains(trimmedSha) {
+                return true
+            }
+        }
+        return reachable.contains(trimmedSha)
+    }
+
+    private static func compareTimestamps(_ lhs: String, _ rhs: String, fallbackOrder: Bool) -> Bool {
+        let lEpoch = ReviewSessionContinuity.parseISO8601EpochSec(lhs)
+        let rEpoch = ReviewSessionContinuity.parseISO8601EpochSec(rhs)
+        if let lEpoch, let rEpoch, lEpoch != rEpoch {
+            return lEpoch < rEpoch
+        }
+        if lhs != rhs {
+            return lhs < rhs
+        }
+        return fallbackOrder
     }
 }
 
@@ -1010,7 +1222,7 @@ public extension DisplayMap {
         in commit: Commit?,
         diveFilePath: String? = nil
     ) -> Set<Int> {
-        let active = comments.filter(\.isActive)
+        let active = comments.filter { $0.isActive && !$0.isCommitLevel }
         guard !active.isEmpty else { return [] }
 
         var targetsByPath: [String: FileLineMarkerTargets] = [:]

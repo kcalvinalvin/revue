@@ -387,3 +387,378 @@ func TestQuestionInputHardeningSymlinkIsolationAndPromptCap(t *testing.T) {
 		t.Fatalf("symlink target contents leaked into prompt!")
 	}
 }
+
+func TestStartFixFromQuestionWholeCommitContextRemapFollowUpAndRevert(t *testing.T) {
+	ctx := context.Background()
+	repoDir, baseSHA, c1SHA, _, c3SHA := initTestRepo(t)
+	stateDir := t.TempDir()
+
+	revMgr, err := review.NewManager(stateDir, []string{filepath.Dir(repoDir)}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := revMgr.Register(ctx, repoDir, "feat/work", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure CreateComment still rejects empty filePath when side is empty, while accepting side="commit".
+	if _, err := revMgr.CreateComment(ctx, reg.ID, review.CreateCommentInput{
+		CommitSHA: c1SHA,
+		Body:      "missing file path",
+	}); err == nil {
+		t.Fatalf("expected CreateComment with empty filePath and empty side to fail")
+	}
+
+	var (
+		prompts    []string
+		readOnlys  []bool
+		fixAttempt int
+		qAttempt   int
+	)
+
+	mgr, err := NewManager(Config{
+		StateDir:       stateDir,
+		Reviews:        revMgr,
+		DefaultBackend: "agy",
+		Runner: funcRunner{fn: func(ctx context.Context, req RunRequest) (RunResult, error) {
+			prompts = append(prompts, req.Prompt)
+			readOnlys = append(readOnlys, req.ReadOnly)
+			if req.ReadOnly {
+				qAttempt++
+				switch qAttempt {
+				case 1:
+					return RunResult{Response: "Bug found: Alpha() returns 10 instead of 42."}, nil
+				case 2:
+					return RunResult{Response: "Yes, changing Alpha() to return 42 fixes the commit cleanly."}, nil
+				default:
+					// Turn 3 happens AFTER Fix 1 landed; verify the worktree already has return 42!
+					raw, err := os.ReadFile(filepath.Join(req.Workdir, "alpha.go"))
+					if err != nil {
+						return RunResult{}, err
+					}
+					if !strings.Contains(string(raw), "return 42") {
+						return RunResult{}, errors.New("expected post-fix follow-up worktree to contain return 42")
+					}
+					return RunResult{Response: "Confirmed: Alpha() now returns 42, though adding a doc comment would help."}, nil
+				}
+			}
+
+			fixAttempt++
+			if fixAttempt == 1 {
+				updated := "package demo\n\nfunc Alpha() int {\n\treturn 42\n}\n"
+				if err := os.WriteFile(filepath.Join(req.Workdir, "alpha.go"), []byte(updated), 0644); err != nil {
+					return RunResult{}, err
+				}
+				return RunResult{Summary: "Updated Alpha() to return 42."}, nil
+			}
+			updated := "package demo\n\n// Alpha returns the canonical answer.\nfunc Alpha() int {\n\treturn 42\n}\n"
+			if err := os.WriteFile(filepath.Join(req.Workdir, "alpha.go"), []byte(updated), 0644); err != nil {
+				return RunResult{}, err
+			}
+			return RunResult{Summary: "Added doc comment to Alpha()."}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Start whole-commit read-only Q&A on c1SHA + 1 follow-up turn.
+	q, err := mgr.StartQuestion(ctx, reg.ID, StartQuestionRequest{
+		CommitSHA: c1SHA,
+		Question:  "Are there any bugs in this commit?",
+	})
+	if err != nil {
+		t.Fatalf("StartQuestion: %v", err)
+	}
+	q = waitForQuestionTerminal(t, mgr, reg.ID, q.ID)
+	if q.Status != "succeeded" || !q.IsCommitLevel() {
+		t.Fatalf("unexpected Q1 result: %+v", q)
+	}
+
+	q, err = mgr.AskFollowUp(ctx, reg.ID, q.ID, FollowUpQuestionRequest{
+		Question: "Should Alpha() return 42?",
+	})
+	if err != nil {
+		t.Fatalf("AskFollowUp: %v", err)
+	}
+	q = waitForQuestionTerminal(t, mgr, reg.ID, q.ID)
+	if q.Status != "succeeded" || len(q.Turns) != 2 {
+		t.Fatalf("unexpected Q2 result: %+v", q)
+	}
+
+	// 2. Redirect the whole-commit read-only Q&A into a write-and-fix edit job.
+	fixJob1, err := mgr.StartFixFromQuestion(ctx, reg.ID, q.ID, FixFromQuestionRequest{
+		ExpectedHeadSHA: c3SHA,
+		Instruction:     "Fix Alpha() to return 42.",
+	})
+	if err != nil {
+		t.Fatalf("StartFixFromQuestion: %v", err)
+	}
+	if fixJob1.SourceQuestionID != q.ID {
+		t.Fatalf("expected SourceQuestionID=%q, got %q", q.ID, fixJob1.SourceQuestionID)
+	}
+	if len(fixJob1.QuestionContext) != 2 {
+		t.Fatalf("expected 2 QuestionContext turns, got %d", len(fixJob1.QuestionContext))
+	}
+	if len(fixJob1.Comments) != 1 || !fixJob1.Comments[0].IsCommitLevel() {
+		t.Fatalf("expected commit-level comment on fix job, got %+v", fixJob1.Comments)
+	}
+
+	fixJob1 = waitForJobTerminal(t, mgr, reg.ID, fixJob1.ID)
+	if fixJob1.Status != "succeeded" || fixJob1.NewCommitSHA == "" || fixJob1.RebasedCommits != 2 {
+		t.Fatalf("unexpected fixJob1 terminal state: %+v", fixJob1)
+	}
+	if readOnlys[2] {
+		t.Fatalf("expected ReadOnly=false for fix job run")
+	}
+	fixPrompt1 := prompts[2]
+	if !strings.Contains(fixPrompt1, "Prior read-only Q&A discussion") ||
+		!strings.Contains(fixPrompt1, "Bug found: Alpha() returns 10 instead of 42.") ||
+		!strings.Contains(fixPrompt1, "Scope: Whole commit") ||
+		!strings.Contains(fixPrompt1, "Fix Alpha() to return 42.") {
+		t.Fatalf("fix prompt missing Q&A context or scope:\n%s", fixPrompt1)
+	}
+
+	// Verify question was linked to fixJob1 AND remapped to the new amended commit SHA.
+	qAfterFix1, err := mgr.GetQuestion(ctx, reg.ID, q.ID)
+	if err != nil {
+		t.Fatalf("GetQuestion after fix 1: %v", err)
+	}
+	if len(qAfterFix1.EditJobIDs) != 1 || qAfterFix1.EditJobIDs[0] != fixJob1.ID {
+		t.Fatalf("expected EditJobIDs=[%s], got %+v", fixJob1.ID, qAfterFix1.EditJobIDs)
+	}
+	if qAfterFix1.TargetSHA != fixJob1.NewCommitSHA {
+		t.Fatalf("expected question TargetSHA remapped to %s, got %s", fixJob1.NewCommitSHA, qAfterFix1.TargetSHA)
+	}
+
+	// 3. Ask a follow-up question in the same thread AFTER the fix landed.
+	qFollow, err := mgr.AskFollowUp(ctx, reg.ID, q.ID, FollowUpQuestionRequest{
+		Question: "Did the fix land cleanly and is anything missing?",
+	})
+	if err != nil {
+		t.Fatalf("post-fix AskFollowUp: %v", err)
+	}
+	qFollow = waitForQuestionTerminal(t, mgr, reg.ID, qFollow.ID)
+	if qFollow.Status != "succeeded" {
+		t.Fatalf("expected post-fix follow-up succeeded, got %+v", qFollow)
+	}
+	if !strings.Contains(prompts[3], "Fix(es) already applied from this thread") ||
+		!strings.Contains(prompts[3], "Updated Alpha() to return 42.") {
+		t.Fatalf("post-fix follow-up prompt missing prior fix summary:\n%s", prompts[3])
+	}
+
+	// 4. Escalate a second fix with empty instruction (uses default fallback) and verify PriorFixes context.
+	fixJob2, err := mgr.StartFixFromQuestion(ctx, reg.ID, q.ID, FixFromQuestionRequest{
+		ExpectedHeadSHA: fixJob1.NewHeadSHA,
+	})
+	if err != nil {
+		t.Fatalf("second StartFixFromQuestion: %v", err)
+	}
+	fixJob2 = waitForJobTerminal(t, mgr, reg.ID, fixJob2.ID)
+	if fixJob2.Status != "succeeded" {
+		t.Fatalf("expected fixJob2 succeeded, got %+v", fixJob2)
+	}
+	if !strings.Contains(prompts[4], "Earlier fix(es) already applied from this thread") ||
+		!strings.Contains(prompts[4], "Fix the issue identified in the Q&A discussion above.") {
+		t.Fatalf("second fix prompt missing prior fixes or fallback instruction:\n%s", prompts[4])
+	}
+
+	qAfterFix2, err := mgr.GetQuestion(ctx, reg.ID, q.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qAfterFix2.TargetSHA != fixJob2.NewCommitSHA || len(qAfterFix2.EditJobIDs) != 2 {
+		t.Fatalf("unexpected question state after fix 2: %+v", qAfterFix2)
+	}
+
+	// 5. Revert fix 2 and verify question TargetSHA is remapped back to fixJob1.NewCommitSHA.
+	if _, err := mgr.RevertJob(ctx, reg.ID, fixJob2.ID); err != nil {
+		t.Fatalf("RevertJob: %v", err)
+	}
+	qAfterRevert, err := mgr.GetQuestion(ctx, reg.ID, q.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qAfterRevert.TargetSHA != fixJob1.NewCommitSHA {
+		t.Fatalf("expected question TargetSHA remapped back to %s after revert, got %s", fixJob1.NewCommitSHA, qAfterRevert.TargetSHA)
+	}
+
+	// 6. Reject flag-like CommitSHA in both StartEdit and StartFixFromQuestion.
+	if _, err := mgr.StartEdit(ctx, reg.ID, StartEditRequest{
+		CommitSHA:   "--default=HEAD",
+		FilePath:    "alpha.go",
+		Line:        1,
+		Side:        "new",
+		Instruction: "bad sha",
+	}); err == nil {
+		t.Fatalf("expected StartEdit to reject flag-like CommitSHA")
+	}
+	if _, err := mgr.StartFixFromQuestion(ctx, reg.ID, q.ID, FixFromQuestionRequest{
+		CommitSHA:   "--default=HEAD",
+		Instruction: "bad sha",
+	}); err == nil {
+		t.Fatalf("expected StartFixFromQuestion to reject flag-like CommitSHA")
+	}
+}
+
+func TestRebasedDescendantQuestionsAndCommentsRemappedOnAmendAndRevert(t *testing.T) {
+	ctx := context.Background()
+	repoDir, baseSHA, c1SHA, _, c3SHA := initTestRepo(t)
+	stateDir := t.TempDir()
+
+	revMgr, err := review.NewManager(stateDir, []string{filepath.Dir(repoDir)}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := revMgr.Register(ctx, repoDir, "feat/work", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(Config{
+		StateDir: stateDir,
+		Reviews:  revMgr,
+		Runner: funcRunner{fn: func(ctx context.Context, req RunRequest) (RunResult, error) {
+			if req.ReadOnly {
+				return RunResult{Response: "Looks fine."}, nil
+			}
+			updated := "package demo\n\nfunc Alpha() int {\n\treturn 42\n}\n"
+			if err := os.WriteFile(filepath.Join(req.Workdir, "alpha.go"), []byte(updated), 0644); err != nil {
+				return RunResult{}, err
+			}
+			return RunResult{Summary: "Updated Alpha()."}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a Q&A and an open comment on descendant commit c3SHA.
+	q3, err := mgr.StartQuestion(ctx, reg.ID, StartQuestionRequest{
+		CommitSHA: c3SHA,
+		Question:  "Explain gamma commit.",
+	})
+	if err != nil {
+		t.Fatalf("StartQuestion on c3: %v", err)
+	}
+	q3 = waitForQuestionTerminal(t, mgr, reg.ID, q3.ID)
+	cmt3, err := revMgr.CreateComment(ctx, reg.ID, review.CreateCommentInput{
+		CommitSHA: c3SHA,
+		FilePath:  "gamma.go",
+		Line:      1,
+		Side:      "new",
+		Body:      "Note on gamma",
+	})
+	if err != nil {
+		t.Fatalf("CreateComment on c3: %v", err)
+	}
+
+	// Edit earlier commit c1SHA, rebasing c2 and c3 -> newHeadSHA.
+	job, err := mgr.StartEdit(ctx, reg.ID, StartEditRequest{
+		CommitSHA:       c1SHA,
+		ExpectedHeadSHA: c3SHA,
+		FilePath:        "alpha.go",
+		Line:            4,
+		Side:            "new",
+		Instruction:     "Return 42",
+	})
+	if err != nil {
+		t.Fatalf("StartEdit on c1: %v", err)
+	}
+	job = waitForJobTerminal(t, mgr, reg.ID, job.ID)
+	if job.Status != "succeeded" || job.RebasedCommits != 2 || job.NewHeadSHA == c3SHA {
+		t.Fatalf("unexpected edit job: %+v", job)
+	}
+
+	// Descendant question q3 and open comment cmt3 must now point to rebased tip job.NewHeadSHA!
+	q3After, err := mgr.GetQuestion(ctx, reg.ID, q3.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q3After.TargetSHA != job.NewHeadSHA {
+		t.Fatalf("expected descendant q3 remapped to %s, got %s", job.NewHeadSHA, q3After.TargetSHA)
+	}
+	commentsAfter, err := revMgr.ListComments(ctx, reg.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundCmt3 review.LineComment
+	for _, c := range commentsAfter {
+		if c.ID == cmt3.ID {
+			foundCmt3 = c
+		}
+	}
+	if foundCmt3.CommitSHA != job.NewHeadSHA {
+		t.Fatalf("expected descendant comment remapped to %s, got %s", job.NewHeadSHA, foundCmt3.CommitSHA)
+	}
+
+	// Reverting the edit must remap descendant q3 and cmt3 back to original c3SHA!
+	if _, err := mgr.RevertJob(ctx, reg.ID, job.ID); err != nil {
+		t.Fatalf("RevertJob: %v", err)
+	}
+	q3Reverted, err := mgr.GetQuestion(ctx, reg.ID, q3.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q3Reverted.TargetSHA != c3SHA {
+		t.Fatalf("expected descendant q3 restored to %s after revert, got %s", c3SHA, q3Reverted.TargetSHA)
+	}
+	commentsReverted, err := revMgr.ListComments(ctx, reg.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range commentsReverted {
+		if c.ID == cmt3.ID && c.CommitSHA != c3SHA {
+			t.Fatalf("expected descendant comment restored to %s after revert, got %s", c3SHA, c.CommitSHA)
+		}
+	}
+}
+
+func TestStartFixFromQuestionRejectsWhileQuestionRunning(t *testing.T) {
+	ctx := context.Background()
+	repoDir, baseSHA, c1SHA, _, _ := initTestRepo(t)
+	stateDir := t.TempDir()
+
+	revMgr, err := review.NewManager(stateDir, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := revMgr.Register(ctx, repoDir, "feat/work", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	startedRun := make(chan struct{})
+	releaseRun := make(chan struct{})
+	mgr, err := NewManager(Config{
+		StateDir: stateDir,
+		Reviews:  revMgr,
+		Runner: funcRunner{fn: func(ctx context.Context, req RunRequest) (RunResult, error) {
+			close(startedRun)
+			<-releaseRun
+			return RunResult{Response: "Done."}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	q, err := mgr.StartQuestion(ctx, reg.ID, StartQuestionRequest{
+		CommitSHA: c1SHA,
+		Question:  "Still thinking...",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-startedRun
+
+	if _, err := mgr.StartFixFromQuestion(ctx, reg.ID, q.ID, FixFromQuestionRequest{
+		Instruction: "Try to fix while running",
+	}); !errors.Is(err, ErrQuestionRunning) {
+		t.Fatalf("expected ErrQuestionRunning, got %v", err)
+	}
+
+	close(releaseRun)
+	_ = waitForQuestionTerminal(t, mgr, reg.ID, q.ID)
+}

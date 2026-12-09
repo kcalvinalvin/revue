@@ -437,3 +437,145 @@ func TestAgentQuestionHTTPLifecycle(t *testing.T) {
 	}
 }
 
+func TestQuestionToFixHTTPEndpoint(t *testing.T) {
+	repoDir := t.TempDir()
+	runGitTest(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return 0 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoDir, "add", "calc.go")
+	runGitTest(t, repoDir, "commit", "-m", "init")
+	baseSHA := runGitTest(t, repoDir, "rev-parse", "HEAD")
+
+	runGitTest(t, repoDir, "checkout", "-b", "feat/ask-fix")
+	if err := os.WriteFile(filepath.Join(repoDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a - b }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoDir, "add", "calc.go")
+	runGitTest(t, repoDir, "commit", "-m", "calc: accidental subtraction")
+	headSHA := runGitTest(t, repoDir, "rev-parse", "HEAD")
+
+	stateDir := t.TempDir()
+	revMgr, err := review.NewManager(stateDir, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := revMgr.Register(context.Background(), repoDir, "feat/ask-fix", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var lastFixPrompt string
+	editMgr, err := agentedit.NewManager(agentedit.Config{
+		StateDir:       stateDir,
+		Reviews:        revMgr,
+		DefaultBackend: "agy",
+		Runner: apiMockRunner{fn: func(ctx context.Context, req agentedit.RunRequest) (agentedit.RunResult, error) {
+			if req.ReadOnly {
+				return agentedit.RunResult{Response: "Add subtracts b instead of adding b."}, nil
+			}
+			lastFixPrompt = req.Prompt
+			if err := os.WriteFile(filepath.Join(req.Workdir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n"), 0644); err != nil {
+				return agentedit.RunResult{}, err
+			}
+			return agentedit.RunResult{Summary: "Restored addition in Add()."}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Config{
+		Reviews:    revMgr,
+		AgentEdits: editMgr,
+	})
+
+	// 1. Ask a whole-commit read-only question.
+	askBody, _ := json.Marshal(agentedit.StartQuestionRequest{
+		CommitSHA: headSHA,
+		Question:  "Is Add() broken in this commit?",
+	})
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/reviews/"+reg.ID+"/questions", bytes.NewReader(askBody)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST question: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var q agentedit.Question
+	if err := json.Unmarshal(rec.Body.Bytes(), &q); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		r := httptest.NewRecorder()
+		srv.ServeHTTP(r, httptest.NewRequest("GET", "/v1/reviews/"+reg.ID+"/questions/"+q.ID, nil))
+		if err := json.Unmarshal(r.Body.Bytes(), &q); err != nil {
+			t.Fatal(err)
+		}
+		if q.Status != "running" && q.Status != "queued" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if q.Status != "succeeded" {
+		t.Fatalf("expected succeeded question, got %+v", q)
+	}
+
+	// 2. Redirect question to write-and-fix via POST /v1/reviews/{id}/questions/{questionId}/fix.
+	fixBody, _ := json.Marshal(agentedit.FixFromQuestionRequest{
+		ExpectedHeadSHA: headSHA,
+		Instruction:     "Fix Add() to return a + b",
+	})
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/reviews/"+reg.ID+"/questions/"+q.ID+"/fix", bytes.NewReader(fixBody)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST question fix: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var job agentedit.Job
+	if err := json.Unmarshal(rec.Body.Bytes(), &job); err != nil {
+		t.Fatal(err)
+	}
+	if job.SourceQuestionID != q.ID {
+		t.Fatalf("expected sourceQuestionId=%q, got %q", q.ID, job.SourceQuestionID)
+	}
+
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		r := httptest.NewRecorder()
+		srv.ServeHTTP(r, httptest.NewRequest("GET", "/v1/reviews/"+reg.ID+"/edits/"+job.ID, nil))
+		if err := json.Unmarshal(r.Body.Bytes(), &job); err != nil {
+			t.Fatal(err)
+		}
+		if job.Status != "running" && job.Status != "queued" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if job.Status != "succeeded" || !job.Revertible {
+		t.Fatalf("expected succeeded revertible fix job, got %+v", job)
+	}
+	if !strings.Contains(lastFixPrompt, "Add subtracts b instead of adding b.") {
+		t.Fatalf("expected Q&A answer in fix prompt, got:\n%s", lastFixPrompt)
+	}
+
+	// 3. Question now lists editJobIds and points to the amended commit SHA.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/reviews/"+reg.ID+"/questions/"+q.ID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET question: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &q); err != nil {
+		t.Fatal(err)
+	}
+	if len(q.EditJobIDs) != 1 || q.EditJobIDs[0] != job.ID || q.TargetSHA != job.NewCommitSHA {
+		t.Fatalf("expected question linked and remapped, got %+v", q)
+	}
+
+	// 4. Unknown question ID returns 404.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/reviews/"+reg.ID+"/questions/ask_missing/fix", bytes.NewReader(fixBody)))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown question, got %d", rec.Code)
+	}
+}
+

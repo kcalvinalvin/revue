@@ -232,7 +232,8 @@ final class RevueAPIClient: Sendable {
         expectedHeadSha: String,
         backend: String?,
         anchor: LineCommentAnchor,
-        instruction: String
+        instruction: String,
+        sourceQuestionId: String? = nil
     ) async throws -> AgentEditJob {
         var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/edits"), timeoutInterval: 20)
         req.httpMethod = "POST"
@@ -241,6 +242,7 @@ final class RevueAPIClient: Sendable {
             let commitSha: String
             let expectedHeadSha: String
             let backend: String?
+            let sourceQuestionId: String?
             let filePath: String
             let line: Int
             let oldLine: Int?
@@ -254,8 +256,9 @@ final class RevueAPIClient: Sendable {
             commitSha: anchor.commitSha,
             expectedHeadSha: expectedHeadSha,
             backend: backend,
-            filePath: anchor.filePath,
-            line: anchor.line,
+            sourceQuestionId: sourceQuestionId,
+            filePath: anchor.isCommitLevel ? "" : anchor.filePath,
+            line: anchor.isCommitLevel ? 0 : anchor.line,
             oldLine: anchor.oldLine,
             newLine: anchor.newLine,
             side: anchor.side,
@@ -399,6 +402,32 @@ final class RevueAPIClient: Sendable {
         }
         req.httpBody = try JSONEncoder().encode(FollowUpBody(backend: backend, question: question))
         return try await decode(AgentQuestion.self, from: req)
+    }
+
+    func fixFromQuestion(
+        reviewId: String,
+        questionId: String,
+        commitSha: String? = nil,
+        expectedHeadSha: String,
+        backend: String?,
+        instruction: String
+    ) async throws -> AgentEditJob {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)/fix"), timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct FixFromQuestionBody: Encodable {
+            let commitSha: String?
+            let expectedHeadSha: String
+            let backend: String?
+            let instruction: String
+        }
+        req.httpBody = try JSONEncoder().encode(FixFromQuestionBody(
+            commitSha: commitSha,
+            expectedHeadSha: expectedHeadSha,
+            backend: backend,
+            instruction: instruction
+        ))
+        return try await decode(AgentEditJob.self, from: req)
     }
 
     func cancelQuestion(reviewId: String, questionId: String) async throws -> AgentQuestion {

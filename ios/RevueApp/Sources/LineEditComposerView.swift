@@ -125,7 +125,11 @@ struct LineEditComposerView: View {
             .safeAreaInset(edge: .bottom) {
                 actionBar
             }
-            .navigationTitle(anchor.isCommitMessage ? "Edit Commit Message" : "Edit Line in Commit")
+            .navigationTitle(
+                anchor.isCommitMessage
+                    ? "Edit Commit Message"
+                    : (anchor.isCommitLevel ? "Edit Commit with AI" : "Edit Line in Commit")
+            )
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -160,6 +164,14 @@ struct LineEditComposerView: View {
                         .background(Color.purple.opacity(0.22))
                         .foregroundStyle(.purple)
                         .clipShape(RoundedRectangle(cornerRadius: 4))
+                } else if anchor.isCommitLevel {
+                    Text("WHOLE COMMIT")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.teal.opacity(0.22))
+                        .foregroundStyle(.teal)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
                 } else if anchor.side == "old" {
                     Text("DELETED LINE")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -189,7 +201,7 @@ struct LineEditComposerView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(2)
 
-            if !anchor.commitSubject.isEmpty && !(anchor.isCommitMessage && anchor.line <= 1) {
+            if !anchor.commitSubject.isEmpty && !anchor.isCommitLevel && !(anchor.isCommitMessage && anchor.line <= 1) {
                 Text(anchor.commitSubject)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -356,7 +368,9 @@ struct LineEditComposerView: View {
                 if instructionText.isEmpty {
                     Text(anchor.isCommitMessage
                          ? "Tap Dictate above or type how the agent should update this commit message..."
-                         : "Tap Dictate above or type what the agent should change on \(anchor.filePath):\(anchor.line)...")
+                         : (anchor.isCommitLevel
+                            ? "Tap Dictate above or describe what the agent should fix in commit \(anchor.commitShortSha)..."
+                            : "Tap Dictate above or type what the agent should change on \(anchor.filePath):\(anchor.line)..."))
                         .font(.system(.body))
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 12)
@@ -410,7 +424,9 @@ struct LineEditComposerView: View {
 
     private var existingCommentsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(anchor.isCommitMessage ? "Existing Notes on Commit Message Line \(anchor.line)" : "Existing Notes on Line \(anchor.line)")
+            Text(anchor.isCommitMessage
+                 ? "Existing Notes on Commit Message Line \(anchor.line)"
+                 : (anchor.isCommitLevel ? "Existing Commit Notes" : "Existing Notes on Line \(anchor.line)"))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
             ForEach(existingLineComments) { c in

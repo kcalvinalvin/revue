@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -107,11 +108,12 @@ func NewServer(cfg Config) *Server {
 	s.mux.HandleFunc("POST /v1/reviews/{id}/edits/{jobId}/cancel", s.handleCancelEdit)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/edits/{jobId}/revert", s.handleRevertEdit)
 
-	// Read-only AI question & follow-up endpoints (never mutate git or files)
+	// Read-only AI question & follow-up endpoints (never mutate git or files), plus escalation to write-and-fix edit
 	s.mux.HandleFunc("GET /v1/reviews/{id}/questions", s.handleListQuestions)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/questions", s.handleStartQuestion)
 	s.mux.HandleFunc("GET /v1/reviews/{id}/questions/{questionId}", s.handleGetQuestion)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/followup", s.handleFollowUpQuestion)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/fix", s.handleFixFromQuestion)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/cancel", s.handleCancelQuestion)
 	s.mux.HandleFunc("DELETE /v1/reviews/{id}/questions/{questionId}", s.handleDeleteQuestion)
 
@@ -694,6 +696,26 @@ func (s *Server) handleFollowUpQuestion(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusAccepted, q)
+}
+
+func (s *Server) handleFixFromQuestion(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	questionID := r.PathValue("questionId")
+	var req agentedit.FixFromQuestionRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	job, err := s.cfg.AgentEdits.StartFixFromQuestion(r.Context(), id, questionID, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
 }
 
 func (s *Server) handleCancelQuestion(w http.ResponseWriter, r *http.Request) {

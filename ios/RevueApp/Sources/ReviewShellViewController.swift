@@ -70,6 +70,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private var defaultAgentBackend: String = "agy"
     private var reviewComments: [LineComment] = []
     private var recentEditJobs: [AgentEditJob] = []
+    private var handledTerminalEditJobStates: [String: String] = [:]
     private var bannerJob: AgentEditJob?
     private var bannerDismissedJobID: String?
     private var editPollTask: Task<Void, Never>?
@@ -378,10 +379,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
            !newHead.isEmpty,
            newHead != prevHeadSha {
             let focusComment = latestSucceeded.comments.first
+            let isWholeCommit = focusComment?.isCommitLevel == true
             await reloadReviewAfterBranchMutation(
                 targetCommitSha: latestSucceeded.newCommitSha,
-                focusFilePath: focusComment?.filePath,
-                focusLine: focusComment?.line,
+                focusFilePath: isWholeCommit ? nil : focusComment?.filePath,
+                focusLine: isWholeCommit ? nil : focusComment?.line,
                 focusIsCommitMessage: focusComment?.isCommitMessage ?? (latestSucceeded.backend == "direct")
             )
         }
@@ -5123,12 +5125,15 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     private func anchorForQuestion(_ q: AgentQuestion) -> LineCommentAnchor? {
-        if q.isCommitLevel {
-            return commitAnchorForCurrentView()
-        }
         let resolvedMeta: CommitWithState? = liveDetail?.commits.first(where: { c in
             c.sha == q.targetSha || (q.commitKey?.isEmpty == false && c.commitKey == q.commitKey)
         })
+        if q.isCommitLevel {
+            if let resolvedMeta {
+                return LineCommentAnchor.forCommit(resolvedMeta.asCommit, in: displayMap)
+            }
+            return commitAnchorForCurrentView()
+        }
         let effectiveSha = resolvedMeta?.sha ?? q.targetSha
         let effectiveShort = resolvedMeta?.shortSha ?? q.targetShortSha
         let effectiveSubject = resolvedMeta?.subject ?? q.targetSubject
@@ -5196,6 +5201,30 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         presentQuestionSheet(anchor: anchor, initialQuestion: openInitial, existingQuestions: commitQs)
     }
 
+    private func editableBranchCommits() -> (shas: Set<String>, keys: Set<String>)? {
+        guard liveReviewID != nil else { return nil }
+        if let detail = liveDetail {
+            guard !detail.branch.isEmpty && detail.branch != "HEAD" else { return nil }
+            let shas = Set(detail.commits.map(\.sha))
+            let keys = Set(detail.commits.compactMap { $0.commitKey.isEmpty ? nil : $0.commitKey })
+            return (shas: shas, keys: keys)
+        }
+        guard canEditCurrentView() else { return nil }
+        let sha = activeCommitSHA()
+        return sha.isEmpty ? nil : (shas: Set([sha]), keys: [])
+    }
+
+    private func canEditCommitOnBranch(sha: String, commitKey: String?) -> Bool {
+        guard let branch = editableBranchCommits() else { return false }
+        return QuestionThreadTimeline.isQuestionCommitEditable(
+            targetSha: sha,
+            commitKey: commitKey,
+            branchCommitSHAs: branch.shas,
+            branchCommitKeys: branch.keys,
+            linkedJobs: recentEditJobs
+        )
+    }
+
     private func presentQuestionSheet(
         anchor: LineCommentAnchor?,
         initialQuestion: AgentQuestion?,
@@ -5203,14 +5232,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     ) {
         guard let reviewID = liveReviewID else { return }
         let initialBackend = preferences.preferredAgentBackend ?? defaultAgentBackend
-        let anchorCommitOnBranch: Bool = {
-            guard let anchor, !anchor.isCommitLevel, !anchor.commitSha.isEmpty else { return false }
-            if let detail = liveDetail {
-                return detail.commits.contains(where: { $0.sha == anchor.commitSha })
-            }
-            return canEditCurrentView()
+        let allowSwitchToFix: Bool = {
+            guard let anchor, !anchor.commitSha.isEmpty else { return false }
+            return canEditCommitOnBranch(sha: anchor.commitSha, commitKey: nil)
         }()
-        let allowSwitchToFix = anchorCommitOnBranch
         let switchToFixHandler: (@MainActor (LineCommentAnchor) -> Void)?
         if allowSwitchToFix {
             switchToFixHandler = { [weak self] fixAnchor in
@@ -5235,14 +5260,49 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             anchor: anchor,
             initialQuestion: initialQuestion,
             existingQuestions: existingQuestions,
+            initialEditJobs: recentEditJobs,
             api: api,
             availableBackends: availableBackends,
             initialBackend: initialBackend,
+            getExpectedHeadSha: { [weak self] in
+                self?.liveDetail?.headSha ?? self?.fixture?.headSha ?? ""
+            },
+            getEditableBranchCommits: { [weak self] in
+                self?.editableBranchCommits()
+            },
+            getRunningEditJob: { [weak self] in
+                guard let self else { return nil }
+                if let running = self.recentEditJobs.first(where: \.isRunning) {
+                    return running
+                }
+                if let banner = self.bannerJob, banner.isRunning {
+                    return banner
+                }
+                return nil
+            },
             onQuestionUpdated: { [weak self] updated in
                 self?.handleQuestionUpdated(updated)
             },
             onQuestionDeleted: { [weak self] deletedID in
                 self?.handleQuestionDeleted(questionId: deletedID)
+            },
+            onEditJobStarted: { [weak self] job in
+                self?.acceptStartedEditJob(job)
+            },
+            onEditJobMutated: { [weak self] job in
+                self?.handleJobMutation(job)
+            },
+            onCommentQueued: { [weak self] created in
+                guard let self else { return }
+                self.reviewComments.append(created)
+                self.refreshAllUI()
+            },
+            onOpenInterdiff: { [weak self] oldHeadSha in
+                guard let self else { return }
+                self.compareTask?.cancel()
+                self.compareTask = Task { [weak self] in
+                    await self?.activateComparison(against: oldHeadSha, directOnly: false, silentFallback: false)
+                }
             },
             onSwitchToFix: switchToFixHandler,
             onActiveQuestionChanged: { [weak self] activeID in
@@ -5570,6 +5630,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private func handleEditJobFinished(_ job: AgentEditJob) async {
         guard let reviewID = liveReviewID else { return }
+        if handledTerminalEditJobStates[job.id] == job.status {
+            return
+        }
+        handledTerminalEditJobStates[job.id] = job.status
+
         if let comments = try? await api.listComments(reviewId: reviewID) {
             reviewComments = comments
         }
@@ -5579,13 +5644,21 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 bannerJob = refreshed
             }
         }
+        if let questions = try? await api.listQuestions(reviewId: reviewID) {
+            reviewQuestions = questions
+            if let bannerQ = bannerQuestion,
+               let refreshedQ = questions.first(where: { $0.id == bannerQ.id }) {
+                bannerQuestion = refreshedQ
+            }
+        }
 
         if job.status == "succeeded" {
             let focusComment = job.comments.first
+            let isWholeCommit = focusComment?.isCommitLevel == true
             await reloadReviewAfterBranchMutation(
                 targetCommitSha: job.newCommitSha,
-                focusFilePath: focusComment?.filePath,
-                focusLine: focusComment?.line,
+                focusFilePath: isWholeCommit ? nil : focusComment?.filePath,
+                focusLine: isWholeCommit ? nil : focusComment?.line,
                 focusIsCommitMessage: focusComment?.isCommitMessage ?? (job.backend == "direct")
             )
         } else {
@@ -5597,24 +5670,48 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         upsertJob(job)
         bannerJob = job
         if job.status == "reverted" {
+            guard handledTerminalEditJobStates[job.id] != "reverted" else {
+                refreshAllUI()
+                return
+            }
+            handledTerminalEditJobStates[job.id] = "reverted"
             bannerDismissedJobID = nil
             Task { [weak self] in
                 guard let self else { return }
                 let focusComment = job.comments.first
+                let isWholeCommit = focusComment?.isCommitLevel == true
                 await self.reloadReviewAfterBranchMutation(
                     targetCommitSha: job.targetSha,
-                    focusFilePath: focusComment?.filePath,
-                    focusLine: focusComment?.line,
+                    focusFilePath: isWholeCommit ? nil : focusComment?.filePath,
+                    focusLine: isWholeCommit ? nil : focusComment?.line,
                     focusIsCommitMessage: focusComment?.isCommitMessage ?? (job.backend == "direct")
                 )
-                if let reviewID = self.liveReviewID,
-                   let comments = try? await self.api.listComments(reviewId: reviewID) {
-                    self.reviewComments = comments
+                if let reviewID = self.liveReviewID {
+                    if let comments = try? await self.api.listComments(reviewId: reviewID) {
+                        self.reviewComments = comments
+                    }
+                    if let jobs = try? await self.api.listEditJobs(reviewId: reviewID) {
+                        self.recentEditJobs = jobs
+                        if let refreshed = jobs.first(where: { $0.id == job.id }) {
+                            self.bannerJob = refreshed
+                        }
+                    }
+                    if let questions = try? await self.api.listQuestions(reviewId: reviewID) {
+                        self.reviewQuestions = questions
+                        if let bannerQ = self.bannerQuestion,
+                           let refreshedQ = questions.first(where: { $0.id == bannerQ.id }) {
+                            self.bannerQuestion = refreshedQ
+                        }
+                    }
                     self.refreshAllUI()
                 }
             }
+        } else if !job.isRunning {
+            Task { [weak self] in
+                await self?.handleEditJobFinished(job)
+            }
         } else {
-            refreshAllUI()
+            updateAgentBanner()
         }
     }
 

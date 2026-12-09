@@ -3228,6 +3228,227 @@ final class RevueCoreTests: XCTestCase {
         ))
     }
 
+    func testQuestionToFixTimelineWholeCommitCommentsAndChainedHeadResolution() throws {
+        // 1. Decode AgentQuestion.editJobIds and AgentEditJob.sourceQuestionId (plus defensive null/missing).
+        let qJSON = """
+        {
+          "id": "ask_99",
+          "reviewId": "rev_1",
+          "backend": "agy",
+          "targetSha": "sha_new",
+          "targetShortSha": "sha_new",
+          "side": "commit",
+          "question": "Any bug here?",
+          "answer": "Yes, return 42.",
+          "turns": [
+            {
+              "id": "turn_1",
+              "question": "Any bug here?",
+              "answer": "Yes, return 42.",
+              "backend": "agy",
+              "status": "succeeded",
+              "createdAt": "2026-12-09T07:00:00Z"
+            },
+            {
+              "id": "turn_2",
+              "question": "Did the fix handle edge cases?",
+              "answer": "Looks clean now.",
+              "backend": "agy",
+              "status": "succeeded",
+              "createdAt": "2026-12-09T07:05:00Z"
+            }
+          ],
+          "editJobIds": ["edit_1"],
+          "status": "succeeded",
+          "createdAt": "2026-12-09T07:00:00Z",
+          "updatedAt": "2026-12-09T07:05:00Z"
+        }
+        """
+        let q = try JSONDecoder().decode(AgentQuestion.self, from: Data(qJSON.utf8))
+        XCTAssertEqual(q.editJobIds, ["edit_1"])
+        XCTAssertTrue(q.hasCompletedAnswer)
+        XCTAssertEqual(q.completedAnswerCount, 2)
+
+        let jobJSON = """
+        {
+          "id": "edit_1",
+          "reviewId": "rev_1",
+          "backend": "agy",
+          "targetSha": "sha_old",
+          "targetShortSha": "sha_old",
+          "oldHeadSha": "head_1",
+          "newCommitSha": "sha_new",
+          "newShortSha": "sha_new",
+          "newHeadSha": "head_2",
+          "sourceQuestionId": "ask_99",
+          "comments": [
+            {
+              "id": "cmt_1",
+              "reviewId": "rev_1",
+              "commitSha": "sha_old",
+              "commitKey": "key_1",
+              "filePath": "",
+              "line": 0,
+              "side": "commit",
+              "body": "Fix return value to 42",
+              "status": "applied",
+              "createdAt": "2026-12-09T07:02:00Z",
+              "updatedAt": "2026-12-09T07:02:00Z"
+            }
+          ],
+          "status": "succeeded",
+          "summary": "Updated Alpha to return 42.",
+          "revertible": true,
+          "createdAt": "2026-12-09T07:02:00Z",
+          "updatedAt": "2026-12-09T07:03:00Z"
+        }
+        """
+        let job1 = try JSONDecoder().decode(AgentEditJob.self, from: Data(jobJSON.utf8))
+        XCTAssertEqual(job1.sourceQuestionId, "ask_99")
+        XCTAssertEqual(job1.comments.count, 1)
+        XCTAssertTrue(job1.comments[0].isCommitLevel)
+        XCTAssertEqual(job1.comments[0].displayLocation, "Whole Commit")
+
+        // 2. Whole-commit comments match commit-level anchors and never emit bogus gutter row markers.
+        let commit = Commit(
+            sha: "sha_old",
+            shortSha: "sha_old",
+            subject: "demo",
+            body: "",
+            author: "alice",
+            authoredAt: "2026-12-09",
+            files: [
+                DiffFile(
+                    path: "alpha.go",
+                    oldPath: nil,
+                    change: "modified",
+                    language: "go",
+                    notes: nil,
+                    added: 1,
+                    deleted: 0,
+                    hunks: [
+                        DiffHunk(oldStart: 1, oldCount: 0, newStart: 1, newCount: 1, section: nil, lines: [
+                            DiffLine(kind: "add", oldNo: nil, newNo: 1, text: "func Alpha() int { return 10 }", spans: nil)
+                        ])
+                    ]
+                )
+            ]
+        )
+        let metrics = GridMetrics(codeWidthPt: 600, fontSizePt: 14, tabWidth: 4)
+        let map = DisplayMap.build(commit: commit, metrics: metrics)
+        let commitAnchor = LineCommentAnchor.forCommit(commit, in: map)
+        let openWholeCommitComment = LineComment(
+            id: "cmt_open",
+            reviewId: "rev_1",
+            commitSha: "sha_old",
+            commitKey: "key_1",
+            filePath: "",
+            line: 0,
+            side: LineComment.commitSide,
+            body: "Whole commit note",
+            status: "open",
+            createdAt: "2026-12-09T07:00:00Z",
+            updatedAt: "2026-12-09T07:00:00Z"
+        )
+        XCTAssertTrue(openWholeCommitComment.matches(anchor: commitAnchor))
+        XCTAssertTrue(map.commentedRowIndices(for: [openWholeCommitComment], in: commit).isEmpty)
+
+        // 3. Interleaved timeline merges Q1 -> Fix 1 -> Q2 -> Fix 2 chronologically and excludes unrelated jobs.
+        let job2 = AgentEditJob(
+            id: "edit_2",
+            reviewId: "rev_1",
+            repoPath: "/repo",
+            branch: "feat",
+            backend: "claude",
+            targetSha: "sha_new",
+            targetShortSha: "sha_new",
+            targetSubject: "demo",
+            oldHeadSha: "head_2",
+            newCommitSha: "sha_new2",
+            newShortSha: "sha_new2",
+            newHeadSha: "head_3",
+            sourceQuestionId: "ask_99",
+            status: "succeeded",
+            createdAt: "2026-12-09T07:06:00Z",
+            updatedAt: "2026-12-09T07:07:00Z"
+        )
+        let unrelatedJob = AgentEditJob(
+            id: "edit_other",
+            reviewId: "rev_1",
+            repoPath: "/repo",
+            branch: "feat",
+            backend: "agy",
+            targetSha: "sha_old",
+            targetShortSha: "sha_old",
+            targetSubject: "demo",
+            oldHeadSha: "head_1",
+            sourceQuestionId: "ask_other",
+            status: "succeeded",
+            createdAt: "2026-12-09T07:01:00Z",
+            updatedAt: "2026-12-09T07:01:00Z"
+        )
+
+        let timeline = QuestionThreadTimeline.build(question: q, allJobs: [job2, unrelatedJob, job1, job1])
+        XCTAssertEqual(timeline.map(\.id), ["turn:turn_1", "edit:edit_1", "turn:turn_2", "edit:edit_2"])
+
+        // 4. Chained expected head resolution tracks head_1 -> head_2 -> head_3 seamlessly.
+        XCTAssertEqual(
+            QuestionThreadTimeline.effectiveExpectedHeadSha(currentHeadSha: "head_1", linkedJobs: [job2, job1]),
+            "head_3"
+        )
+        XCTAssertEqual(
+            QuestionThreadTimeline.effectiveExpectedHeadSha(currentHeadSha: "head_3", linkedJobs: [job2, job1]),
+            "head_3"
+        )
+
+        // 5. Commit editability tracks rewrite chains (succeeded and reverted) before liveDetail reloads.
+        XCTAssertTrue(
+            QuestionThreadTimeline.isQuestionCommitEditable(
+                targetSha: "sha_new2",
+                commitKey: "key_new2",
+                branchCommitSHAs: Set(["sha_old"]),
+                branchCommitKeys: Set(["key_old"]),
+                linkedJobs: [job1, job2]
+            )
+        )
+        let revertedJob2 = AgentEditJob(
+            id: "edit_2",
+            reviewId: "rev_1",
+            repoPath: "/repo",
+            branch: "feat",
+            backend: "claude",
+            targetSha: "sha_new",
+            targetShortSha: "sha_new",
+            targetSubject: "demo",
+            oldHeadSha: "head_2",
+            newCommitSha: "sha_new2",
+            newShortSha: "sha_new2",
+            newHeadSha: "head_3",
+            sourceQuestionId: "ask_99",
+            status: "reverted",
+            createdAt: "2026-12-09T07:06:00Z",
+            updatedAt: "2026-12-09T07:08:00Z"
+        )
+        XCTAssertTrue(
+            QuestionThreadTimeline.isQuestionCommitEditable(
+                targetSha: "sha_new",
+                commitKey: nil,
+                branchCommitSHAs: Set(["sha_new2"]),
+                branchCommitKeys: [],
+                linkedJobs: [revertedJob2]
+            )
+        )
+        XCTAssertFalse(
+            QuestionThreadTimeline.isQuestionCommitEditable(
+                targetSha: "sha_foreign",
+                commitKey: nil,
+                branchCommitSHAs: Set(["sha_old"]),
+                branchCommitKeys: Set(["key_old"]),
+                linkedJobs: [job1, job2]
+            )
+        )
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -3263,5 +3484,6 @@ final class RevueCoreTests: XCTestCase {
         ("testRangeDiffPairAndFileSectionNavigation", testRangeDiffPairAndFileSectionNavigation),
         ("testSideAwareLineMarkersAndAnchorMatchingAvoidOldNewCollisions", testSideAwareLineMarkersAndAnchorMatchingAvoidOldNewCollisions),
         ("testSessionContinuityAndReviewSummaryRunningAgentCounts", testSessionContinuityAndReviewSummaryRunningAgentCounts),
+        ("testQuestionToFixTimelineWholeCommitCommentsAndChainedHeadResolution", testQuestionToFixTimelineWholeCommitCommentsAndChainedHeadResolution),
     ]
 }

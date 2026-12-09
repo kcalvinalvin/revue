@@ -69,6 +69,7 @@ type Question struct {
 	Question       string         `json:"question"`
 	Answer         string         `json:"answer,omitempty"`
 	Turns          []QuestionTurn `json:"turns"`
+	EditJobIDs     []string       `json:"editJobIds,omitempty"`
 	Status         string         `json:"status"` // running, succeeded, failed, cancelled
 	Stage          string         `json:"stage,omitempty"`
 	Progress       []string       `json:"progress,omitempty"`
@@ -108,6 +109,16 @@ type FollowUpQuestionRequest struct {
 	Backend  string `json:"backend,omitempty"`
 	Model    string `json:"model,omitempty"`
 	Question string `json:"question"`
+}
+
+// FixFromQuestionRequest redirects an existing read-only Q&A thread into a write-and-fix
+// agent commit edit, carrying the thread's Q&A context into the edit prompt.
+type FixFromQuestionRequest struct {
+	CommitSHA       string `json:"commitSha,omitempty"`
+	ExpectedHeadSHA string `json:"expectedHeadSha,omitempty"`
+	Backend         string `json:"backend,omitempty"`
+	Model           string `json:"model,omitempty"`
+	Instruction     string `json:"instruction,omitempty"`
 }
 
 // StartQuestion persists a read-only Question and asynchronously invokes the selected agent in an isolated worktree.
@@ -351,6 +362,92 @@ func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, 
 	go m.executeQuestionTurn(runCtx, cancel, reg, meta, questionID, turnID, false)
 
 	return updated, nil
+}
+
+// StartFixFromQuestion escalates an existing read-only Q&A thread into a write-and-fix
+// agent edit job, carrying the completed Q&A diagnosis and anchor into the edit prompt.
+func (m *Manager) StartFixFromQuestion(ctx context.Context, reviewID, questionID string, req FixFromQuestionRequest) (Job, error) {
+	if m.isShuttingDown() {
+		return Job{}, ErrDetached
+	}
+	if strings.HasPrefix(strings.TrimSpace(req.CommitSHA), "-") {
+		return Job{}, fmt.Errorf("invalid target commit %q", strings.TrimSpace(req.CommitSHA))
+	}
+	m.mu.Lock()
+	qRunning := m.activeQuestions[questionID]
+	m.mu.Unlock()
+	if qRunning {
+		return Job{}, ErrQuestionRunning
+	}
+
+	q, err := m.GetQuestion(ctx, reviewID, questionID)
+	if err != nil {
+		return Job{}, err
+	}
+	if q.Status == "running" {
+		return Job{}, ErrQuestionRunning
+	}
+
+	instr := strings.TrimSpace(req.Instruction)
+	if instr == "" {
+		if hasCompletedQuestionTurn(q) {
+			instr = "Fix the issue identified in the Q&A discussion above."
+		} else {
+			return Job{}, fmt.Errorf("fix instruction is required")
+		}
+	}
+
+	fallbackBackend := q.Backend
+	if fallbackBackend == "" {
+		fallbackBackend = m.defaultBackend
+	}
+	backend, err := NormalizeBackend(req.Backend, fallbackBackend)
+	if err != nil {
+		return Job{}, err
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" && backend == q.Backend {
+		model = q.Model
+	}
+	if model == "" && backend == m.defaultBackend {
+		model = m.defaultModel
+	}
+
+	commitSHA := strings.TrimSpace(req.CommitSHA)
+	if commitSHA == "" {
+		commitSHA = q.TargetSHA
+	}
+
+	editReq := StartEditRequest{
+		CommitSHA:        commitSHA,
+		ExpectedHeadSHA:  req.ExpectedHeadSHA,
+		Backend:          backend,
+		Model:            model,
+		SourceQuestionID: q.ID,
+		Instruction:      instr,
+	}
+	switch {
+	case q.IsCommitMessage():
+		editReq.FilePath = review.CommitMessageFilePath
+		editReq.Side = review.CommitMessageSide
+		editReq.Line = q.Line
+		editReq.LineText = q.LineText
+	case q.IsCommitLevel():
+		editReq.FilePath = ""
+		editReq.Side = review.CommitSide
+		editReq.Line = 0
+		editReq.LineText = q.LineText
+	default:
+		editReq.FilePath = q.FilePath
+		editReq.Side = q.Side
+		editReq.Line = q.Line
+		editReq.OldLine = q.OldLine
+		editReq.NewLine = q.NewLine
+		editReq.LineText = q.LineText
+		editReq.TokenText = q.TokenText
+	}
+
+	return m.StartEdit(ctx, reviewID, editReq)
 }
 
 // ListQuestions lists read-only AI questions for reviewID (newest updated first), optionally filtered to a commit.
@@ -649,7 +746,8 @@ func (m *Manager) executeQuestionTurn(
 		worktreeCreated = true
 
 		// 2. Build read-only prompt and invoke coding agent.
-		prompt := buildQuestionPrompt(ctx, repoKey, reg, meta, snap, turnID)
+		priorFixes := m.loadPriorFixesForQuestion(repoKey, reg.ID, snap)
+		prompt := buildQuestionPrompt(ctx, repoKey, reg, meta, snap, turnID, priorFixes)
 		runReq := RunRequest{
 			Backend:  turn.Backend,
 			Model:    turn.Model,
@@ -759,6 +857,7 @@ func buildQuestionPrompt(
 	meta commitMeta,
 	q Question,
 	activeTurnID string,
+	priorFixes []PriorFixSummary,
 ) string {
 	var b strings.Builder
 	b.WriteString("You are answering a code review question in Revue in STRICT READ-ONLY MODE.\n\n")
@@ -843,8 +942,36 @@ func buildQuestionPrompt(
 			fmt.Fprintf(&b, "Q%d: %s\n", i+1, truncateText(t.Question, 1000))
 			fmt.Fprintf(&b, "A%d: %s\n\n", i+1, truncateText(t.Answer, 2500))
 		}
+		if len(priorFixes) > 0 {
+			b.WriteString("Fix(es) already applied from this thread (the commit currently checked out reflects applied fixes):\n")
+			for i, f := range priorFixes {
+				shaRange := f.TargetShortSHA
+				if f.NewShortSHA != "" {
+					shaRange = f.TargetShortSHA + " -> " + f.NewShortSHA
+				}
+				fmt.Fprintf(&b, "- Fix %d (%s, %s): %s\n", i+1, shaRange, f.Status, truncateText(f.Instruction, 300))
+				if f.Summary != "" {
+					fmt.Fprintf(&b, "  Summary: %s\n", truncateText(f.Summary, 500))
+				}
+			}
+			b.WriteString("\n")
+		}
 		fmt.Fprintf(&b, "Follow-up question from reviewer:\n%s\n\n", currentQ)
 	} else {
+		if len(priorFixes) > 0 {
+			b.WriteString("Fix(es) already applied from this thread (the commit currently checked out reflects applied fixes):\n")
+			for i, f := range priorFixes {
+				shaRange := f.TargetShortSHA
+				if f.NewShortSHA != "" {
+					shaRange = f.TargetShortSHA + " -> " + f.NewShortSHA
+				}
+				fmt.Fprintf(&b, "- Fix %d (%s, %s): %s\n", i+1, shaRange, f.Status, truncateText(f.Instruction, 300))
+				if f.Summary != "" {
+					fmt.Fprintf(&b, "  Summary: %s\n", truncateText(f.Summary, 500))
+				}
+			}
+			b.WriteString("\n")
+		}
 		fmt.Fprintf(&b, "Reviewer question:\n%s\n\n", currentQ)
 	}
 
@@ -1234,4 +1361,251 @@ func newTurnID() string {
 	var raw [6]byte
 	_, _ = rand.Read(raw[:])
 	return "turn_" + hex.EncodeToString(raw[:])
+}
+
+func hasCompletedQuestionTurn(q Question) bool {
+	for _, t := range q.Turns {
+		if t.Status == "succeeded" && strings.TrimSpace(t.Answer) != "" {
+			return true
+		}
+	}
+	return strings.TrimSpace(q.Answer) != ""
+}
+
+func extractQuestionContextTurns(q Question) []QuestionContextTurn {
+	var all []QuestionContextTurn
+	for _, t := range q.Turns {
+		ans := strings.TrimSpace(t.Answer)
+		if t.Status == "succeeded" && ans != "" {
+			all = append(all, QuestionContextTurn{
+				Question: truncateText(strings.TrimSpace(t.Question), 1200),
+				Answer:   truncateText(ans, 3000),
+			})
+		}
+	}
+	if len(all) == 0 {
+		if ans := strings.TrimSpace(q.Answer); ans != "" {
+			all = append(all, QuestionContextTurn{
+				Question: truncateText(strings.TrimSpace(q.Question), 1200),
+				Answer:   truncateText(ans, 3000),
+			})
+		}
+	}
+	const maxContextTurns = 8
+	if len(all) > maxContextTurns {
+		all = all[len(all)-maxContextTurns:]
+	}
+	return all
+}
+
+func (m *Manager) loadPriorFixesForQuestion(repoKey, reviewID string, q Question) []PriorFixSummary {
+	m.mu.Lock()
+	jobs, _ := m.loadJobsLocked(repoKey)
+	m.mu.Unlock()
+
+	linked := make(map[string]bool, len(q.EditJobIDs))
+	for _, id := range q.EditJobIDs {
+		linked[id] = true
+	}
+
+	var matched []Job
+	for _, j := range jobs {
+		if j.ReviewID != reviewID {
+			continue
+		}
+		if j.SourceQuestionID != q.ID && !linked[j.ID] {
+			continue
+		}
+		if j.Status != "succeeded" {
+			continue
+		}
+		matched = append(matched, j)
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	sort.SliceStable(matched, func(i, j int) bool {
+		return matched[i].CreatedAt < matched[j].CreatedAt
+	})
+	if len(matched) > 5 {
+		matched = matched[len(matched)-5:]
+	}
+	out := make([]PriorFixSummary, 0, len(matched))
+	for _, j := range matched {
+		instr := ""
+		if len(j.Comments) > 0 {
+			instr = strings.TrimSpace(j.Comments[0].Body)
+		}
+		out = append(out, PriorFixSummary{
+			JobID:          j.ID,
+			TargetShortSHA: j.TargetShortSHA,
+			NewShortSHA:    j.NewShortSHA,
+			Instruction:    truncateText(instr, 400),
+			Summary:        truncateText(strings.TrimSpace(j.Summary), 600),
+			DiffStat:       truncateText(strings.TrimSpace(j.DiffStat), 300),
+			Status:         j.Status,
+		})
+	}
+	return out
+}
+
+func (m *Manager) linkEditJobToQuestion(repoKey, reviewID, questionID, jobID string) {
+	if questionID == "" || jobID == "" {
+		return
+	}
+	updated := m.updateQuestion(repoKey, questionID, func(q *Question) {
+		for _, existing := range q.EditJobIDs {
+			if existing == jobID {
+				return
+			}
+		}
+		q.EditJobIDs = append(q.EditJobIDs, jobID)
+	})
+	if updated.ID != "" {
+		m.emit("agent_question_updated", reviewID+":"+questionID)
+	}
+}
+
+// remapQuestionsForCommit updates read-only Q&A threads anchored to (oldSHA, oldKey)
+// to point at (newSHA, newKey) after an edit amend or revert without perturbing UpdatedAt ordering.
+// Updating TargetSHA on an in-flight question is safe because executeQuestionTurn already snapshots
+// the checkout SHA before starting and only updates turn/status/answer fields on completion.
+func (m *Manager) remapQuestionsForCommit(repoKey, reviewID, oldSHA, oldKey, newSHA, newKey, newSubject string) {
+	if oldSHA == "" || newSHA == "" || (oldSHA == newSHA && oldKey == newKey && newSubject == "") {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	list, err := m.loadQuestionsLocked(repoKey)
+	if err != nil || len(list) == 0 {
+		return
+	}
+	changed := false
+	for i := range list {
+		q := &list[i]
+		if q.ReviewID != reviewID {
+			continue
+		}
+		if q.TargetSHA != oldSHA && (oldKey == "" || q.CommitKey != oldKey) {
+			continue
+		}
+		q.TargetSHA = newSHA
+		q.TargetShortSHA = shortSHA(newSHA)
+		if newKey != "" {
+			q.CommitKey = newKey
+		}
+		if strings.TrimSpace(newSubject) != "" {
+			q.TargetSubject = strings.TrimSpace(newSubject)
+		}
+		changed = true
+	}
+	if changed {
+		_ = m.saveQuestionsLocked(repoKey, list)
+	}
+}
+
+// remapRebasedDescendants remaps open comments and Q&A threads anchored to commits in
+// (oldBaseSHA..oldTipSHA] onto their rebased equivalents in (newBaseSHA..newTipSHA].
+func (m *Manager) remapRebasedDescendants(ctx context.Context, repoKey, reviewID, oldBaseSHA, oldTipSHA, newBaseSHA, newTipSHA string) {
+	if oldBaseSHA == "" || oldTipSHA == "" || newBaseSHA == "" || newTipSHA == "" {
+		return
+	}
+	if oldBaseSHA == oldTipSHA || newBaseSHA == newTipSHA {
+		return
+	}
+	oldListRaw, err := gitRun(ctx, repoKey, nil, "rev-list", "--reverse", oldBaseSHA+".."+oldTipSHA)
+	if err != nil {
+		return
+	}
+	newListRaw, err := gitRun(ctx, repoKey, nil, "rev-list", "--reverse", newBaseSHA+".."+newTipSHA)
+	if err != nil {
+		return
+	}
+	oldSHAs := strings.Fields(oldListRaw)
+	newSHAs := strings.Fields(newListRaw)
+	if len(oldSHAs) == 0 || len(newSHAs) == 0 {
+		return
+	}
+
+	type shaPair struct {
+		oldSHA string
+		newSHA string
+	}
+	var pairs []shaPair
+	if len(oldSHAs) == len(newSHAs) {
+		pairs = make([]shaPair, 0, len(oldSHAs))
+		for i := range oldSHAs {
+			if oldSHAs[i] != newSHAs[i] {
+				pairs = append(pairs, shaPair{oldSHA: oldSHAs[i], newSHA: newSHAs[i]})
+			}
+		}
+	} else {
+		// Rebase dropped an empty descendant commit; pair remaining commits conservatively by unique CommitKey.
+		newByKey := make(map[string]string, len(newSHAs))
+		ambiguous := make(map[string]bool)
+		for _, sha := range newSHAs {
+			k, err := review.ComputeCommitKey(ctx, repoKey, sha)
+			if err != nil || k == "" {
+				continue
+			}
+			if _, exists := newByKey[k]; exists {
+				ambiguous[k] = true
+			} else {
+				newByKey[k] = sha
+			}
+		}
+		for _, oldSHA := range oldSHAs {
+			k, err := review.ComputeCommitKey(ctx, repoKey, oldSHA)
+			if err != nil || k == "" || ambiguous[k] {
+				continue
+			}
+			if newSHA, ok := newByKey[k]; ok && newSHA != oldSHA {
+				pairs = append(pairs, shaPair{oldSHA: oldSHA, newSHA: newSHA})
+			}
+		}
+	}
+
+	for _, p := range pairs {
+		newKey, _ := review.ComputeCommitKey(ctx, repoKey, p.newSHA)
+		_ = m.reviews.RemapOpenCommentsForCommit(ctx, reviewID, p.oldSHA, "", p.newSHA, newKey)
+		m.remapQuestionsForCommit(repoKey, reviewID, p.oldSHA, "", p.newSHA, newKey, "")
+	}
+}
+
+func resolveBranchCommitByKey(ctx context.Context, repoDir, baseRef, headSHA, wantKey string) string {
+	wantKey = strings.TrimSpace(wantKey)
+	if wantKey == "" || headSHA == "" {
+		return ""
+	}
+	revRange := headSHA
+	if strings.TrimSpace(baseRef) != "" {
+		if baseSHA, err := gitRun(ctx, repoDir, nil, "merge-base", baseRef, headSHA); err == nil {
+			baseSHA = strings.TrimSpace(baseSHA)
+			if baseSHA != "" && baseSHA != headSHA {
+				revRange = baseSHA + ".." + headSHA
+			}
+		}
+	}
+	out, err := gitRun(ctx, repoDir, nil, "rev-list", "--max-count=200", revRange)
+	if err != nil {
+		return ""
+	}
+	var matched string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		sha := strings.TrimSpace(line)
+		if sha == "" {
+			continue
+		}
+		key, err := review.ComputeCommitKey(ctx, repoDir, sha)
+		if err != nil || key != wantKey {
+			continue
+		}
+		if matched != "" && matched != sha {
+			// Ambiguous match — do not guess.
+			return ""
+		}
+		matched = sha
+	}
+	return matched
 }

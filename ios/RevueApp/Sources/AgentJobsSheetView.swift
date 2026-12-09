@@ -270,6 +270,27 @@ struct AgentJobsSheetView: View {
                     ProgressView()
                         .controlSize(.small)
                 } else {
+                    let linkedCount = q.editJobIds.count
+                    let hasRunningLinked = jobs.contains { job in
+                        job.isRunning && (job.sourceQuestionId == q.id || q.editJobIds.contains(job.id))
+                    }
+                    if hasRunningLinked {
+                        Text("FIXING")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.cyan.opacity(0.22))
+                            .foregroundStyle(.cyan)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    } else if linkedCount > 0 {
+                        Text("\(linkedCount) fix\(linkedCount == 1 ? "" : "es")")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.cyan.opacity(0.18))
+                            .foregroundStyle(.cyan)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
                     if q.turns.count > 1 {
                         Text("\(q.turns.count) turns")
                             .font(.system(size: 10, design: .monospaced))
@@ -282,7 +303,7 @@ struct AgentJobsSheetView: View {
                             .font(.caption)
                     }
                     .buttonStyle(.borderless)
-                    .disabled(busyActionID != nil)
+                    .disabled(busyActionID != nil || hasRunningLinked)
                 }
             }
 
@@ -363,6 +384,15 @@ struct AgentJobsSheetView: View {
                     .padding(.vertical, 2)
                     .background(Color.secondary.opacity(0.18))
                     .clipShape(RoundedRectangle(cornerRadius: 4))
+                if let srcQID = job.sourceQuestionId, !srcQID.isEmpty {
+                    Text("FROM Q&A")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.indigo.opacity(0.20))
+                        .foregroundStyle(.indigo)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
                 if let newShort = job.newShortSha, !newShort.isEmpty {
                     Text("\(job.targetShortSha) → \(newShort)")
                         .font(.system(.caption, design: .monospaced).weight(.semibold))
@@ -454,6 +484,20 @@ struct AgentJobsSheetView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(.cyan)
+                }
+
+                if let srcQID = job.sourceQuestionId,
+                   !srcQID.isEmpty,
+                   let linkedQuestion = questions.first(where: { $0.id == srcQID }),
+                   let onOpenQuestion {
+                    Button {
+                        onOpenQuestion(linkedQuestion)
+                    } label: {
+                        Label("Q&A", systemImage: "questionmark.bubble")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.indigo)
                 }
 
                 if job.revertible {

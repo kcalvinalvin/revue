@@ -20,6 +20,8 @@ const (
 	CommitMessageFilePath = "COMMIT_MSG"
 	// CommitMessageSide identifies a comment anchored to a commit message line rather than a source file.
 	CommitMessageSide = "commit_message"
+	// CommitSide identifies a comment or fix anchored to the commit as a whole rather than a single line.
+	CommitSide = "commit"
 )
 
 var (
@@ -27,7 +29,7 @@ var (
 	ErrCommentRunning  = errors.New("cannot delete a comment while an agent edit is running")
 )
 
-// LineComment is a reviewer note anchored to a file line or commit message line on a specific commit.
+// LineComment is a reviewer note anchored to a file line, commit message line, or whole commit.
 type LineComment struct {
 	ID        string `json:"id"`
 	ReviewID  string `json:"reviewId"`
@@ -37,7 +39,7 @@ type LineComment struct {
 	Line      int    `json:"line"`
 	OldLine   int    `json:"oldLine,omitempty"`
 	NewLine   int    `json:"newLine,omitempty"`
-	Side      string `json:"side"` // "new", "old", "context", "commit_message"
+	Side      string `json:"side"` // "new", "old", "context", "commit_message", "commit"
 	LineText  string `json:"lineText,omitempty"`
 	TokenText string `json:"tokenText,omitempty"`
 	Body      string `json:"body"`
@@ -50,6 +52,11 @@ type LineComment struct {
 // IsCommitMessage reports whether this comment targets the commit message instead of a file line.
 func (c LineComment) IsCommitMessage() bool {
 	return c.Side == CommitMessageSide
+}
+
+// IsCommitLevel reports whether this comment targets the commit as a whole.
+func (c LineComment) IsCommitLevel() bool {
+	return c.Side == CommitSide || (c.FilePath == "" && !c.IsCommitMessage())
 }
 
 // CreateCommentInput describes a new line comment to attach to a commit in a review.
@@ -85,6 +92,7 @@ func (m *Manager) CreateComment(ctx context.Context, reviewID string, in CreateC
 	}
 
 	isCommitMsg := isCommitMessageInput(in.FilePath, in.Side)
+	isCommitLevel := !isCommitMsg && isCommitLevelInput(in.FilePath, in.Side)
 	var cleanRel string
 	var side string
 	line := in.Line
@@ -98,6 +106,10 @@ func (m *Manager) CreateComment(ctx context.Context, reviewID string, in CreateC
 				line = 1
 			}
 		}
+	} else if isCommitLevel {
+		cleanRel = ""
+		side = CommitSide
+		line = 0
 	} else {
 		var err error
 		cleanRel, err = sanitizeRepoRelPath(in.FilePath)
@@ -373,6 +385,8 @@ func (m *Manager) FormatCommentsMarkdown(ctx context.Context, reviewID string) (
 		}
 		if c.IsCommitMessage() {
 			fmt.Fprintf(&b, "%d. `commit message` line %d (commit `%s`, status=%s)\n", i+1, c.Line, shortSHA, c.Status)
+		} else if c.IsCommitLevel() {
+			fmt.Fprintf(&b, "%d. `whole commit` (commit `%s`, status=%s)\n", i+1, shortSHA, c.Status)
 		} else {
 			fmt.Fprintf(&b, "%d. `%s:%d` (commit `%s`, side=%s, status=%s)\n", i+1, c.FilePath, c.Line, shortSHA, c.Side, c.Status)
 		}
@@ -437,6 +451,14 @@ func isCommitMessageInput(filePath, side string) bool {
 	switch strings.TrimSpace(filePath) {
 	case ".git/COMMIT_EDITMSG":
 		return true
+	}
+	return false
+}
+
+func isCommitLevelInput(filePath, side string) bool {
+	switch strings.ToLower(strings.TrimSpace(side)) {
+	case CommitSide, "whole_commit", "whole-commit":
+		return strings.TrimSpace(filePath) == ""
 	}
 	return false
 }

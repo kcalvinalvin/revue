@@ -321,6 +321,8 @@ func runComments(args []string) {
 		loc := fmt.Sprintf("%s:%d", c.FilePath, c.Line)
 		if c.IsCommitMessage() {
 			loc = fmt.Sprintf("commit message:%d", c.Line)
+		} else if c.IsCommitLevel() {
+			loc = "whole commit"
 		}
 		fmt.Printf("%d. [%s] %s (%s)\n", i+1, c.Status, loc, short(c.CommitSHA))
 		if c.LineText != "" {
@@ -390,7 +392,11 @@ func runQuestions(args []string) {
 		} else if !item.IsCommitLevel() {
 			loc = fmt.Sprintf("%s:%d (%s)", item.FilePath, item.Line, item.TargetShortSHA)
 		}
-		fmt.Printf("%d. [%s] %s (%s, %d turn(s))\n", i+1, item.Status, loc, item.Backend, len(item.Turns))
+		fixNote := ""
+		if len(item.EditJobIDs) > 0 {
+			fixNote = fmt.Sprintf(", %d fix(es)", len(item.EditJobIDs))
+		}
+		fmt.Printf("%d. [%s] %s (%s, %d turn(s)%s)\n", i+1, item.Status, loc, item.Backend, len(item.Turns), fixNote)
 		for ti, t := range item.Turns {
 			fmt.Printf("   Q%d: %s\n", ti+1, t.Question)
 			if t.Answer != "" {

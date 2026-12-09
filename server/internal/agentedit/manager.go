@@ -25,37 +25,57 @@ var (
 	ErrNotCancellable = errors.New("edit job is not running")
 )
 
+// QuestionContextTurn captures one completed read-only Q&A exchange carried into a fix edit prompt.
+type QuestionContextTurn struct {
+	Question string `json:"question"`
+	Answer   string `json:"answer"`
+}
+
+// PriorFixSummary captures a completed fix previously applied from the same Q&A thread.
+type PriorFixSummary struct {
+	JobID          string `json:"jobId"`
+	TargetShortSHA string `json:"targetShortSha,omitempty"`
+	NewShortSHA    string `json:"newShortSha,omitempty"`
+	Instruction    string `json:"instruction,omitempty"`
+	Summary        string `json:"summary,omitempty"`
+	DiffStat       string `json:"diffStat,omitempty"`
+	Status         string `json:"status,omitempty"`
+}
+
 // Job tracks the lifecycle and outcome of one in-app agent commit edit.
 type Job struct {
-	ID             string               `json:"id"`
-	ReviewID       string               `json:"reviewId"`
-	RepoPath       string               `json:"repoPath"`
-	Branch         string               `json:"branch"`
-	Backend        string               `json:"backend"`
-	Model          string               `json:"model,omitempty"`
-	TargetSHA      string               `json:"targetSha"`
-	TargetShortSHA string               `json:"targetShortSha"`
-	TargetSubject  string               `json:"targetSubject"`
-	OldHeadSHA     string               `json:"oldHeadSha"`
-	NewCommitSHA   string               `json:"newCommitSha,omitempty"`
-	NewShortSHA    string               `json:"newShortSha,omitempty"`
-	NewHeadSHA     string               `json:"newHeadSha,omitempty"`
-	BackupRef      string               `json:"backupRef,omitempty"`
-	RebasedCommits int                  `json:"rebasedCommits,omitempty"`
-	CommentIDs     []string             `json:"commentIds"`
-	Comments       []review.LineComment `json:"comments"`
-	Status         string               `json:"status"` // queued, running, succeeded, failed, cancelled, reverted
-	Stage          string               `json:"stage,omitempty"`
-	Progress       []string             `json:"progress,omitempty"`
-	Summary        string               `json:"summary,omitempty"`
-	DiffStat       string               `json:"diffStat,omitempty"`
-	Error          string               `json:"error,omitempty"`
-	Revertible     bool                 `json:"revertible"`
-	RunID          string               `json:"runId,omitempty"`
-	MsgFileName    string               `json:"msgFileName,omitempty"`
-	CreatedAt      string               `json:"createdAt"`
-	UpdatedAt      string               `json:"updatedAt"`
-	CompletedAt    string               `json:"completedAt,omitempty"`
+	ID               string                `json:"id"`
+	ReviewID         string                `json:"reviewId"`
+	RepoPath         string                `json:"repoPath"`
+	Branch           string                `json:"branch"`
+	Backend          string                `json:"backend"`
+	Model            string                `json:"model,omitempty"`
+	TargetSHA        string                `json:"targetSha"`
+	TargetShortSHA   string                `json:"targetShortSha"`
+	TargetSubject    string                `json:"targetSubject"`
+	OldHeadSHA       string                `json:"oldHeadSha"`
+	NewCommitSHA     string                `json:"newCommitSha,omitempty"`
+	NewShortSHA      string                `json:"newShortSha,omitempty"`
+	NewHeadSHA       string                `json:"newHeadSha,omitempty"`
+	BackupRef        string                `json:"backupRef,omitempty"`
+	RebasedCommits   int                   `json:"rebasedCommits,omitempty"`
+	CommentIDs       []string              `json:"commentIds"`
+	Comments         []review.LineComment  `json:"comments"`
+	SourceQuestionID string                `json:"sourceQuestionId,omitempty"`
+	QuestionContext  []QuestionContextTurn `json:"questionContext,omitempty"`
+	PriorFixes       []PriorFixSummary     `json:"priorFixes,omitempty"`
+	Status           string                `json:"status"` // queued, running, succeeded, failed, cancelled, reverted
+	Stage            string                `json:"stage,omitempty"`
+	Progress         []string              `json:"progress,omitempty"`
+	Summary          string                `json:"summary,omitempty"`
+	DiffStat         string                `json:"diffStat,omitempty"`
+	Error            string                `json:"error,omitempty"`
+	Revertible       bool                  `json:"revertible"`
+	RunID            string                `json:"runId,omitempty"`
+	MsgFileName      string                `json:"msgFileName,omitempty"`
+	CreatedAt        string                `json:"createdAt"`
+	UpdatedAt        string                `json:"updatedAt"`
+	CompletedAt      string                `json:"completedAt,omitempty"`
 }
 
 // ReviewAgentCounts reports how many edit jobs and read-only questions are currently active for a review.
@@ -65,15 +85,17 @@ type ReviewAgentCounts struct {
 }
 
 // StartEditRequest launches an agent edit on a target commit using either an inline comment,
-// existing queued comment IDs, or both.
+// existing queued comment IDs, or both. When SourceQuestionID is set, completed turns from that
+// read-only Q&A thread are carried into the edit prompt as diagnosis context.
 type StartEditRequest struct {
-	CommitSHA       string   `json:"commitSha"`
-	ExpectedHeadSHA string   `json:"expectedHeadSha,omitempty"`
-	Backend         string   `json:"backend,omitempty"`
-	Model           string   `json:"model,omitempty"`
-	CommentIDs      []string `json:"commentIds,omitempty"`
+	CommitSHA        string   `json:"commitSha"`
+	ExpectedHeadSHA  string   `json:"expectedHeadSha,omitempty"`
+	Backend          string   `json:"backend,omitempty"`
+	Model            string   `json:"model,omitempty"`
+	CommentIDs       []string `json:"commentIds,omitempty"`
+	SourceQuestionID string   `json:"sourceQuestionId,omitempty"`
 
-	// Optional inline single-line comment created atomically with the job.
+	// Optional inline comment created atomically with the job.
 	FilePath    string `json:"filePath,omitempty"`
 	Line        int    `json:"line,omitempty"`
 	OldLine     int    `json:"oldLine,omitempty"`
@@ -325,6 +347,31 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 		}
 	}
 
+	// Optional source read-only Q&A thread being escalated into a write-and-fix edit.
+	var (
+		srcQuestion     *Question
+		questionContext []QuestionContextTurn
+		priorFixes      []PriorFixSummary
+	)
+	if srcQID := strings.TrimSpace(req.SourceQuestionID); srcQID != "" {
+		m.mu.Lock()
+		qRunning := m.activeQuestions[srcQID]
+		m.mu.Unlock()
+		if qRunning {
+			return Job{}, ErrQuestionRunning
+		}
+		q, err := m.GetQuestion(ctx, reviewID, srcQID)
+		if err != nil {
+			return Job{}, err
+		}
+		if q.Status == "running" {
+			return Job{}, ErrQuestionRunning
+		}
+		srcQuestion = &q
+		questionContext = extractQuestionContextTurns(q)
+		priorFixes = m.loadPriorFixesForQuestion(repoKey, reviewID, q)
+	}
+
 	// Collect comments (queued IDs + optional inline comment).
 	var comments []review.LineComment
 	if len(req.CommentIDs) > 0 {
@@ -336,19 +383,40 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 	}
 
 	targetArg := strings.TrimSpace(req.CommitSHA)
+	if strings.HasPrefix(targetArg, "-") {
+		return Job{}, fmt.Errorf("invalid target commit %q", targetArg)
+	}
 	if targetArg == "" && len(comments) > 0 {
 		targetArg = comments[0].CommitSHA
+	}
+	if targetArg == "" && srcQuestion != nil && srcQuestion.TargetSHA != "" {
+		targetArg = srcQuestion.TargetSHA
 	}
 	if targetArg == "" {
 		targetArg = oldHeadSHA
 	}
 	targetSHA, err := gitRun(ctx, reg.RepoPath, nil, "rev-parse", "--verify", targetArg+"^{commit}")
 	if err != nil {
-		return Job{}, fmt.Errorf("resolve target commit %q: %w", targetArg, err)
+		if srcQuestion != nil && srcQuestion.CommitKey != "" {
+			if remapped := resolveBranchCommitByKey(ctx, reg.RepoPath, reg.BaseRef, oldHeadSHA, srcQuestion.CommitKey); remapped != "" {
+				targetSHA = remapped
+				err = nil
+			}
+		}
+		if err != nil {
+			return Job{}, fmt.Errorf("resolve target commit %q: %w", targetArg, err)
+		}
 	}
 	targetSHA = strings.TrimSpace(targetSHA)
 	if _, err := gitRun(ctx, reg.RepoPath, nil, "merge-base", "--is-ancestor", targetSHA, oldHeadSHA); err != nil {
-		return Job{}, review.ErrCommitNotInBranch
+		remapped := ""
+		if srcQuestion != nil && srcQuestion.CommitKey != "" {
+			remapped = resolveBranchCommitByKey(ctx, reg.RepoPath, reg.BaseRef, oldHeadSHA, srcQuestion.CommitKey)
+		}
+		if remapped == "" {
+			return Job{}, review.ErrCommitNotInBranch
+		}
+		targetSHA = remapped
 	}
 
 	meta, err := readCommitMeta(ctx, reg.RepoPath, targetSHA)
@@ -370,7 +438,7 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 	}
 
 	if strings.TrimSpace(req.Instruction) != "" {
-		created, err := m.reviews.CreateComment(ctx, reviewID, review.CreateCommentInput{
+		cmtIn := review.CreateCommentInput{
 			CommitSHA: targetSHA,
 			FilePath:  req.FilePath,
 			Line:      req.Line,
@@ -380,7 +448,30 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 			LineText:  req.LineText,
 			TokenText: req.TokenText,
 			Body:      req.Instruction,
-		})
+		}
+		if srcQuestion != nil && strings.TrimSpace(cmtIn.FilePath) == "" && strings.TrimSpace(cmtIn.Side) == "" {
+			switch {
+			case srcQuestion.IsCommitMessage():
+				cmtIn.FilePath = review.CommitMessageFilePath
+				cmtIn.Side = review.CommitMessageSide
+				cmtIn.Line = srcQuestion.Line
+				cmtIn.LineText = srcQuestion.LineText
+			case srcQuestion.IsCommitLevel():
+				cmtIn.FilePath = ""
+				cmtIn.Side = review.CommitSide
+				cmtIn.Line = 0
+				cmtIn.LineText = srcQuestion.LineText
+			default:
+				cmtIn.FilePath = srcQuestion.FilePath
+				cmtIn.Side = srcQuestion.Side
+				cmtIn.Line = srcQuestion.Line
+				cmtIn.OldLine = srcQuestion.OldLine
+				cmtIn.NewLine = srcQuestion.NewLine
+				cmtIn.LineText = srcQuestion.LineText
+				cmtIn.TokenText = srcQuestion.TokenText
+			}
+		}
+		created, err := m.reviews.CreateComment(ctx, reviewID, cmtIn)
 		if err != nil {
 			return Job{}, err
 		}
@@ -397,29 +488,41 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
+	startProgress := fmt.Sprintf("Starting %s edit on %s (%d comment%s)...", backend, shortSHA(targetSHA), len(comments), pluralS(len(comments)))
+	srcQID := ""
+	if srcQuestion != nil {
+		srcQID = srcQuestion.ID
+		startProgress = fmt.Sprintf("Starting %s fix from Q&A on %s...", backend, shortSHA(targetSHA))
+	}
 	job := Job{
-		ID:             jobID,
-		ReviewID:       reviewID,
-		RepoPath:       repoKey,
-		Branch:         reg.Branch,
-		Backend:        backend,
-		Model:          model,
-		TargetSHA:      targetSHA,
-		TargetShortSHA: shortSHA(targetSHA),
-		TargetSubject:  meta.Subject,
-		OldHeadSHA:     oldHeadSHA,
-		BackupRef:      fmt.Sprintf("refs/revue/backups/%s/%s", reviewID, jobID),
-		CommentIDs:     commentIDs,
-		Comments:       comments,
-		Status:         "running",
-		Stage:          "preparing",
-		Progress:       []string{fmt.Sprintf("Starting %s edit on %s (%d comment%s)...", backend, shortSHA(targetSHA), len(comments), pluralS(len(comments)))},
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ID:               jobID,
+		ReviewID:         reviewID,
+		RepoPath:         repoKey,
+		Branch:           reg.Branch,
+		Backend:          backend,
+		Model:            model,
+		TargetSHA:        targetSHA,
+		TargetShortSHA:   shortSHA(targetSHA),
+		TargetSubject:    meta.Subject,
+		OldHeadSHA:       oldHeadSHA,
+		BackupRef:        fmt.Sprintf("refs/revue/backups/%s/%s", reviewID, jobID),
+		CommentIDs:       commentIDs,
+		Comments:         comments,
+		SourceQuestionID: srcQID,
+		QuestionContext:  questionContext,
+		PriorFixes:       priorFixes,
+		Status:           "running",
+		Stage:            "preparing",
+		Progress:         []string{startProgress},
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 
 	if err := m.saveJob(repoKey, job); err != nil {
 		return Job{}, err
+	}
+	if srcQID != "" {
+		m.linkEditJobToQuestion(repoKey, reviewID, srcQID, job.ID)
 	}
 	_ = m.reviews.UpdateCommentsStatus(ctx, reviewID, commentIDs, "running", jobID, "", "")
 
@@ -589,6 +692,10 @@ func (m *Manager) EditCommitMessage(ctx context.Context, reviewID string, req Ed
 	_ = m.reviews.RemapOpenCommentsForCommit(context.Background(), reviewID, targetSHA, oldKey, amendedSHA, newKey)
 
 	newSubject := strings.TrimSpace(strings.SplitN(newMsg, "\n", 2)[0])
+	m.remapQuestionsForCommit(repoKey, reviewID, targetSHA, oldKey, amendedSHA, newKey, newSubject)
+	if rebasedCount > 0 {
+		m.remapRebasedDescendants(context.Background(), repoKey, reviewID, targetSHA, oldHeadSHA, amendedSHA, newHeadSHA)
+	}
 	summary := "Updated commit message."
 	if newSubject != "" && newSubject != meta.Subject {
 		summary = fmt.Sprintf("Updated commit message: %s", truncateText(newSubject, 120))
@@ -766,6 +873,10 @@ func (m *Manager) RevertJob(ctx context.Context, reviewID, jobID string) (Job, e
 	if job.NewCommitSHA != "" {
 		newCommitKey, _ := review.ComputeCommitKey(ctx, repoKey, job.NewCommitSHA)
 		_ = m.reviews.RemapOpenCommentsForCommit(ctx, reviewID, job.NewCommitSHA, newCommitKey, job.TargetSHA, origKey)
+		m.remapQuestionsForCommit(repoKey, reviewID, job.NewCommitSHA, newCommitKey, job.TargetSHA, origKey, job.TargetSubject)
+		if job.NewHeadSHA != "" && job.OldHeadSHA != "" && job.NewHeadSHA != job.NewCommitSHA {
+			m.remapRebasedDescendants(ctx, repoKey, reviewID, job.NewCommitSHA, job.NewHeadSHA, job.TargetSHA, job.OldHeadSHA)
+		}
 	}
 
 	updated := m.updateJob(repoKey, jobID, func(j *Job) {
@@ -905,7 +1016,7 @@ func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg
 			}
 		}
 
-		prompt := buildEditPrompt(ctx, repoKey, wtDir, reg, meta, job.Comments, msgFileName, hasMsgComment, hasCodeComment)
+		prompt := buildEditPrompt(ctx, repoKey, wtDir, reg, meta, job.Comments, job.QuestionContext, job.PriorFixes, msgFileName, hasMsgComment, hasCodeComment)
 		runReq := RunRequest{
 			Backend: job.Backend,
 			Model:   job.Model,
@@ -1052,6 +1163,11 @@ func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg
 	newKey, _ := review.ComputeCommitKey(context.Background(), repoKey, amendedSHA)
 	_ = m.reviews.UpdateCommentsStatus(context.Background(), job.ReviewID, job.CommentIDs, "applied", job.ID, amendedSHA, newKey)
 	_ = m.reviews.RemapOpenCommentsForCommit(context.Background(), job.ReviewID, job.TargetSHA, oldKey, amendedSHA, newKey)
+	newSubject := strings.TrimSpace(strings.SplitN(normalizeCommitMessage(newMsg), "\n", 2)[0])
+	m.remapQuestionsForCommit(repoKey, job.ReviewID, job.TargetSHA, oldKey, amendedSHA, newKey, newSubject)
+	if rebasedCount > 0 {
+		m.remapRebasedDescendants(context.Background(), repoKey, job.ReviewID, job.TargetSHA, job.OldHeadSHA, amendedSHA, newHeadSHA)
+	}
 
 	// Clean up isolated worktree and release the per-repo edit lock BEFORE exposing terminal status,
 	// so immediate follow-up actions (like 1-tap Revert or a direct commit-message edit) never hit ErrEditInProgress.
@@ -1098,6 +1214,8 @@ func buildEditPrompt(
 	reg review.RegisteredReview,
 	meta commitMeta,
 	comments []review.LineComment,
+	questionContext []QuestionContextTurn,
+	priorFixes []PriorFixSummary,
 	msgFileName string,
 	hasMsgComment bool,
 	hasCodeComment bool,
@@ -1112,6 +1230,30 @@ func buildEditPrompt(
 		fmt.Fprintf(&b, "Files touched by this commit:\n%s\n\n", strings.TrimSpace(stat))
 	}
 
+	if len(questionContext) > 0 {
+		b.WriteString("Prior read-only Q&A discussion on this commit (use these findings as context for the requested fix):\n")
+		for i, t := range questionContext {
+			fmt.Fprintf(&b, "Q%d: %s\n", i+1, truncateText(t.Question, 1200))
+			fmt.Fprintf(&b, "A%d: %s\n\n", i+1, truncateText(t.Answer, 3000))
+		}
+	}
+
+	if len(priorFixes) > 0 {
+		b.WriteString("Earlier fix(es) already applied from this thread:\n")
+		for i, f := range priorFixes {
+			shaRange := f.TargetShortSHA
+			if f.NewShortSHA != "" {
+				shaRange = f.TargetShortSHA + " -> " + f.NewShortSHA
+			}
+			fmt.Fprintf(&b, "- Fix %d (%s): %s\n", i+1, shaRange, truncateText(f.Instruction, 400))
+			if f.Summary != "" {
+				fmt.Fprintf(&b, "  Summary: %s\n", truncateText(f.Summary, 600))
+			}
+		}
+		b.WriteString("\n")
+	}
+
+	includedWholeCommitDiff := false
 	fmt.Fprintf(&b, "Reviewer change request(s) to apply to THIS commit:\n\n")
 	for i, c := range comments {
 		if c.IsCommitMessage() {
@@ -1125,6 +1267,22 @@ func buildEditPrompt(
 			}
 			if ctxSnippet := extractCommitMessageContext(meta.Body, c.Line, c.LineText); ctxSnippet != "" {
 				fmt.Fprintf(&b, "   Commit message context:\n%s\n", ctxSnippet)
+			}
+			fmt.Fprintf(&b, "   Reviewer instruction: %s\n\n", c.Body)
+			continue
+		}
+
+		if c.IsCommitLevel() {
+			fmt.Fprintf(&b, "%d. Scope: Whole commit (%s)\n", i+1, shortSHA(meta.SHA))
+			if !includedWholeCommitDiff {
+				includedWholeCommitDiff = true
+				if patch, err := gitRun(ctx, repoDir, nil, "show", "--format=", "--patch", meta.SHA); err == nil && strings.TrimSpace(patch) != "" {
+					if len(patch) <= 10000 {
+						fmt.Fprintf(&b, "   Commit diff:\n```diff\n%s\n```\n", strings.TrimRight(patch, "\n"))
+					} else {
+						fmt.Fprintf(&b, "   Commit diff is large (%d bytes); inspect files directly or run `git show %s` in this worktree as needed.\n", len(patch), shortSHA(meta.SHA))
+					}
+				}
 			}
 			fmt.Fprintf(&b, "   Reviewer instruction: %s\n\n", c.Body)
 			continue
@@ -1146,6 +1304,9 @@ func buildEditPrompt(
 
 	b.WriteString("Strict rules:\n")
 	b.WriteString("- Make ONLY the focused edits requested by the reviewer comment(s) above.\n")
+	if len(questionContext) > 0 {
+		b.WriteString("- Use the prior Q&A diagnosis above as context, and verify against the actual files in this worktree before editing.\n")
+	}
 	if hasMsgComment {
 		fmt.Fprintf(&b, "- To update the commit message, edit `%s` in the root of this worktree (already pre-populated with the current commit message). Write the complete updated commit message (concise subject on line 1, blank line, then wrapped body paragraphs if any). Revue will apply `%s` as the new commit message and delete the temporary file automatically.\n", msgFileName, msgFileName)
 		if !hasCodeComment {
