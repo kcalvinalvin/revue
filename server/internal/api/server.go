@@ -49,6 +49,9 @@ type Server struct {
 	mux     *http.ServeMux
 	pingSeq atomic.Int64
 
+	closeOnce  sync.Once
+	shutdownCh chan struct{}
+
 	mu       sync.Mutex
 	tunables tunables.Config
 	events   []Event
@@ -65,11 +68,12 @@ func NewServer(cfg Config) *Server {
 		cfg.HeartbeatInterval = 15 * time.Second
 	}
 	s := &Server{
-		cfg:      cfg,
-		mux:      http.NewServeMux(),
-		tunables: cfg.Tunables,
-		nextSeq:  1,
-		subs:     make(map[chan Event]struct{}),
+		cfg:        cfg,
+		mux:        http.NewServeMux(),
+		shutdownCh: make(chan struct{}),
+		tunables:   cfg.Tunables,
+		nextSeq:    1,
+		subs:       make(map[chan Event]struct{}),
 	}
 	s.Publish("server_ready", "stage2")
 
@@ -121,6 +125,14 @@ func NewServer(cfg Config) *Server {
 		})
 	}
 	return s
+}
+
+// Close releases any long-lived SSE or long-poll /v1/events handlers immediately
+// so http.Server.Shutdown does not block on open event streams during revued restart.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		close(s.shutdownCh)
+	})
 }
 
 // ServeHTTP enforces auth, Tailscale-User-Login, and Cache-Control: no-store on all routes.
@@ -217,6 +229,15 @@ func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if s.cfg.AgentEdits != nil {
+		counts := s.cfg.AgentEdits.ActiveCountsByReview()
+		for i := range list {
+			if c, ok := counts[list[i].ID]; ok {
+				list[i].RunningEdits = c.RunningEdits
+				list[i].RunningQuestions = c.RunningQuestions
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"reviews": list})
 }
@@ -793,6 +814,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"events": []Event{}})
 		case <-timer.C:
 			writeJSON(w, http.StatusOK, map[string]any{"events": []Event{}})
+		case <-s.shutdownCh:
+			writeJSON(w, http.StatusOK, map[string]any{"events": []Event{}})
 		case <-r.Context().Done():
 			return
 		}
@@ -851,6 +874,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flusher.Flush()
+		case <-s.shutdownCh:
+			return
 		case <-r.Context().Done():
 			return
 		}

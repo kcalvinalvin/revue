@@ -41,6 +41,7 @@ type QuestionTurn struct {
 	Stage       string   `json:"stage,omitempty"`
 	Progress    []string `json:"progress,omitempty"`
 	Error       string   `json:"error,omitempty"`
+	RunID       string   `json:"runId,omitempty"`
 	CreatedAt   string   `json:"createdAt"`
 	CompletedAt string   `json:"completedAt,omitempty"`
 }
@@ -111,6 +112,9 @@ type FollowUpQuestionRequest struct {
 
 // StartQuestion persists a read-only Question and asynchronously invokes the selected agent in an isolated worktree.
 func (m *Manager) StartQuestion(ctx context.Context, reviewID string, req StartQuestionRequest) (Question, error) {
+	if m.isShuttingDown() {
+		return Question{}, ErrDetached
+	}
 	qText := strings.TrimSpace(req.Question)
 	if qText == "" {
 		return Question{}, ErrEmptyQuestion
@@ -203,9 +207,18 @@ func (m *Manager) StartQuestion(ctx context.Context, reviewID string, req StartQ
 		UpdatedAt:      now,
 	}
 
-	runCtx, cancel := context.WithTimeout(context.Background(), m.timeout)
+	var (
+		runCtx context.Context
+		cancel context.CancelFunc
+	)
+	if m.detached != nil {
+		runCtx, cancel = context.WithCancel(context.Background())
+	} else {
+		runCtx, cancel = context.WithTimeout(context.Background(), m.timeout)
+	}
 	m.mu.Lock()
 	m.activeQuestions[qID] = true
+	m.activeQuestionReviews[qID] = reviewID
 	m.questionCancels[qID] = cancel
 	m.mu.Unlock()
 
@@ -213,19 +226,24 @@ func (m *Manager) StartQuestion(ctx context.Context, reviewID string, req StartQ
 		cancel()
 		m.mu.Lock()
 		delete(m.activeQuestions, qID)
+		delete(m.activeQuestionReviews, qID)
 		delete(m.questionCancels, qID)
 		m.mu.Unlock()
 		return Question{}, err
 	}
 
 	m.emit("agent_question_started", reviewID+":"+qID)
-	go m.executeQuestionTurn(runCtx, cancel, reg, meta, qID, turnID)
+	m.watcherWG.Add(1)
+	go m.executeQuestionTurn(runCtx, cancel, reg, meta, qID, turnID, false)
 
 	return q, nil
 }
 
 // AskFollowUp appends a follow-up question to an existing read-only Q&A thread and executes it asynchronously.
 func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, req FollowUpQuestionRequest) (Question, error) {
+	if m.isShuttingDown() {
+		return Question{}, ErrDetached
+	}
 	qText := strings.TrimSpace(req.Question)
 	if qText == "" {
 		return Question{}, ErrEmptyQuestion
@@ -243,6 +261,7 @@ func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, 
 		return Question{}, ErrQuestionRunning
 	}
 	m.activeQuestions[questionID] = true
+	m.activeQuestionReviews[questionID] = reviewID
 	m.mu.Unlock()
 
 	releaseOnErr := true
@@ -250,6 +269,7 @@ func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, 
 		if releaseOnErr {
 			m.mu.Lock()
 			delete(m.activeQuestions, questionID)
+			delete(m.activeQuestionReviews, questionID)
 			delete(m.questionCancels, questionID)
 			m.mu.Unlock()
 		}
@@ -312,14 +332,23 @@ func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, 
 		return Question{}, ErrQuestionNotFound
 	}
 
-	runCtx, cancel := context.WithTimeout(context.Background(), m.timeout)
+	var (
+		runCtx context.Context
+		cancel context.CancelFunc
+	)
+	if m.detached != nil {
+		runCtx, cancel = context.WithCancel(context.Background())
+	} else {
+		runCtx, cancel = context.WithTimeout(context.Background(), m.timeout)
+	}
 	m.mu.Lock()
 	m.questionCancels[questionID] = cancel
 	m.mu.Unlock()
 	releaseOnErr = false
 
 	m.emit("agent_question_started", reviewID+":"+questionID)
-	go m.executeQuestionTurn(runCtx, cancel, reg, meta, questionID, turnID)
+	m.watcherWG.Add(1)
+	go m.executeQuestionTurn(runCtx, cancel, reg, meta, questionID, turnID, false)
 
 	return updated, nil
 }
@@ -477,22 +506,31 @@ func (m *Manager) executeQuestionTurn(
 	reg review.RegisteredReview,
 	meta commitMeta,
 	questionID, turnID string,
+	reattached bool,
 ) {
+	defer m.watcherWG.Done()
 	defer cancel()
 	repoKey := filepath.Clean(reg.RepoPath)
 
 	var (
 		wtDir           string
+		runDir          string
 		worktreeCreated bool
+		detached        bool
 		cleanupOnce     sync.Once
 		releaseOnce     sync.Once
 	)
-	cleanupWorktree := func() {
+	cleanupArtifacts := func() {
 		cleanupOnce.Do(func() {
-			if !worktreeCreated || wtDir == "" {
+			if detached {
 				return
 			}
-			m.removeDetachedWorktree(repoKey, wtDir)
+			if worktreeCreated && wtDir != "" {
+				m.removeDetachedWorktree(repoKey, wtDir)
+			}
+			if runDir != "" {
+				_ = os.RemoveAll(runDir)
+			}
 		})
 	}
 	releaseActive := func() {
@@ -500,13 +538,16 @@ func (m *Manager) executeQuestionTurn(
 			m.mu.Lock()
 			delete(m.questionCancels, questionID)
 			delete(m.activeQuestions, questionID)
+			delete(m.activeQuestionReviews, questionID)
 			m.mu.Unlock()
 		})
 	}
 	// finishAtomically persists the terminal question state AND releases activeQuestions/cancels
 	// under the same mutex acquisition so follow-ups or deletes never observe an inconsistent gap.
 	finishAtomically := func(mutate func(q *Question)) {
-		cleanupWorktree()
+		m.criticalWG.Add(1)
+		defer m.criticalWG.Done()
+		cleanupArtifacts()
 		releaseOnce.Do(func() {
 			m.mu.Lock()
 			list, _ := m.loadQuestionsLocked(repoKey)
@@ -521,11 +562,12 @@ func (m *Manager) executeQuestionTurn(
 			_ = m.saveQuestionsLocked(repoKey, list)
 			delete(m.questionCancels, questionID)
 			delete(m.activeQuestions, questionID)
+			delete(m.activeQuestionReviews, questionID)
 			m.mu.Unlock()
 		})
 	}
 	defer releaseActive()
-	defer cleanupWorktree()
+	defer cleanupArtifacts()
 
 	fail := func(err error, status string) {
 		msg := err.Error()
@@ -570,36 +612,98 @@ func (m *Manager) executeQuestionTurn(
 		return
 	}
 
-	// 1. Create isolated detached read-only worktree at targetSHA (any accidental writes are discarded).
 	wtBase := filepath.Join(m.stateDir, "question-worktrees")
-	if err := os.MkdirAll(wtBase, 0700); err != nil {
-		fail(fmt.Errorf("create question worktree dir: %w", err), "failed")
-		return
-	}
 	wtDir = filepath.Join(wtBase, turnID)
-	m.recordQuestionProgress(repoKey, questionID, turnID, "worktree", fmt.Sprintf("Checking out %s (read-only)...", snap.TargetShortSHA))
 
-	if err := m.addDetachedWorktree(ctx, repoKey, wtDir, snap.TargetSHA); err != nil {
-		fail(fmt.Errorf("create read-only worktree: %w", err), "failed")
-		return
-	}
-	worktreeCreated = true
+	var runRes RunResult
 
-	// 2. Build read-only prompt and invoke coding agent.
-	prompt := buildQuestionPrompt(ctx, repoKey, reg, meta, snap, turnID)
-	m.recordQuestionProgress(repoKey, questionID, turnID, "agent", fmt.Sprintf("Inspecting with %s...", turn.Backend))
-
-	runRes, err := m.runner.Run(ctx, RunRequest{
-		Backend:  turn.Backend,
-		Model:    turn.Model,
-		Workdir:  wtDir,
-		Prompt:   prompt,
-		ReadOnly: true,
-		OnProgress: func(line string) {
+	if m.detached != nil && reattached && turn.RunID != "" {
+		worktreeCreated = fileExists(wtDir)
+		runDir = m.detached.RunDir(turn.RunID)
+		if ensureErr := m.detached.EnsureWorkerRunning(ctx, m.shutdownCh, runDir); ensureErr != nil {
+			if errors.Is(ensureErr, ErrDetached) {
+				detached = true
+				return
+			}
+			fail(fmt.Errorf("resume detached question worker: %w", ensureErr), "failed")
+			return
+		}
+		runRes, err = m.detached.AttachRun(ctx, m.shutdownCh, runDir, func(line string) {
 			m.recordQuestionProgress(repoKey, questionID, turnID, "agent", line)
-		},
-	})
+		}, true)
+	} else {
+		// 1. Create isolated detached read-only worktree at targetSHA (any accidental writes are discarded).
+		if err := os.MkdirAll(wtBase, 0700); err != nil {
+			fail(fmt.Errorf("create question worktree dir: %w", err), "failed")
+			return
+		}
+		if reattached && fileExists(wtDir) {
+			m.removeDetachedWorktree(repoKey, wtDir)
+		}
+		m.recordQuestionProgress(repoKey, questionID, turnID, "worktree", fmt.Sprintf("Checking out %s (read-only)...", snap.TargetShortSHA))
+
+		if err := m.addDetachedWorktree(ctx, repoKey, wtDir, snap.TargetSHA); err != nil {
+			fail(fmt.Errorf("create read-only worktree: %w", err), "failed")
+			return
+		}
+		worktreeCreated = true
+
+		// 2. Build read-only prompt and invoke coding agent.
+		prompt := buildQuestionPrompt(ctx, repoKey, reg, meta, snap, turnID)
+		runReq := RunRequest{
+			Backend:  turn.Backend,
+			Model:    turn.Model,
+			Workdir:  wtDir,
+			Prompt:   prompt,
+			ReadOnly: true,
+			OnProgress: func(line string) {
+				m.recordQuestionProgress(repoKey, questionID, turnID, "agent", line)
+			},
+		}
+
+		if m.detached != nil {
+			spec, rd, prepErr := m.detached.PrepareRun("question", runReq, m.timeout)
+			if prepErr != nil {
+				fail(prepErr, "failed")
+				return
+			}
+			runDir = rd
+			msg := fmt.Sprintf("Inspecting with %s...", turn.Backend)
+			m.updateQuestion(repoKey, questionID, func(q *Question) {
+				q.Stage = "agent"
+				q.appendProgress(msg)
+				if t := findQuestionTurn(q, turnID); t != nil {
+					t.RunID = spec.RunID
+					t.Stage = "agent"
+					t.appendProgress(msg)
+				}
+			})
+			m.emit("agent_question_progress", questionID+":"+msg)
+
+			if m.isShuttingDown() {
+				detached = true
+				return
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				fail(ctxErr, "cancelled")
+				return
+			}
+			if launchErr := m.detached.LaunchWorker(runDir, spec); launchErr != nil {
+				fail(launchErr, "failed")
+				return
+			}
+			runRes, err = m.detached.AttachRun(ctx, m.shutdownCh, runDir, runReq.OnProgress, false)
+		} else {
+			m.recordQuestionProgress(repoKey, questionID, turnID, "agent", fmt.Sprintf("Inspecting with %s...", turn.Backend))
+			runRes, err = m.runner.Run(ctx, runReq)
+		}
+	}
+
 	if err != nil {
+		if errors.Is(err, ErrDetached) {
+			detached = true
+			return
+		}
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			fail(errors.New("cancelled by reviewer"), "cancelled")
 			return
@@ -960,13 +1064,22 @@ func (m *Manager) saveQuestionsLocked(repoPath string, list []Question) error {
 	return os.Rename(tmp, p)
 }
 
-func (m *Manager) recoverInterruptedQuestions() {
+func (m *Manager) reattachRunningQuestions() {
 	dir := filepath.Join(m.stateDir, "questions")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
+
+	type pendingQuestionAttach struct {
+		reg        review.RegisteredReview
+		meta       commitMeta
+		questionID string
+		turnID     string
+	}
+	var toAttach []pendingQuestionAttach
+
 	for _, de := range entries {
 		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
 			continue
@@ -983,13 +1096,49 @@ func (m *Manager) recoverInterruptedQuestions() {
 		changed := false
 		for i := range list {
 			q := &list[i]
+			var activeTurn *QuestionTurn
+			for j := len(q.Turns) - 1; j >= 0; j-- {
+				if q.Turns[j].Status == "running" || q.Turns[j].Status == "queued" {
+					activeTurn = &q.Turns[j]
+					break
+				}
+			}
+			if q.Status != "running" && q.Status != "queued" && activeTurn == nil {
+				continue
+			}
+
+			resumed := false
+			if m.detached != nil && activeTurn != nil && q.ReviewID != "" && q.RepoPath != "" {
+				repoKey := filepath.Clean(q.RepoPath)
+				if m.canResumeQuestionTurn(*activeTurn) {
+					reg, regErr := m.reviews.ResolveReview(context.Background(), q.ReviewID)
+					meta, metaErr := readCommitMeta(context.Background(), repoKey, q.TargetSHA)
+					if regErr == nil && metaErr == nil {
+						m.mu.Lock()
+						m.activeQuestions[q.ID] = true
+						m.activeQuestionReviews[q.ID] = q.ReviewID
+						m.mu.Unlock()
+						toAttach = append(toAttach, pendingQuestionAttach{
+							reg:        reg,
+							meta:       meta,
+							questionID: q.ID,
+							turnID:     activeTurn.ID,
+						})
+						resumed = true
+					}
+				}
+			}
+			if resumed {
+				continue
+			}
+
 			if q.Status == "running" || q.Status == "queued" {
 				q.Status = "failed"
 				q.Stage = "failed"
-				q.Error = "interrupted by revued restart"
+				q.Error = "agent question stopped before completion"
 				q.UpdatedAt = now
 				q.CompletedAt = now
-				q.appendProgress("Interrupted by server restart")
+				q.appendProgress("Stopped before completion")
 				changed = true
 			}
 			for j := range q.Turns {
@@ -997,9 +1146,9 @@ func (m *Manager) recoverInterruptedQuestions() {
 				if t.Status == "running" || t.Status == "queued" {
 					t.Status = "failed"
 					t.Stage = "failed"
-					t.Error = "interrupted by revued restart"
+					t.Error = "agent question stopped before completion"
 					t.CompletedAt = now
-					t.appendProgress("Interrupted by server restart")
+					t.appendProgress("Stopped before completion")
 					changed = true
 
 					wtDir := filepath.Join(m.stateDir, "question-worktrees", t.ID)
@@ -1007,6 +1156,9 @@ func (m *Manager) recoverInterruptedQuestions() {
 						m.removeDetachedWorktree(q.RepoPath, wtDir)
 					} else {
 						_ = os.RemoveAll(wtDir)
+					}
+					if t.RunID != "" && m.detached != nil {
+						_ = os.RemoveAll(m.detached.RunDir(t.RunID))
 					}
 				}
 			}
@@ -1020,6 +1172,28 @@ func (m *Manager) recoverInterruptedQuestions() {
 			}
 		}
 	}
+
+	for _, item := range toAttach {
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		m.mu.Lock()
+		m.questionCancels[item.questionID] = cancel
+		m.mu.Unlock()
+		m.watcherWG.Add(1)
+		go m.executeQuestionTurn(cancelCtx, cancel, item.reg, item.meta, item.questionID, item.turnID, true)
+	}
+}
+
+func (m *Manager) canResumeQuestionTurn(t QuestionTurn) bool {
+	if t.RunID != "" {
+		runDir := m.detached.RunDir(t.RunID)
+		return fileExists(filepath.Join(runDir, "spec.json"))
+	}
+	// Interrupted during preparing/worktree before worker started: read-only questions
+	// created recently can be safely started cleanly from scratch.
+	if created, err := time.Parse(time.RFC3339, t.CreatedAt); err == nil && time.Since(created) > 2*time.Hour {
+		return false
+	}
+	return true
 }
 
 func (q *Question) appendProgress(msg string) {

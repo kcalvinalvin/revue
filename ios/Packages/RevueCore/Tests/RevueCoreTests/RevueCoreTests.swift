@@ -3074,6 +3074,159 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertFalse(cAdd1143.matches(anchor: msgAnchor))
     }
 
+    func testSessionContinuityAndReviewSummaryRunningAgentCounts() throws {
+        // 1. Legacy ReviewSummary payload without runningEdits / runningQuestions decodes cleanly to 0.
+        let legacyJSON = """
+        {
+          "id": "rev_1",
+          "repoName": "btcd",
+          "repoPath": "/repo/btcd",
+          "branch": "fix/undo",
+          "baseRef": "main",
+          "headSha": "aaaa1111",
+          "shortHead": "aaaa1111",
+          "commitCount": 3,
+          "approved": 1,
+          "rejected": 0,
+          "pending": 2,
+          "registered": true,
+          "updatedAt": "2026-12-09T06:46:26Z"
+        }
+        """
+        let legacySummary = try JSONDecoder().decode(ReviewSummary.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(legacySummary.runningEdits, 0)
+        XCTAssertEqual(legacySummary.runningQuestions, 0)
+        XCTAssertFalse(legacySummary.hasRunningAgents)
+
+        // 2. Enriched ReviewSummary payload with running agent counts decodes accurately.
+        let activeJSON = """
+        {
+          "id": "rev_2",
+          "repoName": "btcd",
+          "repoPath": "/repo/btcd",
+          "branch": "fix/undo",
+          "baseRef": "main",
+          "headSha": "bbbb2222",
+          "shortHead": "bbbb2222",
+          "commitCount": 3,
+          "approved": 1,
+          "rejected": 0,
+          "pending": 2,
+          "registered": true,
+          "updatedAt": "2026-12-09T06:46:26Z",
+          "runningEdits": 1,
+          "runningQuestions": 2
+        }
+        """
+        let activeSummary = try JSONDecoder().decode(ReviewSummary.self, from: Data(activeJSON.utf8))
+        XCTAssertEqual(activeSummary.runningEdits, 1)
+        XCTAssertEqual(activeSummary.runningQuestions, 2)
+        XCTAssertTrue(activeSummary.hasRunningAgents)
+
+        // 3. ReviewSessionContinuity server URL normalization & age checks.
+        let snap = ReviewSessionSnapshot(
+            reviewId: "rev_2",
+            commitSha: "sha_orig",
+            activeQuestionId: "ask_123",
+            serverURL: "https://nixos.capybara-banana.ts.net:9443/",
+            updatedAtEpochSec: 1_800_000_000
+        )
+        XCTAssertTrue(ReviewSessionContinuity.isRestorable(
+            snapshot: snap,
+            currentServerURL: "https://NIXOS.capybara-banana.ts.net:9443",
+            nowEpochSec: 1_800_003_600
+        ))
+        XCTAssertFalse(ReviewSessionContinuity.isRestorable(
+            snapshot: snap,
+            currentServerURL: "https://other.ts.net:9443",
+            nowEpochSec: 1_800_003_600
+        ))
+        XCTAssertFalse(ReviewSessionContinuity.isRestorable(
+            snapshot: snap,
+            currentServerURL: "https://nixos.capybara-banana.ts.net:9443",
+            nowEpochSec: 1_800_000_000 + ReviewSessionContinuity.defaultMaxRestoreAgeSec + 10
+        ))
+
+        // 4. Commit resolution follows chained succeeded edits completed while app was closed.
+        let edit1 = AgentEditJob(
+            id: "job_1",
+            reviewId: "rev_2",
+            repoPath: "/repo/btcd",
+            branch: "fix/undo",
+            backend: "agy",
+            targetSha: "sha_orig",
+            targetShortSha: "sha_orig",
+            targetSubject: "orig",
+            oldHeadSha: "head_0",
+            newCommitSha: "sha_mid",
+            newShortSha: "sha_mid",
+            newHeadSha: "head_1",
+            status: "succeeded",
+            createdAt: "2026-12-09T06:40:00Z",
+            updatedAt: "2026-12-09T06:41:00Z"
+        )
+        let edit2 = AgentEditJob(
+            id: "job_2",
+            reviewId: "rev_2",
+            repoPath: "/repo/btcd",
+            branch: "fix/undo",
+            backend: "agy",
+            targetSha: "sha_mid",
+            targetShortSha: "sha_mid",
+            targetSubject: "mid",
+            oldHeadSha: "head_1",
+            newCommitSha: "sha_final",
+            newShortSha: "sha_final",
+            newHeadSha: "head_2",
+            status: "succeeded",
+            createdAt: "2026-12-09T06:42:00Z",
+            updatedAt: "2026-12-09T06:43:00Z"
+        )
+        XCTAssertEqual(
+            ReviewSessionContinuity.resolveRestoredCommitIndex(
+                commitSHAs: ["sha_base", "sha_final", "sha_tip"],
+                savedCommitSha: "sha_orig",
+                recentEditJobs: [edit2, edit1]
+            ),
+            1
+        )
+        XCTAssertEqual(
+            ReviewSessionContinuity.resolveRestoredCommitIndex(
+                commitSHAs: ["sha_base", "sha_orig", "sha_tip"],
+                savedCommitSha: "sha_orig",
+                recentEditJobs: []
+            ),
+            1
+        )
+        XCTAssertNil(
+            ReviewSessionContinuity.resolveRestoredCommitIndex(
+                commitSHAs: ["sha_base", "sha_other"],
+                savedCommitSha: "sha_unknown",
+                recentEditJobs: [edit1]
+            )
+        )
+
+        // 5. Recent completion banner window check.
+        let nowEpoch = try XCTUnwrap(ReviewSessionContinuity.parseISO8601EpochSec("2026-12-09T07:00:00Z"))
+        XCTAssertTrue(ReviewSessionContinuity.shouldSurfaceRecentCompletion(
+            status: "succeeded",
+            completedAtISO: "2026-12-09T06:50:00Z",
+            updatedAtISO: nil,
+            nowEpochSec: nowEpoch
+        ))
+        XCTAssertFalse(ReviewSessionContinuity.shouldSurfaceRecentCompletion(
+            status: "succeeded",
+            completedAtISO: "2026-12-09T05:00:00Z",
+            updatedAtISO: nil,
+            nowEpochSec: nowEpoch
+        ))
+        XCTAssertFalse(ReviewSessionContinuity.shouldSurfaceRecentCompletion(
+            status: "cancelled",
+            completedAtISO: "2026-12-09T06:59:00Z",
+            updatedAtISO: nil,
+            nowEpochSec: nowEpoch
+        ))
+    }
 
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
@@ -3109,5 +3262,6 @@ final class RevueCoreTests: XCTestCase {
         ("testCompareSessionNavigationStateAndPresentation", testCompareSessionNavigationStateAndPresentation),
         ("testRangeDiffPairAndFileSectionNavigation", testRangeDiffPairAndFileSectionNavigation),
         ("testSideAwareLineMarkersAndAnchorMatchingAvoidOldNewCollisions", testSideAwareLineMarkersAndAnchorMatchingAvoidOldNewCollisions),
+        ("testSessionContinuityAndReviewSummaryRunningAgentCounts", testSessionContinuityAndReviewSummaryRunningAgentCounts),
     ]
 }

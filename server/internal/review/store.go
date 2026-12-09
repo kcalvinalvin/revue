@@ -43,9 +43,11 @@ type ReviewSummary struct {
 	Rejected    int    `json:"rejected"`
 	Pending     int    `json:"pending"`
 	Registered  bool   `json:"registered"`
-	UpdatedAt   string `json:"updatedAt"`
-	CompareRef  string `json:"compareRef,omitempty"`
-	CompareSHA  string `json:"compareSha,omitempty"`
+	UpdatedAt        string `json:"updatedAt"`
+	CompareRef       string `json:"compareRef,omitempty"`
+	CompareSHA       string `json:"compareSha,omitempty"`
+	RunningEdits     int    `json:"runningEdits,omitempty"`
+	RunningQuestions int    `json:"runningQuestions,omitempty"`
 }
 
 // CommitWithState extends diff.Commit with its content-addressed key and current decision.

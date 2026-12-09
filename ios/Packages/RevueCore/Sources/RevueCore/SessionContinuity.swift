@@ -1,0 +1,189 @@
+import Foundation
+
+/// Lightweight snapshot of the user's active live review session so switching apps
+/// or iPadOS cold-restarting Revue resumes seamlessly on the same review, commit,
+/// and Ask AI thread without losing running or recently finished agents.
+public struct ReviewSessionSnapshot: Codable, Equatable, Sendable {
+    public let reviewId: String
+    public let commitSha: String?
+    public let activeQuestionId: String?
+    public let serverURL: String
+    public let updatedAtEpochSec: Double
+
+    public init(
+        reviewId: String,
+        commitSha: String? = nil,
+        activeQuestionId: String? = nil,
+        serverURL: String,
+        updatedAtEpochSec: Double
+    ) {
+        self.reviewId = reviewId
+        self.commitSha = commitSha
+        self.activeQuestionId = activeQuestionId
+        self.serverURL = serverURL
+        self.updatedAtEpochSec = updatedAtEpochSec
+    }
+}
+
+public enum ReviewSessionContinuity {
+    public static let defaultMaxRestoreAgeSec: Double = 7 * 24 * 60 * 60
+    public static let defaultRecentFinishWindowSec: Double = 30 * 60
+
+    public static func normalizeServerURL(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+    }
+
+    public static func isRestorable(
+        snapshot: ReviewSessionSnapshot,
+        currentServerURL: String,
+        nowEpochSec: Double,
+        maxAgeSec: Double = defaultMaxRestoreAgeSec
+    ) -> Bool {
+        guard !snapshot.reviewId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        guard normalizeServerURL(snapshot.serverURL) == normalizeServerURL(currentServerURL) else {
+            return false
+        }
+        let age = nowEpochSec - snapshot.updatedAtEpochSec
+        return age >= -60 && age <= maxAgeSec
+    }
+
+    /// Resolves which commit index to restore when reopening a review, following
+    /// succeeded agent edits if the saved commit was rewritten while the app was closed.
+    public static func resolveRestoredCommitIndex(
+        commitSHAs: [String],
+        savedCommitSha: String?,
+        recentEditJobs: [AgentEditJob]
+    ) -> Int? {
+        guard let rawSaved = savedCommitSha?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawSaved.isEmpty else {
+            return nil
+        }
+        if let direct = commitSHAs.firstIndex(of: rawSaved) {
+            return direct
+        }
+
+        // Follow succeeded rewrites oldest-to-newest in case one or more edits landed while closed.
+        let succeeded = recentEditJobs
+            .filter { $0.status == "succeeded" && ($0.newCommitSha?.isEmpty == false) }
+            .sorted { $0.createdAt < $1.createdAt }
+
+        var tracked = rawSaved
+        for _ in 0..<8 {
+            if let rewrite = succeeded.first(where: { $0.targetSha == tracked }),
+               let nextSha = rewrite.newCommitSha,
+               !nextSha.isEmpty,
+               nextSha != tracked {
+                tracked = nextSha
+                if let idx = commitSHAs.firstIndex(of: tracked) {
+                    return idx
+                }
+            } else {
+                break
+            }
+        }
+        return nil
+    }
+
+    /// Parses an RFC3339 / ISO8601 timestamp string (with or without fractional seconds
+    /// and with `Z` or `±HH:MM` offset) into Unix epoch seconds using pure Swift integer math.
+    public static func parseISO8601EpochSec(_ raw: String?) -> Double? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              trimmed.count >= 20 else {
+            return nil
+        }
+        let bytes = Array(trimmed.utf8)
+        func digit(_ idx: Int) -> Int? {
+            guard idx < bytes.count else { return nil }
+            let b = bytes[idx]
+            guard b >= 48 && b <= 57 else { return nil }
+            return Int(b - 48)
+        }
+        func parseInt(_ start: Int, _ len: Int) -> Int? {
+            var val = 0
+            for i in 0..<len {
+                guard let d = digit(start + i) else { return nil }
+                val = val * 10 + d
+            }
+            return val
+        }
+        guard bytes[4] == 45, bytes[7] == 45,
+              (bytes[10] == 84 || bytes[10] == 116 || bytes[10] == 32),
+              bytes[13] == 58, bytes[16] == 58 else {
+            return nil
+        }
+        guard let year = parseInt(0, 4),
+              let month = parseInt(5, 2), (1...12).contains(month),
+              let day = parseInt(8, 2), (1...31).contains(day),
+              let hour = parseInt(11, 2), (0...23).contains(hour),
+              let minute = parseInt(14, 2), (0...59).contains(minute),
+              let second = parseInt(17, 2), (0...60).contains(second) else {
+            return nil
+        }
+
+        var idx = 19
+        var frac = 0.0
+        if idx < bytes.count && bytes[idx] == 46 {
+            idx += 1
+            var scale = 0.1
+            var sawDigit = false
+            while idx < bytes.count, let d = digit(idx) {
+                sawDigit = true
+                frac += Double(d) * scale
+                scale *= 0.1
+                idx += 1
+            }
+            guard sawDigit else { return nil }
+        }
+
+        guard idx < bytes.count else { return nil }
+        var tzOffsetSec = 0
+        let tzChar = bytes[idx]
+        if tzChar == 90 || tzChar == 122 { // 'Z' or 'z'
+            guard idx + 1 == bytes.count else { return nil }
+        } else if tzChar == 43 || tzChar == 45 { // '+' or '-'
+            let sign = (tzChar == 43) ? 1 : -1
+            guard idx + 6 == bytes.count, bytes[idx + 3] == 58,
+                  let tzH = parseInt(idx + 1, 2), (0...23).contains(tzH),
+                  let tzM = parseInt(idx + 4, 2), (0...59).contains(tzM) else {
+                return nil
+            }
+            tzOffsetSec = sign * (tzH * 3600 + tzM * 60)
+        } else {
+            return nil
+        }
+
+        // Howard Hinnant's days_from_civil (days since 1970-01-01).
+        let y = year - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146097 + doe - 719468
+
+        let totalSec = Double(days) * 86400.0 + Double(hour * 3600 + minute * 60 + second - tzOffsetSec) + frac
+        return totalSec
+    }
+
+    /// Returns whether a completed/failed edit or question finished recently enough to highlight
+    /// in the top status banner when reopening a review after an app restart.
+    public static func shouldSurfaceRecentCompletion(
+        status: String,
+        completedAtISO: String?,
+        updatedAtISO: String?,
+        nowEpochSec: Double,
+        windowSec: Double = defaultRecentFinishWindowSec
+    ) -> Bool {
+        guard status == "succeeded" || status == "failed" else {
+            return false
+        }
+        guard let ts = parseISO8601EpochSec(completedAtISO) ?? parseISO8601EpochSec(updatedAtISO) else {
+            return false
+        }
+        let age = nowEpochSec - ts
+        return age >= -60 && age <= windowSec
+    }
+}

@@ -154,6 +154,12 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
     public let updatedAt: String
     public let compareRef: String?
     public let compareSha: String?
+    public let runningEdits: Int
+    public let runningQuestions: Int
+
+    public var hasRunningAgents: Bool {
+        runningEdits > 0 || runningQuestions > 0
+    }
 
     public init(
         id: String,
@@ -170,7 +176,9 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
         registered: Bool,
         updatedAt: String,
         compareRef: String? = nil,
-        compareSha: String? = nil
+        compareSha: String? = nil,
+        runningEdits: Int = 0,
+        runningQuestions: Int = 0
     ) {
         self.id = id
         self.repoName = repoName
@@ -187,6 +195,29 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
         self.updatedAt = updatedAt
         self.compareRef = compareRef
         self.compareSha = compareSha
+        self.runningEdits = runningEdits
+        self.runningQuestions = runningQuestions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.repoName = try c.decode(String.self, forKey: .repoName)
+        self.repoPath = try c.decode(String.self, forKey: .repoPath)
+        self.branch = try c.decode(String.self, forKey: .branch)
+        self.baseRef = try c.decode(String.self, forKey: .baseRef)
+        self.headSha = try c.decode(String.self, forKey: .headSha)
+        self.shortHead = try c.decode(String.self, forKey: .shortHead)
+        self.commitCount = try c.decodeIfPresent(Int.self, forKey: .commitCount) ?? 0
+        self.approved = try c.decodeIfPresent(Int.self, forKey: .approved) ?? 0
+        self.rejected = try c.decodeIfPresent(Int.self, forKey: .rejected) ?? 0
+        self.pending = try c.decodeIfPresent(Int.self, forKey: .pending) ?? 0
+        self.registered = try c.decodeIfPresent(Bool.self, forKey: .registered) ?? false
+        self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+        self.compareRef = try c.decodeIfPresent(String.self, forKey: .compareRef)
+        self.compareSha = try c.decodeIfPresent(String.self, forKey: .compareSha)
+        self.runningEdits = try c.decodeIfPresent(Int.self, forKey: .runningEdits) ?? 0
+        self.runningQuestions = try c.decodeIfPresent(Int.self, forKey: .runningQuestions) ?? 0
     }
 }
 

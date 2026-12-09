@@ -314,7 +314,7 @@ final class RevueAPIClient: Sendable {
     }
 
     func getEditJob(reviewId: String, jobId: String) async throws -> AgentEditJob {
-        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/edits/\(jobId)"), timeoutInterval: 15)
+        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/edits/\(jobId)"), timeoutInterval: 8)
         return try await decode(AgentEditJob.self, from: req)
     }
 
@@ -380,7 +380,7 @@ final class RevueAPIClient: Sendable {
     }
 
     func getQuestion(reviewId: String, questionId: String) async throws -> AgentQuestion {
-        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)"), timeoutInterval: 15)
+        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)"), timeoutInterval: 8)
         return try await decode(AgentQuestion.self, from: req)
     }
 

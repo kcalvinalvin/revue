@@ -16,8 +16,11 @@ struct AgentQuestionSheetView: View {
     let onQuestionUpdated: @MainActor (AgentQuestion) -> Void
     let onQuestionDeleted: (@MainActor (String) -> Void)?
     let onSwitchToFix: (@MainActor (LineCommentAnchor) -> Void)?
+    let onActiveQuestionChanged: (@MainActor (String?) -> Void)?
+    let onDismissed: (@MainActor () -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var speech = SpeechDictationController()
 
     @State private var activeQuestion: AgentQuestion?
@@ -29,6 +32,7 @@ struct AgentQuestionSheetView: View {
     @State private var isCancelling = false
     @State private var submitError: String?
     @State private var copiedTurnID: String?
+    @State private var foregroundTick: Int = 0
     @FocusState private var isComposerFocused: Bool
     @FocusState private var isFollowUpFocused: Bool
 
@@ -66,7 +70,9 @@ struct AgentQuestionSheetView: View {
         initialBackend: String,
         onQuestionUpdated: @escaping @MainActor (AgentQuestion) -> Void,
         onQuestionDeleted: (@MainActor (String) -> Void)? = nil,
-        onSwitchToFix: (@MainActor (LineCommentAnchor) -> Void)? = nil
+        onSwitchToFix: (@MainActor (LineCommentAnchor) -> Void)? = nil,
+        onActiveQuestionChanged: (@MainActor (String?) -> Void)? = nil,
+        onDismissed: (@MainActor () -> Void)? = nil
     ) {
         self.reviewId = reviewId
         self.anchor = anchor
@@ -78,6 +84,8 @@ struct AgentQuestionSheetView: View {
         self.onQuestionUpdated = onQuestionUpdated
         self.onQuestionDeleted = onQuestionDeleted
         self.onSwitchToFix = onSwitchToFix
+        self.onActiveQuestionChanged = onActiveQuestionChanged
+        self.onDismissed = onDismissed
         _activeQuestion = State(initialValue: initialQuestion)
         _localExistingQuestions = State(initialValue: existingQuestions)
         let preferred = initialQuestion?.backend ?? initialBackend
@@ -169,11 +177,23 @@ struct AgentQuestionSheetView: View {
                     }
                 }
             }
+            .onAppear {
+                onActiveQuestionChanged?(activeQuestion?.id)
+            }
+            .onChange(of: activeQuestion?.id) { _, newID in
+                onActiveQuestionChanged?(newID)
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    foregroundTick += 1
+                }
+            }
             .onDisappear {
                 speech.stopRecording()
+                onDismissed?()
             }
-            .task(id: "\(activeQuestion?.id ?? ""):\(activeQuestion?.isRunning ?? false)") {
-                await pollActiveQuestionLoop()
+            .task(id: "\(activeQuestion?.id ?? ""):\(activeQuestion?.isRunning ?? false):\(foregroundTick)") {
+                await syncAndPollActiveQuestion()
             }
         }
     }
@@ -932,18 +952,24 @@ struct AgentQuestionSheetView: View {
         isComposerFocused = false
         isSubmitting = true
         submitError = nil
+        let backend = selectedBackend
         Task {
             defer { isSubmitting = false }
             do {
-                let started = try await api.startQuestion(
-                    reviewId: reviewId,
-                    backend: selectedBackend,
-                    anchor: anchor,
-                    question: text
-                )
+                let started = try await RevueBackgroundTask.run(name: "RevueStartQuestion") {
+                    try await api.startQuestion(
+                        reviewId: reviewId,
+                        backend: backend,
+                        anchor: anchor,
+                        question: text
+                    )
+                }
                 questionText = ""
                 activeQuestion = started
                 upsertLocalQuestion(started)
+                // Persist immediately (before any next SwiftUI render frame) in case the user
+                // switched apps while the POST completed inside RevueBackgroundTask.
+                onActiveQuestionChanged?(started.id)
                 onQuestionUpdated(started)
             } catch {
                 submitError = error.localizedDescription
@@ -958,15 +984,19 @@ struct AgentQuestionSheetView: View {
         isFollowUpFocused = false
         isSubmitting = true
         submitError = nil
+        let backend = selectedBackend
+        let questionID = q.id
         Task {
             defer { isSubmitting = false }
             do {
-                let updated = try await api.askFollowUp(
-                    reviewId: reviewId,
-                    questionId: q.id,
-                    backend: selectedBackend,
-                    question: text
-                )
+                let updated = try await RevueBackgroundTask.run(name: "RevueFollowUpQuestion") {
+                    try await api.askFollowUp(
+                        reviewId: reviewId,
+                        questionId: questionID,
+                        backend: backend,
+                        question: text
+                    )
+                }
                 followUpText = ""
                 activeQuestion = updated
                 upsertLocalQuestion(updated)
@@ -1015,8 +1045,30 @@ struct AgentQuestionSheetView: View {
         }
     }
 
-    private func pollActiveQuestionLoop() async {
+    private func syncAndPollActiveQuestion() async {
+        guard let initial = activeQuestion else { return }
+        // Always perform an immediate fetch on appear / foreground resume so answers
+        // completed while Revue was backgrounded appear instantly without waiting on a stale socket.
+        do {
+            let latest = try await api.getQuestion(reviewId: reviewId, questionId: initial.id)
+            guard !Task.isCancelled else { return }
+            if activeQuestion?.id == latest.id && latest != activeQuestion {
+                activeQuestion = latest
+                upsertLocalQuestion(latest)
+                onQuestionUpdated(latest)
+            }
+            if !latest.isRunning {
+                return
+            }
+        } catch {
+            if !initial.isRunning {
+                return
+            }
+        }
+
         while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
             guard let cur = activeQuestion, cur.isRunning else { return }
             do {
                 let latest = try await api.getQuestion(reviewId: reviewId, questionId: cur.id)
@@ -1032,7 +1084,6 @@ struct AgentQuestionSheetView: View {
             } catch {
                 // Tolerate transient tailnet hiccups while polling.
             }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
     }
 

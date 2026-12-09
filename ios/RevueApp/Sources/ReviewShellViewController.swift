@@ -37,7 +37,7 @@ private struct ActiveDiffContext: Sendable {
 final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIGestureRecognizerDelegate {
     private let target: SelectedReviewTarget
     private let api: RevueAPIClient
-    private let onDismissToInbox: (() -> Void)?
+    private let onDismissToInbox: (@MainActor () -> Void)?
 
     private var liveReviewID: String?
     private var liveDetail: ReviewDetail?
@@ -78,6 +78,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private var bannerDismissedQuestionID: String?
     private var pollingQuestionID: String?
     private var questionPollTask: Task<Void, Never>?
+    private var pendingRestoreCommitSha: String?
+    private var pendingRestoreQuestionId: String?
+    private var openQuestionSheetID: String?
+    private var foregroundSyncTask: Task<Void, Never>?
 
     // Inline diff hunk context expansion state (memory-only, per scope)
     private var displayedEffectiveScopeKey: String?
@@ -204,11 +208,19 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private var railKeyDownAt: [ObjectIdentifier: CFTimeInterval] = [:]
 
-    init(target: SelectedReviewTarget = .bundledBTCD, serverURL: String? = nil, onDismissToInbox: (() -> Void)? = nil) {
+    init(
+        target: SelectedReviewTarget = .bundledBTCD,
+        serverURL: String? = nil,
+        restoreCommitSha: String? = nil,
+        restoreQuestionId: String? = nil,
+        onDismissToInbox: (@MainActor () -> Void)? = nil
+    ) {
         let loadedPreferences = ReaderPreferencesStore.load()
         let initialTunables = loadedPreferences.applying(to: .default)
         self.target = target
         self.api = RevueAPIClient(baseURLString: serverURL)
+        self.pendingRestoreCommitSha = restoreCommitSha
+        self.pendingRestoreQuestionId = restoreQuestionId
         self.onDismissToInbox = onDismissToInbox
         self.preferences = loadedPreferences
         self.tunables = initialTunables
@@ -307,6 +319,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     override func viewDidLoad() {
         super.viewDidLoad()
         buildUI()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
         switch target {
         case .bundledBTCD:
             loadBundledFixture()
@@ -314,10 +332,70 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             refreshAllUI()
         case let .live(summary):
             liveReviewID = summary.id
+            ReviewSessionStore.save(
+                reviewId: summary.id,
+                commitSha: pendingRestoreCommitSha,
+                activeQuestionId: pendingRestoreQuestionId,
+                serverURL: api.baseURLString
+            )
             scopeLabel.text = "Loading \(summary.repoName) @ \(summary.branch)..."
             loadingOverlay.startAnimating()
             Task { await loadLiveReview(id: summary.id) }
         }
+    }
+
+    @objc private func handleAppWillEnterForeground() {
+        guard let reviewID = liveReviewID else { return }
+        // Restart local polling loops immediately on foreground resume so we never wait
+        // on a TCP/Tailscale socket that iOS suspended in the background.
+        editPollTask?.cancel()
+        editPollTask = nil
+        questionPollTask?.cancel()
+        questionPollTask = nil
+        pollingQuestionID = nil
+
+        foregroundSyncTask?.cancel()
+        foregroundSyncTask = Task { [weak self] in
+            await self?.syncAfterForegroundResume(reviewID: reviewID)
+        }
+    }
+
+    private func syncAfterForegroundResume(reviewID: String) async {
+        let prevHeadSha = liveDetail?.headSha
+        let hadRunningEdit = (bannerJob?.isRunning == true) || recentEditJobs.contains(where: \.isRunning)
+        let hadRunningQuestion = (bannerQuestion?.isRunning == true) || reviewQuestions.contains(where: \.isRunning)
+
+        await refreshAgentState(
+            reviewID: reviewID,
+            isInitialLoad: false,
+            surfaceRecentCompletions: hadRunningEdit || hadRunningQuestion
+        )
+        guard !Task.isCancelled else { return }
+
+        if let prevHeadSha,
+           let latestSucceeded = recentEditJobs.first(where: { $0.status == "succeeded" && $0.revertible }),
+           let newHead = latestSucceeded.newHeadSha,
+           !newHead.isEmpty,
+           newHead != prevHeadSha {
+            let focusComment = latestSucceeded.comments.first
+            await reloadReviewAfterBranchMutation(
+                targetCommitSha: latestSucceeded.newCommitSha,
+                focusFilePath: focusComment?.filePath,
+                focusLine: focusComment?.line,
+                focusIsCommitMessage: focusComment?.isCommitMessage ?? (latestSucceeded.backend == "direct")
+            )
+        }
+    }
+
+    private func persistSessionContinuity() {
+        guard let reviewID = liveReviewID else { return }
+        let sha = activeCommitSHA()
+        ReviewSessionStore.save(
+            reviewId: reviewID,
+            commitSha: sha.isEmpty ? nil : sha,
+            activeQuestionId: openQuestionSheetID,
+            serverURL: api.baseURLString
+        )
     }
 
     override func viewSafeAreaInsetsDidChange() {
@@ -378,8 +456,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     newState.decisions[i] = d
                 }
             }
-            // Start on first undecided commit if one exists
-            if let firstPending = detail.commits.firstIndex(where: { $0.decision == "undecided" }) {
+            // Restore saved commit if available, otherwise start on first undecided commit.
+            if let savedSha = pendingRestoreCommitSha,
+               let matchIdx = detail.commits.firstIndex(where: { $0.sha == savedSha }) {
+                newState.commitIndex = matchIdx
+                pendingRestoreCommitSha = nil
+            } else if let firstPending = detail.commits.firstIndex(where: { $0.decision == "undecided" }) {
                 newState.commitIndex = firstPending
             }
             state = newState
@@ -390,7 +472,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             if let configuredCmp = detail.compareRef, !configuredCmp.isEmpty {
                 await activateComparison(against: configuredCmp, directOnly: false, silentFallback: true)
             }
-            await refreshAgentState(reviewID: id)
+            await refreshAgentState(reviewID: id, isInitialLoad: true, surfaceRecentCompletions: true)
+            persistSessionContinuity()
         } catch {
             liveDetail = nil
             loadingContextGaps.removeAll()
@@ -2984,6 +3067,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             diveStack.removeAll()
             rebuildDisplayMap()
             codeCanvas.setContentOffset(.zero, animated: false)
+            persistSessionContinuity()
         }
         if state.pane != prevPane {
             triggerLivePeekIfNeeded()
@@ -3194,6 +3278,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     @objc private func tapInbox() {
         editPollTask?.cancel()
         questionPollTask?.cancel()
+        foregroundSyncTask?.cancel()
         peekTask?.cancel()
         compareTask?.cancel()
         undoToastTask?.cancel()
@@ -4781,7 +4866,13 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     // MARK: - Line Comments & Live Agent Commit Editing
 
-    private func refreshAgentState(reviewID: String) async {
+    private func refreshAgentState(
+        reviewID: String,
+        isInitialLoad: Bool = false,
+        surfaceRecentCompletions: Bool = false
+    ) async {
+        let nowEpoch = Date().timeIntervalSince1970
+
         if let resp = try? await api.listAgentBackends() {
             availableBackends = resp.backends
             if !resp.defaultBackend.isEmpty {
@@ -4797,11 +4888,17 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 bannerJob = running
                 bannerDismissedJobID = nil
                 startPollingEditJob(jobId: running.id)
-            } else if let latest = jobs.first,
-                      latest.id != bannerDismissedJobID,
-                      (latest.status == "succeeded" || latest.status == "failed"),
-                      bannerJob?.id == latest.id {
-                bannerJob = latest
+            } else if let latest = jobs.first, latest.id != bannerDismissedJobID {
+                let isSameBanner = (bannerJob?.id == latest.id)
+                let finishedRecently = surfaceRecentCompletions && ReviewSessionContinuity.shouldSurfaceRecentCompletion(
+                    status: latest.status,
+                    completedAtISO: latest.completedAt,
+                    updatedAtISO: latest.updatedAt,
+                    nowEpochSec: nowEpoch
+                )
+                if (latest.status == "succeeded" || latest.status == "failed") && (isSameBanner || finishedRecently) {
+                    bannerJob = latest
+                }
             }
         }
         if let questions = try? await api.listQuestions(reviewId: reviewID) {
@@ -4810,13 +4907,50 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 bannerQuestion = runningQ
                 bannerDismissedQuestionID = nil
                 startPollingQuestion(questionId: runningQ.id)
-            } else if let latestQ = questions.first,
-                      latestQ.id != bannerDismissedQuestionID,
-                      bannerQuestion?.id == latestQ.id {
-                bannerQuestion = latestQ
+            } else if let latestQ = questions.first, latestQ.id != bannerDismissedQuestionID {
+                let isSameBanner = (bannerQuestion?.id == latestQ.id)
+                let finishedRecently = surfaceRecentCompletions && ReviewSessionContinuity.shouldSurfaceRecentCompletion(
+                    status: latestQ.status,
+                    completedAtISO: latestQ.completedAt,
+                    updatedAtISO: latestQ.updatedAt,
+                    nowEpochSec: nowEpoch
+                )
+                if isSameBanner || finishedRecently {
+                    bannerQuestion = latestQ
+                }
             }
         }
+
+        if isInitialLoad, let savedSha = pendingRestoreCommitSha {
+            pendingRestoreCommitSha = nil
+            if let detail = liveDetail,
+               let resolvedIdx = ReviewSessionContinuity.resolveRestoredCommitIndex(
+                   commitSHAs: detail.commits.map(\.sha),
+                   savedCommitSha: savedSha,
+                   recentEditJobs: recentEditJobs
+               ),
+               resolvedIdx != state.commitIndex {
+                state.commitIndex = resolvedIdx
+                rebuildDisplayMap()
+            }
+        }
+
         refreshAllUI()
+
+        if isInitialLoad, let restoreQID = pendingRestoreQuestionId {
+            pendingRestoreQuestionId = nil
+            if presentedViewController == nil,
+               let restoredQ = reviewQuestions.first(where: { $0.id == restoreQID }) {
+                bannerQuestion = restoredQ
+                bannerDismissedQuestionID = nil
+                let qAnchor = anchorForQuestion(restoredQ)
+                presentQuestionSheet(
+                    anchor: qAnchor,
+                    initialQuestion: restoredQ,
+                    existingQuestions: questionsForCurrentCommit()
+                )
+            }
+        }
     }
 
     private func canEditCurrentView() -> Bool {
@@ -5093,6 +5227,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             switchToFixHandler = nil
         }
 
+        openQuestionSheetID = initialQuestion?.id
+        persistSessionContinuity()
+
         let sheet = AgentQuestionSheetView(
             reviewId: reviewID,
             anchor: anchor,
@@ -5107,7 +5244,17 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             onQuestionDeleted: { [weak self] deletedID in
                 self?.handleQuestionDeleted(questionId: deletedID)
             },
-            onSwitchToFix: switchToFixHandler
+            onSwitchToFix: switchToFixHandler,
+            onActiveQuestionChanged: { [weak self] activeID in
+                guard let self else { return }
+                self.openQuestionSheetID = activeID
+                self.persistSessionContinuity()
+            },
+            onDismissed: { [weak self] in
+                guard let self else { return }
+                self.openQuestionSheetID = nil
+                self.persistSessionContinuity()
+            }
         )
 
         let host = UIHostingController(rootView: sheet)
@@ -5160,13 +5307,15 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             isSubmittingDisabledReason: disabledReason,
             onFixNow: { [weak self] instruction, backend in
                 guard let self else { return }
-                let job = try await self.api.startInlineEdit(
-                    reviewId: reviewID,
-                    expectedHeadSha: expectedHead,
-                    backend: backend,
-                    anchor: anchor,
-                    instruction: instruction
-                )
+                let job = try await RevueBackgroundTask.run(name: "RevueStartInlineEdit") {
+                    try await self.api.startInlineEdit(
+                        reviewId: reviewID,
+                        expectedHeadSha: expectedHead,
+                        backend: backend,
+                        anchor: anchor,
+                        instruction: instruction
+                    )
+                }
                 self.acceptStartedEditJob(job)
             },
             onQueueComment: { [weak self] instruction in
@@ -5183,12 +5332,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             },
             onAskInstead: { [weak self] questionText, backend in
                 guard let self else { return }
-                let started = try await self.api.startQuestion(
-                    reviewId: reviewID,
-                    backend: backend,
-                    anchor: anchor,
-                    question: questionText
-                )
+                let started = try await RevueBackgroundTask.run(name: "RevueStartQuestion") {
+                    try await self.api.startQuestion(
+                        reviewId: reviewID,
+                        backend: backend,
+                        anchor: anchor,
+                        question: questionText
+                    )
+                }
                 self.acceptStartedQuestion(started)
                 let matching = self.questionsMatching(anchor: anchor)
                 if self.presentedViewController != nil {
@@ -5535,6 +5686,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             }
             state.scrollY = targetY
             refreshAllUI(targetScrollY: targetY)
+            persistSessionContinuity()
         } catch {
             refreshAllUI()
         }

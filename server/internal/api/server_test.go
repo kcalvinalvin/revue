@@ -339,3 +339,28 @@ func TestStage2EndToEndRegisterReviewAskDecide(t *testing.T) {
 		t.Fatalf("want 400 for invalid against ref, got %d", resp.StatusCode)
 	}
 }
+
+func TestServerCloseUnblocksSSEForGracefulShutdown(t *testing.T) {
+	srv := NewServer(Config{HeartbeatInterval: 5 * time.Second})
+	ts := httptest.NewUnstartedServer(srv)
+	ts.Start()
+
+	resp, err := http.Get(ts.URL + "/v1/events?after=0")
+	if err != nil {
+		t.Fatalf("open SSE: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Closing srv must release the active SSE handler immediately so http.Server.Shutdown
+	// does not hang waiting for open event streams on revued restart.
+	srv.Close()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := ts.Config.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("http.Server.Shutdown blocked after srv.Close(): %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("expected prompt SSE shutdown, took %v", elapsed)
+	}
+}

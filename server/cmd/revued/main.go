@@ -1,14 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/kcalvinalvin/revue/server/internal/agentedit"
@@ -22,6 +26,7 @@ import (
 
 func main() {
 	home, _ := os.UserHomeDir()
+	runWorkerDir := flag.String("run-worker", "", "internal: execute one detached agent run directory and exit")
 	listen := flag.String("listen", "127.0.0.1:8790", "loopback listen address")
 	stateDir := flag.String("state", filepath.Join(home, ".local/share/revue"), "durable state directory")
 	scanRootsCSV := flag.String("scan-roots", filepath.Join(home, "bitcoin-projects"), "comma-separated directories to auto-discover git repos")
@@ -37,6 +42,13 @@ func main() {
 	whisperURL := flag.String("whisper-url", "http://127.0.0.1:8791", "loopback whisper-server URL for POST /v1/transcribe (empty disables)")
 	whisperModel := flag.String("whisper-model", "large-v3-turbo-q8_0", "display name of the whisper model served at -whisper-url")
 	flag.Parse()
+
+	if dir := strings.TrimSpace(*runWorkerDir); dir != "" {
+		if err := agentedit.RunWorker(dir); err != nil {
+			log.Fatalf("revued worker %s: %v", dir, err)
+		}
+		return
+	}
 
 	var fix *diff.ReviewFixture
 	if *fixturePath != "" {
@@ -116,7 +128,36 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	fmt.Printf("revued (Stage 2+Edit) listening on http://%s (state=%s, scan=%s, agent=%s, whisper=%s)\n", *listen, *stateDir, *scanRootsCSV, agentMgr.DefaultBackend(), strings.TrimSpace(*whisperURL))
-	log.Fatal(httpSrv.ListenAndServe())
+
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stopSignals()
+
+	serveErrCh := make(chan error, 1)
+	go func() {
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErrCh <- err
+		}
+		close(serveErrCh)
+	}()
+
+	select {
+	case err := <-serveErrCh:
+		if err != nil {
+			log.Fatalf("http server: %v", err)
+		}
+	case <-sigCtx.Done():
+		log.Printf("revued shutting down gracefully (detached agents continue running)...")
+		// Unblock any open SSE / long-poll /v1/events streams first so HTTP shutdown returns promptly.
+		srv.Close()
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = httpSrv.Shutdown(httpCtx)
+		httpCancel()
+
+		// Give agentMgr its own independent budget so HTTP draining never starves critical git-apply completion.
+		agentCtx, agentCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		agentMgr.Shutdown(agentCtx)
+		agentCancel()
+	}
 }
 
 func splitCSV(s string) []string {

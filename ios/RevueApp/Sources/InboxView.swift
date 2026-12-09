@@ -16,11 +16,16 @@ enum SelectedReviewTarget: Identifiable, Sendable {
 }
 
 struct InboxView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var serverURL: String = UserDefaults.standard.string(forKey: RevueAPIClient.serverURLDefaultsKey) ?? RevueAPIClient.defaultServerURL
     @State private var reviews: [ReviewSummary] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var activeTarget: SelectedReviewTarget?
+    @State private var pendingRestoreCommitSha: String?
+    @State private var pendingRestoreQuestionId: String?
+    @State private var hasAttemptedSessionRestore = false
     @State private var showSettings = false
 
     @State private var draftServerURL: String = ""
@@ -80,6 +85,8 @@ struct InboxView: View {
                     } else {
                         ForEach(reviews) { rev in
                             Button {
+                                pendingRestoreCommitSha = nil
+                                pendingRestoreQuestionId = nil
                                 activeTarget = .live(rev)
                             } label: {
                                 HStack {
@@ -92,6 +99,24 @@ struct InboxView: View {
                                                     .padding(.vertical, 2)
                                                     .background(Color.cyan.opacity(0.22))
                                                     .foregroundStyle(.cyan)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                            }
+                                            if rev.runningQuestions > 0 {
+                                                Text(rev.runningQuestions > 1 ? "ASKING (\(rev.runningQuestions))" : "ASKING")
+                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.indigo.opacity(0.28))
+                                                    .foregroundStyle(.indigo)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                            }
+                                            if rev.runningEdits > 0 {
+                                                Text("EDITING")
+                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.teal.opacity(0.28))
+                                                    .foregroundStyle(.teal)
                                                     .clipShape(RoundedRectangle(cornerRadius: 4))
                                             }
                                             if let cmpRef = rev.compareRef, !cmpRef.isEmpty {
@@ -182,6 +207,11 @@ struct InboxView: View {
             .task {
                 savedDefaultFontSizePt = ReaderPreferencesStore.load().defaultFontSizePt
                 await refreshInbox()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active && activeTarget == nil {
+                    Task { await refreshInbox(silent: true) }
+                }
             }
             .sheet(isPresented: $showSettings) {
                 NavigationStack {
@@ -321,7 +351,15 @@ struct InboxView: View {
                 }
             }
             .fullScreenCover(item: $activeTarget) { target in
-                ReviewReaderCover(target: target, serverURL: serverURL) {
+                ReviewReaderCover(
+                    target: target,
+                    serverURL: serverURL,
+                    restoreCommitSha: pendingRestoreCommitSha,
+                    restoreQuestionId: pendingRestoreQuestionId
+                ) {
+                    ReviewSessionStore.clear()
+                    pendingRestoreCommitSha = nil
+                    pendingRestoreQuestionId = nil
                     activeTarget = nil
                     savedDefaultFontSizePt = ReaderPreferencesStore.load().defaultFontSizePt
                     Task { await refreshInbox() }
@@ -394,27 +432,57 @@ struct InboxView: View {
         URL(string: serverURL)?.host ?? serverURL
     }
 
-    private func refreshInbox() async {
-        isLoading = true
+    private func refreshInbox(silent: Bool = false) async {
+        if !silent {
+            isLoading = true
+        }
         defer { isLoading = false }
         let client = RevueAPIClient(baseURLString: serverURL)
         do {
             let list = try await client.listReviews()
             reviews = list
             errorMessage = nil
+            restoreSavedSessionIfNeeded(from: list)
         } catch {
-            errorMessage = "Offline or unreachable: \(error.localizedDescription)"
+            if !silent {
+                errorMessage = "Offline or unreachable: \(error.localizedDescription)"
+            }
         }
+    }
+
+    private func restoreSavedSessionIfNeeded(from list: [ReviewSummary]) {
+        guard !hasAttemptedSessionRestore, activeTarget == nil else { return }
+        hasAttemptedSessionRestore = true
+        guard let snap = ReviewSessionStore.load(),
+              ReviewSessionContinuity.isRestorable(
+                  snapshot: snap,
+                  currentServerURL: serverURL,
+                  nowEpochSec: Date().timeIntervalSince1970
+              ),
+              let match = list.first(where: { $0.id == snap.reviewId }) else {
+            return
+        }
+        pendingRestoreCommitSha = snap.commitSha
+        pendingRestoreQuestionId = snap.activeQuestionId
+        activeTarget = .live(match)
     }
 }
 
 private struct ReviewReaderCover: UIViewControllerRepresentable {
     let target: SelectedReviewTarget
     let serverURL: String
-    let onDismiss: () -> Void
+    let restoreCommitSha: String?
+    let restoreQuestionId: String?
+    let onDismiss: @MainActor () -> Void
 
     func makeUIViewController(context: Context) -> ReviewShellViewController {
-        ReviewShellViewController(target: target, serverURL: serverURL, onDismissToInbox: onDismiss)
+        ReviewShellViewController(
+            target: target,
+            serverURL: serverURL,
+            restoreCommitSha: restoreCommitSha,
+            restoreQuestionId: restoreQuestionId,
+            onDismissToInbox: onDismiss
+        )
     }
 
     func updateUIViewController(_ uiViewController: ReviewShellViewController, context: Context) {}

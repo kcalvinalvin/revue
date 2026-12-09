@@ -51,9 +51,17 @@ type Job struct {
 	DiffStat       string               `json:"diffStat,omitempty"`
 	Error          string               `json:"error,omitempty"`
 	Revertible     bool                 `json:"revertible"`
+	RunID          string               `json:"runId,omitempty"`
+	MsgFileName    string               `json:"msgFileName,omitempty"`
 	CreatedAt      string               `json:"createdAt"`
 	UpdatedAt      string               `json:"updatedAt"`
 	CompletedAt    string               `json:"completedAt,omitempty"`
+}
+
+// ReviewAgentCounts reports how many edit jobs and read-only questions are currently active for a review.
+type ReviewAgentCounts struct {
+	RunningEdits     int
+	RunningQuestions int
 }
 
 // StartEditRequest launches an agent edit on a target commit using either an inline comment,
@@ -88,6 +96,7 @@ type Config struct {
 	StateDir       string
 	Reviews        *review.Manager
 	Runner         Runner
+	DetachedRunner *DetachedRunner
 	DefaultBackend string
 	DefaultModel   string
 	Timeout        time.Duration
@@ -99,20 +108,29 @@ type Manager struct {
 	stateDir       string
 	reviews        *review.Manager
 	runner         Runner
+	detached       *DetachedRunner
 	defaultBackend string
 	defaultModel   string
 	timeout        time.Duration
 	onEvent        func(kind, message string)
 
-	mu              sync.Mutex
-	activeRepo      map[string]string             // repoPath -> running edit jobID
-	cancels         map[string]context.CancelFunc // edit jobID -> cancel func
-	activeQuestions map[string]bool               // questionID -> currently running
-	questionCancels map[string]context.CancelFunc // questionID -> cancel func
-	repoOps         map[string]*sync.Mutex        // repoPath -> serialized git mutation lock
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
+	watcherWG    sync.WaitGroup
+	criticalWG   sync.WaitGroup
+
+	mu                    sync.Mutex
+	activeRepo            map[string]string             // repoPath -> running edit jobID
+	activeEditReviews     map[string]string             // edit jobID -> reviewID
+	cancels               map[string]context.CancelFunc // edit jobID -> cancel func
+	activeQuestions       map[string]bool               // questionID -> currently running
+	activeQuestionReviews map[string]string             // questionID -> reviewID
+	questionCancels       map[string]context.CancelFunc // questionID -> cancel func
+	repoOps               map[string]*sync.Mutex        // repoPath -> serialized git mutation lock
 }
 
-// NewManager creates an agent edit Manager and reconciles any leftover state from a previous crash.
+// NewManager creates an agent edit Manager and reattaches to any detached agent workers
+// still running (or recently completed) across a revued restart.
 func NewManager(cfg Config) (*Manager, error) {
 	if cfg.Reviews == nil {
 		return nil, fmt.Errorf("review manager is required")
@@ -127,11 +145,18 @@ func NewManager(cfg Config) (*Manager, error) {
 	if err := os.MkdirAll(filepath.Join(stateDir, "questions"), 0700); err != nil {
 		return nil, err
 	}
+	if err := os.MkdirAll(filepath.Join(stateDir, "agent-runs"), 0700); err != nil {
+		return nil, err
+	}
 	defBackend, err := NormalizeBackend(cfg.DefaultBackend, "agy")
 	if err != nil {
 		return nil, err
 	}
 	runner := cfg.Runner
+	detached := cfg.DetachedRunner
+	if detached == nil && runner == nil {
+		detached = newDetachedRunner(stateDir)
+	}
 	if runner == nil {
 		runner = CLIRunner{}
 	}
@@ -141,22 +166,78 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 
 	m := &Manager{
-		stateDir:        stateDir,
-		reviews:         cfg.Reviews,
-		runner:          runner,
-		defaultBackend:  defBackend,
-		defaultModel:    strings.TrimSpace(cfg.DefaultModel),
-		timeout:         timeout,
-		onEvent:         cfg.OnEvent,
-		activeRepo:      make(map[string]string),
-		cancels:         make(map[string]context.CancelFunc),
-		activeQuestions: make(map[string]bool),
-		questionCancels: make(map[string]context.CancelFunc),
-		repoOps:         make(map[string]*sync.Mutex),
+		stateDir:              stateDir,
+		reviews:               cfg.Reviews,
+		runner:                runner,
+		detached:              detached,
+		defaultBackend:        defBackend,
+		defaultModel:          strings.TrimSpace(cfg.DefaultModel),
+		timeout:               timeout,
+		onEvent:               cfg.OnEvent,
+		shutdownCh:            make(chan struct{}),
+		activeRepo:            make(map[string]string),
+		activeEditReviews:     make(map[string]string),
+		cancels:               make(map[string]context.CancelFunc),
+		activeQuestions:       make(map[string]bool),
+		activeQuestionReviews: make(map[string]string),
+		questionCancels:       make(map[string]context.CancelFunc),
+		repoOps:               make(map[string]*sync.Mutex),
 	}
-	m.recoverInterruptedJobs()
-	m.recoverInterruptedQuestions()
+	m.reattachRunningJobs()
+	m.reattachRunningQuestions()
+	m.pruneOrphanedRunDirs()
 	return m, nil
+}
+
+// Shutdown detaches from all running external agent workers WITHOUT cancelling or killing them,
+// while waiting for brief in-flight git-apply critical sections and watcher detach to finish.
+func (m *Manager) Shutdown(ctx context.Context) {
+	m.shutdownOnce.Do(func() {
+		close(m.shutdownCh)
+	})
+	done := make(chan struct{})
+	go func() {
+		m.criticalWG.Wait()
+		m.watcherWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+func (m *Manager) isShuttingDown() bool {
+	select {
+	case <-m.shutdownCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// ActiveCountsByReview returns a snapshot of currently running edit jobs and questions per reviewID.
+func (m *Manager) ActiveCountsByReview() map[string]ReviewAgentCounts {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]ReviewAgentCounts)
+	for _, revID := range m.activeEditReviews {
+		if revID == "" {
+			continue
+		}
+		c := out[revID]
+		c.RunningEdits++
+		out[revID] = c
+	}
+	for _, revID := range m.activeQuestionReviews {
+		if revID == "" {
+			continue
+		}
+		c := out[revID]
+		c.RunningQuestions++
+		out[revID] = c
+	}
+	return out
 }
 
 // SetEventHandler sets or replaces the server event publication callback.
@@ -178,6 +259,9 @@ func (m *Manager) DefaultBackend() string {
 
 // StartEdit validates git preconditions, persists a Job, and starts the isolated edit asynchronously.
 func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditRequest) (Job, error) {
+	if m.isShuttingDown() {
+		return Job{}, ErrDetached
+	}
 	reg, err := m.reviews.ResolveReview(ctx, reviewID)
 	if err != nil {
 		return Job{}, err
@@ -202,6 +286,7 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 	}
 	jobID := newJobID()
 	m.activeRepo[repoKey] = jobID
+	m.activeEditReviews[jobID] = reviewID
 	m.mu.Unlock()
 
 	releaseActive := true
@@ -211,6 +296,7 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 			if m.activeRepo[repoKey] == jobID {
 				delete(m.activeRepo, repoKey)
 			}
+			delete(m.activeEditReviews, jobID)
 			m.mu.Unlock()
 		}
 	}()
@@ -337,7 +423,15 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 	}
 	_ = m.reviews.UpdateCommentsStatus(ctx, reviewID, commentIDs, "running", jobID, "", "")
 
-	runCtx, cancel := context.WithTimeout(context.Background(), m.timeout)
+	var (
+		runCtx context.Context
+		cancel context.CancelFunc
+	)
+	if m.detached != nil {
+		runCtx, cancel = context.WithCancel(context.Background())
+	} else {
+		runCtx, cancel = context.WithTimeout(context.Background(), m.timeout)
+	}
 	m.mu.Lock()
 	m.cancels[jobID] = cancel
 	m.mu.Unlock()
@@ -345,7 +439,8 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 	releaseActive = false
 	m.emit("agent_edit_started", reviewID+":"+jobID)
 
-	go m.executeJob(runCtx, cancel, reg, meta, job)
+	m.watcherWG.Add(1)
+	go m.executeJob(runCtx, cancel, reg, meta, job, false)
 
 	return job, nil
 }
@@ -683,28 +778,37 @@ func (m *Manager) RevertJob(ctx context.Context, reviewID, jobID string) (Job, e
 	return updated, nil
 }
 
-func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg review.RegisteredReview, meta commitMeta, job Job) {
+func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg review.RegisteredReview, meta commitMeta, job Job, reattached bool) {
+	defer m.watcherWG.Done()
 	defer cancel()
 	repoKey := job.RepoPath
 
 	var (
 		wtDir           string
+		runDir          string
 		worktreeCreated bool
+		detached        bool
 		cleanupOnce     sync.Once
 		releaseOnce     sync.Once
 	)
-	cleanupWorktree := func() {
+	cleanupArtifacts := func() {
 		cleanupOnce.Do(func() {
-			if !worktreeCreated || wtDir == "" {
+			if detached {
 				return
 			}
-			m.removeDetachedWorktree(repoKey, wtDir)
+			if worktreeCreated && wtDir != "" {
+				m.removeDetachedWorktree(repoKey, wtDir)
+			}
+			if runDir != "" {
+				_ = os.RemoveAll(runDir)
+			}
 		})
 	}
 	releaseActive := func() {
 		releaseOnce.Do(func() {
 			m.mu.Lock()
 			delete(m.cancels, job.ID)
+			delete(m.activeEditReviews, job.ID)
 			if m.activeRepo[repoKey] == job.ID {
 				delete(m.activeRepo, repoKey)
 			}
@@ -712,7 +816,7 @@ func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg
 		})
 	}
 	defer releaseActive()
-	defer cleanupWorktree()
+	defer cleanupArtifacts()
 
 	fail := func(err error, status string) {
 		msg := err.Error()
@@ -723,7 +827,7 @@ func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg
 			status = "failed"
 			msg = fmt.Sprintf("agent timed out after %s", m.timeout)
 		}
-		cleanupWorktree()
+		cleanupArtifacts()
 		releaseActive()
 		commentStatus := "failed"
 		if status == "cancelled" {
@@ -744,47 +848,113 @@ func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg
 		m.emit(evKind, job.ReviewID+":"+job.ID)
 	}
 
-	// 1. Create isolated detached worktree at targetSHA.
 	wtBase := filepath.Join(m.stateDir, "edit-worktrees")
-	if err := os.MkdirAll(wtBase, 0700); err != nil {
-		fail(fmt.Errorf("create worktree dir: %w", err), "failed")
-		return
-	}
 	wtDir = filepath.Join(wtBase, job.ID)
-	m.recordProgress(repoKey, job.ID, "worktree", fmt.Sprintf("Checking out %s in isolated worktree...", job.TargetShortSHA))
+	msgFileName := job.MsgFileName
 
-	if err := m.addDetachedWorktree(ctx, repoKey, wtDir, job.TargetSHA); err != nil {
-		fail(fmt.Errorf("create isolated worktree: %w", err), "failed")
-		return
-	}
-	worktreeCreated = true
+	var (
+		runRes RunResult
+		err    error
+	)
 
-	// 2. Prepare commit-message channel file (pre-populated when comments target the commit message)
-	// and invoke coding agent.
-	msgFileName := chooseCommitMsgFile(ctx, wtDir, job.ID)
-	hasMsgComment := hasCommitMessageComment(job.Comments)
-	hasCodeComment := hasCodeLineComment(job.Comments)
-	if hasMsgComment {
-		initialMsg := normalizeCommitMessage(meta.Body)
-		if err := os.WriteFile(filepath.Join(wtDir, msgFileName), []byte(initialMsg), 0600); err != nil {
-			fail(fmt.Errorf("prepare commit message file: %w", err), "failed")
+	if m.detached != nil && reattached && job.RunID != "" {
+		// Reattach to an existing detached worker launched before revued restarted.
+		worktreeCreated = fileExists(wtDir)
+		runDir = m.detached.RunDir(job.RunID)
+		if msgFileName == "" {
+			msgFileName = chooseCommitMsgFile(ctx, wtDir, job.ID)
+		}
+		if ensureErr := m.detached.EnsureWorkerRunning(ctx, m.shutdownCh, runDir); ensureErr != nil {
+			if errors.Is(ensureErr, ErrDetached) {
+				detached = true
+				return
+			}
+			fail(fmt.Errorf("resume detached edit worker: %w", ensureErr), "failed")
 			return
+		}
+		runRes, err = m.detached.AttachRun(ctx, m.shutdownCh, runDir, func(line string) {
+			m.recordProgress(repoKey, job.ID, "agent", line)
+		}, true)
+	} else {
+		// 1. Create isolated detached worktree at targetSHA.
+		if err := os.MkdirAll(wtBase, 0700); err != nil {
+			fail(fmt.Errorf("create worktree dir: %w", err), "failed")
+			return
+		}
+		if reattached && fileExists(wtDir) {
+			m.removeDetachedWorktree(repoKey, wtDir)
+		}
+		m.recordProgress(repoKey, job.ID, "worktree", fmt.Sprintf("Checking out %s in isolated worktree...", job.TargetShortSHA))
+
+		if err := m.addDetachedWorktree(ctx, repoKey, wtDir, job.TargetSHA); err != nil {
+			fail(fmt.Errorf("create isolated worktree: %w", err), "failed")
+			return
+		}
+		worktreeCreated = true
+
+		// 2. Prepare commit-message channel file (pre-populated when comments target the commit message)
+		// and invoke coding agent.
+		msgFileName = chooseCommitMsgFile(ctx, wtDir, job.ID)
+		hasMsgComment := hasCommitMessageComment(job.Comments)
+		hasCodeComment := hasCodeLineComment(job.Comments)
+		if hasMsgComment {
+			initialMsg := normalizeCommitMessage(meta.Body)
+			if err := os.WriteFile(filepath.Join(wtDir, msgFileName), []byte(initialMsg), 0600); err != nil {
+				fail(fmt.Errorf("prepare commit message file: %w", err), "failed")
+				return
+			}
+		}
+
+		prompt := buildEditPrompt(ctx, repoKey, wtDir, reg, meta, job.Comments, msgFileName, hasMsgComment, hasCodeComment)
+		runReq := RunRequest{
+			Backend: job.Backend,
+			Model:   job.Model,
+			Workdir: wtDir,
+			Prompt:  prompt,
+			OnProgress: func(line string) {
+				m.recordProgress(repoKey, job.ID, "agent", line)
+			},
+		}
+
+		if m.detached != nil {
+			spec, rd, prepErr := m.detached.PrepareRun("edit", runReq, m.timeout)
+			if prepErr != nil {
+				fail(prepErr, "failed")
+				return
+			}
+			runDir = rd
+			m.updateJob(repoKey, job.ID, func(j *Job) {
+				j.RunID = spec.RunID
+				j.MsgFileName = msgFileName
+				j.Stage = "agent"
+				j.appendProgress(fmt.Sprintf("Running %s on %s...", job.Backend, job.TargetShortSHA))
+			})
+			m.emit("agent_edit_progress", job.ID+":"+fmt.Sprintf("Running %s on %s...", job.Backend, job.TargetShortSHA))
+
+			if m.isShuttingDown() {
+				detached = true
+				return
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				fail(ctxErr, "cancelled")
+				return
+			}
+			if launchErr := m.detached.LaunchWorker(runDir, spec); launchErr != nil {
+				fail(launchErr, "failed")
+				return
+			}
+			runRes, err = m.detached.AttachRun(ctx, m.shutdownCh, runDir, runReq.OnProgress, false)
+		} else {
+			m.recordProgress(repoKey, job.ID, "agent", fmt.Sprintf("Running %s on %s...", job.Backend, job.TargetShortSHA))
+			runRes, err = m.runner.Run(ctx, runReq)
 		}
 	}
 
-	prompt := buildEditPrompt(ctx, repoKey, wtDir, reg, meta, job.Comments, msgFileName, hasMsgComment, hasCodeComment)
-	m.recordProgress(repoKey, job.ID, "agent", fmt.Sprintf("Running %s on %s...", job.Backend, job.TargetShortSHA))
-
-	runRes, err := m.runner.Run(ctx, RunRequest{
-		Backend: job.Backend,
-		Model:   job.Model,
-		Workdir: wtDir,
-		Prompt:  prompt,
-		OnProgress: func(line string) {
-			m.recordProgress(repoKey, job.ID, "agent", line)
-		},
-	})
 	if err != nil {
+		if errors.Is(err, ErrDetached) {
+			detached = true
+			return
+		}
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			fail(errors.New("cancelled by reviewer"), "cancelled")
 			return
@@ -796,6 +966,11 @@ func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg
 		fail(err, "failed")
 		return
 	}
+
+	// Hold criticalWG during the brief git amend/rebase/apply critical section so graceful
+	// revued shutdown waits for branch update & state persistence to finish cleanly.
+	m.criticalWG.Add(1)
+	defer m.criticalWG.Done()
 
 	// 3. Amend target commit in isolated worktree (preserving target commit's original author/date).
 	m.recordProgress(repoKey, job.ID, "amending", fmt.Sprintf("Amending commit %s...", job.TargetShortSHA))
@@ -880,7 +1055,7 @@ func (m *Manager) executeJob(ctx context.Context, cancel context.CancelFunc, reg
 
 	// Clean up isolated worktree and release the per-repo edit lock BEFORE exposing terminal status,
 	// so immediate follow-up actions (like 1-tap Revert or a direct commit-message edit) never hit ErrEditInProgress.
-	cleanupWorktree()
+	cleanupArtifacts()
 	releaseActive()
 
 	m.updateJob(repoKey, job.ID, func(j *Job) {
@@ -1201,13 +1376,21 @@ func (m *Manager) saveJobsLocked(repoPath string, list []Job) error {
 	return os.Rename(tmp, p)
 }
 
-func (m *Manager) recoverInterruptedJobs() {
+func (m *Manager) reattachRunningJobs() {
 	editsDir := filepath.Join(m.stateDir, "edits")
 	entries, err := os.ReadDir(editsDir)
 	if err != nil {
 		return
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
+
+	type pendingAttach struct {
+		reg  review.RegisteredReview
+		meta commitMeta
+		job  Job
+	}
+	var toAttach []pendingAttach
+
 	for _, de := range entries {
 		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
 			continue
@@ -1223,25 +1406,70 @@ func (m *Manager) recoverInterruptedJobs() {
 		}
 		changed := false
 		for i := range list {
-			if list[i].Status == "running" || list[i].Status == "queued" {
-				list[i].Status = "failed"
-				list[i].Stage = "failed"
-				list[i].Error = "interrupted by revued restart"
-				list[i].UpdatedAt = now
-				list[i].CompletedAt = now
-				list[i].appendProgress("Interrupted by server restart")
-				changed = true
-				_ = m.reviews.UpdateCommentsStatus(context.Background(), list[i].ReviewID, list[i].CommentIDs, "open", list[i].ID, "", "")
-				wtDir := filepath.Join(m.stateDir, "edit-worktrees", list[i].ID)
-				if list[i].RepoPath != "" {
-					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
-					_, _ = gitRun(cleanCtx, list[i].RepoPath, nil, "worktree", "remove", "--force", wtDir)
-					_ = os.RemoveAll(wtDir)
-					_, _ = gitRun(cleanCtx, list[i].RepoPath, nil, "worktree", "prune")
-					cleanCancel()
-				} else {
-					_ = os.RemoveAll(wtDir)
+			j := &list[i]
+			if j.Status != "running" && j.Status != "queued" {
+				continue
+			}
+
+			resumed := false
+			if m.detached != nil && j.ReviewID != "" && j.RepoPath != "" {
+				repoKey := filepath.Clean(j.RepoPath)
+				// If a hard crash (e.g. SIGKILL / power loss) happened right AFTER applyBranchHead
+				// updated the branch and wrote BackupRef, reconcile as succeeded instead of re-amending.
+				if appliedHead, ok := m.detectAlreadyAppliedEdit(repoKey, *j); ok {
+					j.Status = "succeeded"
+					j.Stage = "done"
+					j.NewHeadSHA = appliedHead
+					j.Revertible = true
+					j.UpdatedAt = now
+					j.CompletedAt = now
+					j.appendProgress(fmt.Sprintf("Reconciled applied edit at %s after restart", shortSHA(appliedHead)))
+					changed = true
+					_ = m.reviews.UpdateCommentsStatus(context.Background(), j.ReviewID, j.CommentIDs, "applied", j.ID, "", "")
+					m.removeDetachedWorktree(repoKey, filepath.Join(m.stateDir, "edit-worktrees", j.ID))
+					if j.RunID != "" {
+						_ = os.RemoveAll(m.detached.RunDir(j.RunID))
+					}
+					continue
 				}
+				if m.canResumeEditJob(repoKey, *j) {
+					reg, regErr := m.reviews.ResolveReview(context.Background(), j.ReviewID)
+					meta, metaErr := readCommitMeta(context.Background(), repoKey, j.TargetSHA)
+					if regErr == nil && metaErr == nil {
+						m.mu.Lock()
+						_, busy := m.activeRepo[repoKey]
+						if !busy {
+							m.activeRepo[repoKey] = j.ID
+							m.activeEditReviews[j.ID] = j.ReviewID
+						}
+						m.mu.Unlock()
+						if !busy {
+							toAttach = append(toAttach, pendingAttach{reg: reg, meta: meta, job: *j})
+							resumed = true
+						}
+					}
+				}
+			}
+			if resumed {
+				continue
+			}
+
+			j.Status = "failed"
+			j.Stage = "failed"
+			j.Error = "agent edit stopped before completion"
+			j.UpdatedAt = now
+			j.CompletedAt = now
+			j.appendProgress("Stopped before completion")
+			changed = true
+			_ = m.reviews.UpdateCommentsStatus(context.Background(), j.ReviewID, j.CommentIDs, "open", j.ID, "", "")
+			wtDir := filepath.Join(m.stateDir, "edit-worktrees", j.ID)
+			if j.RepoPath != "" {
+				m.removeDetachedWorktree(j.RepoPath, wtDir)
+			} else {
+				_ = os.RemoveAll(wtDir)
+			}
+			if j.RunID != "" && m.detached != nil {
+				_ = os.RemoveAll(m.detached.RunDir(j.RunID))
 			}
 		}
 		if changed {
@@ -1251,6 +1479,115 @@ func (m *Manager) recoverInterruptedJobs() {
 					_ = os.Rename(tmp, p)
 				}
 			}
+		}
+	}
+
+	for _, item := range toAttach {
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		m.mu.Lock()
+		m.cancels[item.job.ID] = cancel
+		m.mu.Unlock()
+		m.watcherWG.Add(1)
+		go m.executeJob(cancelCtx, cancel, item.reg, item.meta, item.job, true)
+	}
+}
+
+func (m *Manager) detectAlreadyAppliedEdit(repoKey string, j Job) (string, bool) {
+	if j.BackupRef == "" || j.OldHeadSHA == "" || j.Branch == "" {
+		return "", false
+	}
+	backupSHA, err := gitRun(context.Background(), repoKey, nil, "rev-parse", "--verify", j.BackupRef)
+	if err != nil || strings.TrimSpace(backupSHA) != j.OldHeadSHA {
+		return "", false
+	}
+	curHead, err := gitRun(context.Background(), repoKey, nil, "rev-parse", "--verify", "refs/heads/"+j.Branch)
+	if err != nil {
+		return "", false
+	}
+	curHead = strings.TrimSpace(curHead)
+	if curHead == "" || curHead == j.OldHeadSHA {
+		return "", false
+	}
+	return curHead, true
+}
+
+func (m *Manager) canResumeEditJob(repoKey string, j Job) bool {
+	if j.RunID != "" {
+		runDir := m.detached.RunDir(j.RunID)
+		wtDir := filepath.Join(m.stateDir, "edit-worktrees", j.ID)
+		return fileExists(filepath.Join(runDir, "spec.json")) && fileExists(wtDir)
+	}
+	// Interrupted during preparing/worktree before worker started: safe to resume only if
+	// created recently and branch HEAD has not moved.
+	if created, err := time.Parse(time.RFC3339, j.CreatedAt); err == nil && time.Since(created) > 2*time.Hour {
+		return false
+	}
+	if j.Branch == "" || j.OldHeadSHA == "" {
+		return false
+	}
+	curHead, err := gitRun(context.Background(), repoKey, nil, "rev-parse", "--verify", "refs/heads/"+j.Branch)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(curHead) == j.OldHeadSHA
+}
+
+func (m *Manager) pruneOrphanedRunDirs() {
+	if m.detached == nil {
+		return
+	}
+	runsDir := m.detached.runsBaseDir()
+	entries, err := os.ReadDir(runsDir)
+	if err != nil {
+		return
+	}
+	activeRuns := make(map[string]bool)
+	collectRunsFromDir := func(sub string, extract func([]byte)) {
+		files, err := os.ReadDir(filepath.Join(m.stateDir, sub))
+		if err != nil {
+			return
+		}
+		for _, f := range files {
+			if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+				continue
+			}
+			if b, err := os.ReadFile(filepath.Join(m.stateDir, sub, f.Name())); err == nil {
+				extract(b)
+			}
+		}
+	}
+	collectRunsFromDir("edits", func(b []byte) {
+		var list []Job
+		if json.Unmarshal(b, &list) == nil {
+			for _, j := range list {
+				if (j.Status == "running" || j.Status == "queued") && j.RunID != "" {
+					activeRuns[j.RunID] = true
+				}
+			}
+		}
+	})
+	collectRunsFromDir("questions", func(b []byte) {
+		var list []Question
+		if json.Unmarshal(b, &list) == nil {
+			for _, q := range list {
+				if q.Status == "running" || q.Status == "queued" {
+					for _, t := range q.Turns {
+						if (t.Status == "running" || t.Status == "queued") && t.RunID != "" {
+							activeRuns[t.RunID] = true
+						}
+					}
+				}
+			}
+		}
+	})
+
+	cutoff := time.Now().Add(-1 * time.Hour)
+	for _, de := range entries {
+		if !de.IsDir() || activeRuns[de.Name()] {
+			continue
+		}
+		if fi, err := de.Info(); err == nil && fi.ModTime().Before(cutoff) {
+			_ = os.RemoveAll(filepath.Join(runsDir, de.Name()))
 		}
 	}
 }

@@ -22,6 +22,7 @@ struct AgentJobsSheetView: View {
     let onAskNewQuestion: (@MainActor () -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var comments: [LineComment] = []
     @State private var jobs: [AgentEditJob] = []
@@ -30,6 +31,7 @@ struct AgentJobsSheetView: View {
     @State private var isLoading = false
     @State private var busyActionID: String?
     @State private var errorMessage: String?
+    @State private var foregroundTick: Int = 0
 
     init(
         reviewId: String,
@@ -237,8 +239,13 @@ struct AgentJobsSheetView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .task {
-                await refreshData()
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    foregroundTick += 1
+                }
+            }
+            .task(id: foregroundTick) {
+                await refreshData(silent: foregroundTick > 0)
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
                     guard !Task.isCancelled else { break }
@@ -543,16 +550,19 @@ struct AgentJobsSheetView: View {
         let expectedHead = getExpectedHeadSha()
         busyActionID = "batch"
         errorMessage = nil
+        let backend = selectedBackend
         Task {
             defer { busyActionID = nil }
             do {
-                let job = try await api.startBatchEdit(
-                    reviewId: reviewId,
-                    commitSha: targetSha,
-                    expectedHeadSha: expectedHead,
-                    backend: selectedBackend,
-                    commentIds: ids
-                )
+                let job = try await RevueBackgroundTask.run(name: "RevueStartBatchEdit") {
+                    try await api.startBatchEdit(
+                        reviewId: reviewId,
+                        commitSha: targetSha,
+                        expectedHeadSha: expectedHead,
+                        backend: backend,
+                        commentIds: ids
+                    )
+                }
                 onStartedBatchEdit(job)
                 await refreshData(silent: true)
             } catch {
