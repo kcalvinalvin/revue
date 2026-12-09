@@ -2826,6 +2826,255 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(map.activeFileSectionPosition(atY: file2Top), 2)
     }
 
+    func testSideAwareLineMarkersAndAnchorMatchingAvoidOldNewCollisions() throws {
+        // Reproduces a hunk where old/new line numbers shift by +7:
+        // - context line: old 1140 -> new 1141
+        // - deleted line: old 1141 -> nil
+        // - added lines:  nil      -> new 1142..1148 (includes 1143)
+        // - context line: old 1142 -> new 1149
+        // - context line: old 1143 -> new 1150  (oldNo collides with added line 1143!)
+        let filePath = "blockchain/indexers/flatutreexoproofindex.go"
+        let commit = Commit(
+            sha: "1111222233334444",
+            shortSha: "1111222233",
+            subject: "indexers: check deleted leaf count",
+            body: "",
+            author: "alice",
+            authoredAt: "2026-12-09",
+            files: [
+                DiffFile(
+                    path: filePath,
+                    oldPath: nil,
+                    change: "modified",
+                    language: "go",
+                    notes: nil,
+                    added: 7,
+                    deleted: 1,
+                    hunks: [
+                        DiffHunk(
+                            oldStart: 1140,
+                            oldCount: 4,
+                            newStart: 1141,
+                            newCount: 10,
+                            section: "func buildProof()",
+                            lines: [
+                                DiffLine(kind: "context", oldNo: 1140, newNo: 1141, text: "", spans: nil),
+                                DiffLine(kind: "del", oldNo: 1141, newNo: nil, text: "\t_, outCount, _, outskip := blockchain.Dedupe()", spans: nil),
+                                DiffLine(kind: "add", oldNo: nil, newNo: 1142, text: "\tinCount, outCount, inskip, outskip := blockchain.Dedupe()", spans: nil),
+                                DiffLine(kind: "add", oldNo: nil, newNo: 1143, text: "\texpectedDels := inCount - len(block.Transactions())", spans: nil),
+                                DiffLine(kind: "add", oldNo: nil, newNo: 1144, text: "\tif len(delHashes) != expectedDels {", spans: nil),
+                                DiffLine(kind: "add", oldNo: nil, newNo: 1145, text: "\t\treturn nil, nil, nil, nil, fmt.Errorf(\"mismatch\")", spans: nil),
+                                DiffLine(kind: "add", oldNo: nil, newNo: 1146, text: "\t\t\"height %d: expected %d\",", spans: nil),
+                                DiffLine(kind: "add", oldNo: nil, newNo: 1147, text: "\t\tblock.Height(), expectedDels)", spans: nil),
+                                DiffLine(kind: "add", oldNo: nil, newNo: 1148, text: "\t}", spans: nil),
+                                DiffLine(kind: "context", oldNo: 1142, newNo: 1149, text: "\tadds := blockchain.BlockToAddLeaves(block, outskip)", spans: nil),
+                                DiffLine(kind: "context", oldNo: 1143, newNo: 1150, text: "\tfor _, add := range adds {", spans: nil),
+                            ]
+                        )
+                    ]
+                )
+            ]
+        )
+
+        let metrics = GridMetrics(codeWidthPt: 640, fontSizePt: 14, tabWidth: 4)
+        let map = DisplayMap.build(commit: commit, metrics: metrics)
+
+        let ctx1141Row = try XCTUnwrap(map.rows.first(where: {
+            if case .code(_, _, _, "context") = $0.kind { return $0.newNo == 1141 }
+            return false
+        }))
+        let del1141Row = try XCTUnwrap(map.rows.first(where: {
+            if case .code(_, _, _, "del") = $0.kind { return $0.oldNo == 1141 }
+            return false
+        }))
+        let add1143Row = try XCTUnwrap(map.rows.first(where: {
+            if case .code(_, _, _, "add") = $0.kind { return $0.newNo == 1143 }
+            return false
+        }))
+        let ctx1150Row = try XCTUnwrap(map.rows.first(where: {
+            if case .code(_, _, _, "context") = $0.kind { return $0.newNo == 1150 }
+            return false
+        }))
+
+        let ctx1141Anchor = try XCTUnwrap(LineCommentAnchor.fromDiffRow(rowIndex: ctx1141Row.index, in: map, commit: commit))
+        let del1141Anchor = try XCTUnwrap(LineCommentAnchor.fromDiffRow(rowIndex: del1141Row.index, in: map, commit: commit))
+        let add1143Anchor = try XCTUnwrap(LineCommentAnchor.fromDiffRow(rowIndex: add1143Row.index, in: map, commit: commit))
+        let ctx1150Anchor = try XCTUnwrap(LineCommentAnchor.fromDiffRow(rowIndex: ctx1150Row.index, in: map, commit: commit))
+
+        func makeQuestion(id: String, anchor: LineCommentAnchor) -> AgentQuestion {
+            AgentQuestion(
+                id: id,
+                reviewId: "rev_1",
+                targetSha: commit.sha,
+                targetShortSha: commit.shortSha,
+                filePath: anchor.filePath,
+                line: anchor.line,
+                oldLine: anchor.oldLine,
+                newLine: anchor.newLine,
+                side: anchor.side,
+                question: "Why?",
+                status: "succeeded",
+                createdAt: "2026-12-09T00:00:00Z",
+                updatedAt: "2026-12-09T00:00:00Z"
+            )
+        }
+
+        func makeComment(id: String, anchor: LineCommentAnchor) -> LineComment {
+            LineComment(
+                id: id,
+                reviewId: "rev_1",
+                commitSha: commit.sha,
+                commitKey: "k1",
+                filePath: anchor.filePath,
+                line: anchor.line,
+                oldLine: anchor.oldLine,
+                newLine: anchor.newLine,
+                side: anchor.side,
+                body: "Check this",
+                status: "open",
+                createdAt: "2026-12-09T00:00:00Z",
+                updatedAt: "2026-12-09T00:00:00Z"
+            )
+        }
+
+        // 1. Question/comment on added line 1143 must mark ONLY added row 1143, NOT context row 1150 (whose oldNo is 1143).
+        let qAdd1143 = makeQuestion(id: "q_add_1143", anchor: add1143Anchor)
+        let cAdd1143 = makeComment(id: "c_add_1143", anchor: add1143Anchor)
+        XCTAssertEqual(map.questionedRowIndices(for: [qAdd1143], in: commit), Set([add1143Row.index]))
+        XCTAssertEqual(map.commentedRowIndices(for: [cAdd1143], in: commit), Set([add1143Row.index]))
+        XCTAssertTrue(qAdd1143.matches(anchor: add1143Anchor))
+        XCTAssertFalse(qAdd1143.matches(anchor: ctx1150Anchor))
+        XCTAssertTrue(cAdd1143.matches(anchor: add1143Anchor))
+        XCTAssertFalse(cAdd1143.matches(anchor: ctx1150Anchor))
+
+        // 2. Question/comment on context line 1150 (oldLine=1143, newLine=1150) must mark ONLY context row 1150, NOT added row 1143.
+        let qCtx1150 = makeQuestion(id: "q_ctx_1150", anchor: ctx1150Anchor)
+        let cCtx1150 = makeComment(id: "c_ctx_1150", anchor: ctx1150Anchor)
+        XCTAssertEqual(map.questionedRowIndices(for: [qCtx1150], in: commit), Set([ctx1150Row.index]))
+        XCTAssertEqual(map.commentedRowIndices(for: [cCtx1150], in: commit), Set([ctx1150Row.index]))
+        XCTAssertTrue(qCtx1150.matches(anchor: ctx1150Anchor))
+        XCTAssertFalse(qCtx1150.matches(anchor: add1143Anchor))
+        XCTAssertTrue(cCtx1150.matches(anchor: ctx1150Anchor))
+        XCTAssertFalse(cCtx1150.matches(anchor: add1143Anchor))
+
+        // 3. Question/comment on deleted line 1141 must mark ONLY deleted row 1141, NOT context row 1141 (newNo=1141).
+        let qDel1141 = makeQuestion(id: "q_del_1141", anchor: del1141Anchor)
+        let cDel1141 = makeComment(id: "c_del_1141", anchor: del1141Anchor)
+        XCTAssertEqual(map.questionedRowIndices(for: [qDel1141], in: commit), Set([del1141Row.index]))
+        XCTAssertEqual(map.commentedRowIndices(for: [cDel1141], in: commit), Set([del1141Row.index]))
+        XCTAssertTrue(qDel1141.matches(anchor: del1141Anchor))
+        XCTAssertFalse(qDel1141.matches(anchor: ctx1141Anchor))
+        XCTAssertTrue(cDel1141.matches(anchor: del1141Anchor))
+        XCTAssertFalse(cDel1141.matches(anchor: ctx1141Anchor))
+
+        // 4. Question/comment on context line 1141 must mark ONLY context row 1141, NOT deleted row 1141.
+        let qCtx1141 = makeQuestion(id: "q_ctx_1141", anchor: ctx1141Anchor)
+        let cCtx1141 = makeComment(id: "c_ctx_1141", anchor: ctx1141Anchor)
+        XCTAssertEqual(map.questionedRowIndices(for: [qCtx1141], in: commit), Set([ctx1141Row.index]))
+        XCTAssertEqual(map.commentedRowIndices(for: [cCtx1141], in: commit), Set([ctx1141Row.index]))
+        XCTAssertTrue(qCtx1141.matches(anchor: ctx1141Anchor))
+        XCTAssertFalse(qCtx1141.matches(anchor: del1141Anchor))
+        XCTAssertTrue(cCtx1141.matches(anchor: ctx1141Anchor))
+        XCTAssertFalse(cCtx1141.matches(anchor: del1141Anchor))
+
+        // 5. Whole-file dive (post-commit view): new & context anchors match their new line, while deleted ("old") anchors never match.
+        let wholeFile = FileContent(
+            path: filePath,
+            sha: commit.sha,
+            language: "go",
+            lines: [
+                DiffLine(kind: "context", oldNo: 1141, newNo: 1141, text: "", spans: nil),
+                DiffLine(kind: "context", oldNo: 1143, newNo: 1143, text: "\texpectedDels := inCount - len(block.Transactions())", spans: nil),
+                DiffLine(kind: "context", oldNo: 1150, newNo: 1150, text: "\tfor _, add := range adds {", spans: nil),
+            ]
+        )
+        let diveMap = DisplayMap.buildWholeFile(file: wholeFile, metrics: metrics)
+        let dive1141Row = try XCTUnwrap(diveMap.rows.first(where: { $0.newNo == 1141 }))
+        let dive1143Row = try XCTUnwrap(diveMap.rows.first(where: { $0.newNo == 1143 }))
+        let dive1150Row = try XCTUnwrap(diveMap.rows.first(where: { $0.newNo == 1150 }))
+
+        let dive1141Anchor = try XCTUnwrap(LineCommentAnchor.fromWholeFileRow(rowIndex: dive1141Row.index, in: diveMap, file: wholeFile, commitSubject: commit.subject))
+        let dive1150Anchor = try XCTUnwrap(LineCommentAnchor.fromWholeFileRow(rowIndex: dive1150Row.index, in: diveMap, file: wholeFile, commitSubject: commit.subject))
+        XCTAssertNil(dive1150Anchor.oldLine)
+        XCTAssertEqual(dive1150Anchor.side, "new")
+
+        // Diff context line 1150 matches whole-file line 1150 (and not 1143).
+        XCTAssertEqual(diveMap.questionedRowIndices(for: [qCtx1150], in: nil, diveFilePath: filePath), Set([dive1150Row.index]))
+        XCTAssertTrue(qCtx1150.matches(anchor: dive1150Anchor))
+
+        // Whole-file question on line 1150 matches diff context line 1150 (and not added line 1143).
+        let qDive1150 = makeQuestion(id: "q_dive_1150", anchor: dive1150Anchor)
+        XCTAssertEqual(map.questionedRowIndices(for: [qDive1150], in: commit), Set([ctx1150Row.index]))
+        XCTAssertTrue(qDive1150.matches(anchor: ctx1150Anchor))
+        XCTAssertFalse(qDive1150.matches(anchor: add1143Anchor))
+
+        // Diff added line 1143 matches whole-file line 1143.
+        XCTAssertEqual(diveMap.questionedRowIndices(for: [qAdd1143], in: nil, diveFilePath: filePath), Set([dive1143Row.index]))
+
+        // Diff deleted line 1141 must NOT match whole-file line 1141.
+        XCTAssertTrue(diveMap.questionedRowIndices(for: [qDel1141], in: nil, diveFilePath: filePath).isEmpty)
+        XCTAssertTrue(diveMap.commentedRowIndices(for: [cDel1141], in: nil, diveFilePath: filePath).isEmpty)
+        XCTAssertFalse(qDel1141.matches(anchor: dive1141Anchor))
+        XCTAssertFalse(cDel1141.matches(anchor: dive1141Anchor))
+
+        // 6. Legacy/fallback side inference, zero line values, and commit-level/message isolation.
+        let legacyOldQ = AgentQuestion(
+            id: "q_legacy_old",
+            reviewId: "rev_1",
+            targetSha: commit.sha,
+            targetShortSha: commit.shortSha,
+            filePath: filePath,
+            line: 1141,
+            oldLine: 1141,
+            newLine: 0,
+            side: "",
+            question: "Legacy old side",
+            status: "succeeded",
+            createdAt: "2026-12-09T00:00:00Z",
+            updatedAt: "2026-12-09T00:00:00Z"
+        )
+        XCTAssertEqual(map.questionedRowIndices(for: [legacyOldQ], in: commit), Set([del1141Row.index]))
+        XCTAssertTrue(legacyOldQ.matches(anchor: del1141Anchor))
+        XCTAssertFalse(legacyOldQ.matches(anchor: ctx1141Anchor))
+
+        let commitAnchor = LineCommentAnchor.forCommit(commit, in: map)
+        let msgAnchor = LineCommentAnchor.fromCommitMessage(commit: commit, line: 1, in: map)
+        let qCommit = AgentQuestion(
+            id: "q_commit",
+            reviewId: "rev_1",
+            targetSha: commit.sha,
+            targetShortSha: commit.shortSha,
+            side: AgentQuestion.commitSide,
+            question: "Whole commit?",
+            status: "succeeded",
+            createdAt: "2026-12-09T00:00:00Z",
+            updatedAt: "2026-12-09T00:00:00Z"
+        )
+        let qMsg = AgentQuestion(
+            id: "q_msg",
+            reviewId: "rev_1",
+            targetSha: commit.sha,
+            targetShortSha: commit.shortSha,
+            filePath: LineComment.commitMessageFilePath,
+            line: 1,
+            newLine: 1,
+            side: LineComment.commitMessageSide,
+            question: "Subject?",
+            status: "succeeded",
+            createdAt: "2026-12-09T00:00:00Z",
+            updatedAt: "2026-12-09T00:00:00Z"
+        )
+        XCTAssertTrue(qCommit.matches(anchor: commitAnchor))
+        XCTAssertFalse(qCommit.matches(anchor: add1143Anchor))
+        XCTAssertFalse(qCommit.matches(anchor: msgAnchor))
+        XCTAssertTrue(qMsg.matches(anchor: msgAnchor))
+        XCTAssertFalse(qMsg.matches(anchor: commitAnchor))
+        XCTAssertFalse(qMsg.matches(anchor: add1143Anchor))
+        XCTAssertFalse(cAdd1143.matches(anchor: commitAnchor))
+        XCTAssertFalse(cAdd1143.matches(anchor: msgAnchor))
+    }
+
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -2859,5 +3108,6 @@ final class RevueCoreTests: XCTestCase {
         ("testPeekTypographyScalingAndPaneReanchorAcrossFontSizes", testPeekTypographyScalingAndPaneReanchorAcrossFontSizes),
         ("testCompareSessionNavigationStateAndPresentation", testCompareSessionNavigationStateAndPresentation),
         ("testRangeDiffPairAndFileSectionNavigation", testRangeDiffPairAndFileSectionNavigation),
+        ("testSideAwareLineMarkersAndAnchorMatchingAvoidOldNewCollisions", testSideAwareLineMarkersAndAnchorMatchingAvoidOldNewCollisions),
     ]
 }

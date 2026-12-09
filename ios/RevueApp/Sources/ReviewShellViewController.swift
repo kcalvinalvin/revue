@@ -4857,13 +4857,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private func commentsMatching(anchor: LineCommentAnchor) -> [LineComment] {
         commentsForCurrentCommit().filter { c in
-            guard c.isActive else { return false }
-            if anchor.isCommitMessage {
-                return c.isCommitMessage && c.line == anchor.line
-            }
-            return !c.isCommitMessage &&
-                c.filePath == anchor.filePath &&
-                (c.line == anchor.line || c.newLine == anchor.line || c.oldLine == anchor.line)
+            c.isActive && c.matches(anchor: anchor)
         }
     }
 
@@ -4950,16 +4944,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private func questionsMatching(anchor: LineCommentAnchor) -> [AgentQuestion] {
         questionsForCurrentCommit().filter { q in
-            if anchor.isCommitLevel {
-                return q.isCommitLevel
-            }
-            if anchor.isCommitMessage {
-                return q.isCommitMessage && q.line == anchor.line
-            }
-            return !q.isCommitMessage &&
-                !q.isCommitLevel &&
-                q.filePath == anchor.filePath &&
-                (q.line == anchor.line || q.newLine == anchor.line || q.oldLine == anchor.line)
+            q.matches(anchor: anchor)
         }
     }
 

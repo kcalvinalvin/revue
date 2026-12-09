@@ -118,6 +118,25 @@ public struct LineComment: Codable, Equatable, Identifiable, Sendable {
         }
         return "\(filePath):\(line)"
     }
+
+    /// Returns whether this comment is anchored to the same line and diff side as `anchor`.
+    public func matches(anchor: LineCommentAnchor) -> Bool {
+        if anchor.isCommitLevel {
+            return false
+        }
+        if anchor.isCommitMessage {
+            guard isCommitMessage else { return false }
+            let commentLine = positiveLine(newLine) ?? positiveLine(line)
+            let anchorLine = positiveLine(anchor.newLine) ?? positiveLine(anchor.line)
+            return commentLine != nil && commentLine == anchorLine
+        }
+        guard !isCommitMessage, filePath == anchor.filePath else { return false }
+        guard let commentTarget = CodeLineSideTarget(side: side, line: line, oldLine: oldLine, newLine: newLine),
+              let anchorTarget = CodeLineSideTarget(side: anchor.side, line: anchor.line, oldLine: anchor.oldLine, newLine: anchor.newLine) else {
+            return false
+        }
+        return commentTarget == anchorTarget
+    }
 }
 
 public struct LineCommentsResponse: Codable, Equatable, Sendable {
@@ -404,6 +423,25 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
             return "\(filePath):\(line)"
         }
         return filePath
+    }
+
+    /// Returns whether this Q&A thread is anchored to the same commit, commit-message line, or code line + side as `anchor`.
+    public func matches(anchor: LineCommentAnchor) -> Bool {
+        if anchor.isCommitLevel {
+            return isCommitLevel
+        }
+        if anchor.isCommitMessage {
+            guard isCommitMessage else { return false }
+            let qLine = positiveLine(newLine) ?? positiveLine(line)
+            let anchorLine = positiveLine(anchor.newLine) ?? positiveLine(anchor.line)
+            return qLine != nil && qLine == anchorLine
+        }
+        guard !isCommitMessage, !isCommitLevel, filePath == anchor.filePath else { return false }
+        guard let qTarget = CodeLineSideTarget(side: side, line: line, oldLine: oldLine, newLine: newLine),
+              let anchorTarget = CodeLineSideTarget(side: anchor.side, line: anchor.line, oldLine: anchor.oldLine, newLine: anchor.newLine) else {
+            return false
+        }
+        return qTarget == anchorTarget
     }
 
     public var latestProgressLine: String {
@@ -802,7 +840,7 @@ public struct LineCommentAnchor: Equatable, Sendable {
             commitSubject: commitSubject,
             filePath: file.path,
             line: lineNo,
-            oldLine: line.oldNo,
+            oldLine: nil,
             newLine: line.newNo ?? lineNo,
             side: "new",
             lineText: line.text,
@@ -915,6 +953,55 @@ public struct LineCommentAnchor: Equatable, Sendable {
     }
 }
 
+private func positiveLine(_ line: Int?) -> Int? {
+    guard let line, line > 0 else { return nil }
+    return line
+}
+
+private enum CodeLineSideTarget: Equatable {
+    case old(Int)
+    case new(Int)
+
+    init?(side: String, line: Int, oldLine: Int?, newLine: Int?) {
+        let normalizedSide = side.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let validOld = positiveLine(oldLine)
+        let validNew = positiveLine(newLine)
+        let validLine = positiveLine(line)
+
+        let isOldSide: Bool
+        switch normalizedSide {
+        case "old", "del", "delete":
+            isOldSide = true
+        case "new", "add", "context":
+            isOldSide = false
+        default:
+            isOldSide = (validNew == nil && validOld != nil)
+        }
+
+        if isOldSide {
+            guard let target = validOld ?? validLine else { return nil }
+            self = .old(target)
+        } else {
+            guard let target = validNew ?? validLine else { return nil }
+            self = .new(target)
+        }
+    }
+}
+
+private struct FileLineMarkerTargets {
+    var oldLines: Set<Int> = []
+    var newLines: Set<Int> = []
+
+    mutating func insert(_ target: CodeLineSideTarget) {
+        switch target {
+        case let .old(line):
+            oldLines.insert(line)
+        case let .new(line):
+            newLines.insert(line)
+        }
+    }
+}
+
 public extension DisplayMap {
     /// Returns the set of display row indices that currently have active line comments,
     /// so `CodeCanvasView` can paint gutter markers in O(1) per row.
@@ -926,47 +1013,29 @@ public extension DisplayMap {
         let active = comments.filter(\.isActive)
         guard !active.isEmpty else { return [] }
 
-        var targetsByPath: [String: Set<Int>] = [:]
+        var targetsByPath: [String: FileLineMarkerTargets] = [:]
         var commitMsgLines: Set<Int> = []
         for c in active {
             if c.isCommitMessage {
-                commitMsgLines.insert(c.line)
-                if let n = c.newLine, n > 0 { commitMsgLines.insert(n) }
-                continue
-            }
-            var set = targetsByPath[c.filePath] ?? []
-            set.insert(c.line)
-            if let n = c.newLine, n > 0 { set.insert(n) }
-            if let o = c.oldLine, o > 0 { set.insert(o) }
-            targetsByPath[c.filePath] = set
-        }
-
-        var matched: Set<Int> = []
-        for row in rows {
-            guard !row.isWrappedContinuation else { continue }
-            if diveFilePath == nil, let msgLine = row.commitMessageLine {
-                if commitMsgLines.contains(msgLine) {
-                    matched.insert(row.index)
+                if let msgLine = positiveLine(c.newLine) ?? positiveLine(c.line) {
+                    commitMsgLines.insert(msgLine)
                 }
                 continue
             }
-            guard case let .code(fi, _, _, _) = row.kind else { continue }
-            let path: String?
-            if let diveFilePath {
-                path = diveFilePath
-            } else if let commit, fi >= 0 && fi < commit.files.count {
-                path = commit.files[fi].path
-            } else {
-                path = nil
+            guard let target = CodeLineSideTarget(side: c.side, line: c.line, oldLine: c.oldLine, newLine: c.newLine) else {
+                continue
             }
-            guard let path, let lineSet = targetsByPath[path] else { continue }
-            if let newNo = row.newNo, lineSet.contains(newNo) {
-                matched.insert(row.index)
-            } else if let oldNo = row.oldNo, lineSet.contains(oldNo) {
-                matched.insert(row.index)
-            }
+            var targets = targetsByPath[c.filePath] ?? FileLineMarkerTargets()
+            targets.insert(target)
+            targetsByPath[c.filePath] = targets
         }
-        return matched
+
+        return matchingRowIndices(
+            targetsByPath: targetsByPath,
+            commitMsgLines: commitMsgLines,
+            in: commit,
+            diveFilePath: diveFilePath
+        )
     }
 
     /// Returns the set of display row indices that have anchored read-only Q&A threads,
@@ -979,21 +1048,38 @@ public extension DisplayMap {
         let anchored = questions.filter { !$0.isCommitLevel }
         guard !anchored.isEmpty else { return [] }
 
-        var targetsByPath: [String: Set<Int>] = [:]
+        var targetsByPath: [String: FileLineMarkerTargets] = [:]
         var commitMsgLines: Set<Int> = []
         for q in anchored {
             if q.isCommitMessage {
-                if q.line > 0 { commitMsgLines.insert(q.line) }
-                if let n = q.newLine, n > 0 { commitMsgLines.insert(n) }
+                if let msgLine = positiveLine(q.newLine) ?? positiveLine(q.line) {
+                    commitMsgLines.insert(msgLine)
+                }
                 continue
             }
-            var set = targetsByPath[q.filePath] ?? []
-            if q.line > 0 { set.insert(q.line) }
-            if let n = q.newLine, n > 0 { set.insert(n) }
-            if let o = q.oldLine, o > 0 { set.insert(o) }
-            targetsByPath[q.filePath] = set
+            guard let target = CodeLineSideTarget(side: q.side, line: q.line, oldLine: q.oldLine, newLine: q.newLine) else {
+                continue
+            }
+            var targets = targetsByPath[q.filePath] ?? FileLineMarkerTargets()
+            targets.insert(target)
+            targetsByPath[q.filePath] = targets
         }
 
+        return matchingRowIndices(
+            targetsByPath: targetsByPath,
+            commitMsgLines: commitMsgLines,
+            in: commit,
+            diveFilePath: diveFilePath
+        )
+    }
+
+    private func matchingRowIndices(
+        targetsByPath: [String: FileLineMarkerTargets],
+        commitMsgLines: Set<Int>,
+        in commit: Commit?,
+        diveFilePath: String?
+    ) -> Set<Int> {
+        guard !targetsByPath.isEmpty || !commitMsgLines.isEmpty else { return [] }
         var matched: Set<Int> = []
         for row in rows {
             guard !row.isWrappedContinuation else { continue }
@@ -1003,7 +1089,7 @@ public extension DisplayMap {
                 }
                 continue
             }
-            guard case let .code(fi, _, _, _) = row.kind else { continue }
+            guard case let .code(fi, _, _, diffKind) = row.kind else { continue }
             let path: String?
             if let diveFilePath {
                 path = diveFilePath
@@ -1012,11 +1098,25 @@ public extension DisplayMap {
             } else {
                 path = nil
             }
-            guard let path, let lineSet = targetsByPath[path] else { continue }
-            if let newNo = row.newNo, lineSet.contains(newNo) {
-                matched.insert(row.index)
-            } else if let oldNo = row.oldNo, lineSet.contains(oldNo) {
-                matched.insert(row.index)
+            guard let path, let targets = targetsByPath[path] else { continue }
+
+            if diveFilePath != nil {
+                // Whole-file dive shows the post-commit ("new") file; deleted ("old") lines do not exist here.
+                if let lineNo = positiveLine(row.newNo) ?? positiveLine(row.oldNo), targets.newLines.contains(lineNo) {
+                    matched.insert(row.index)
+                }
+            } else if diffKind == "del" {
+                if let oldNo = positiveLine(row.oldNo), targets.oldLines.contains(oldNo) {
+                    matched.insert(row.index)
+                }
+            } else if let newNo = positiveLine(row.newNo) {
+                if targets.newLines.contains(newNo) {
+                    matched.insert(row.index)
+                }
+            } else if let oldNo = positiveLine(row.oldNo) {
+                if targets.oldLines.contains(oldNo) {
+                    matched.insert(row.index)
+                }
             }
         }
         return matched
