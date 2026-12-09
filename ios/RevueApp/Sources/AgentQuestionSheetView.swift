@@ -188,17 +188,16 @@ struct AgentQuestionSheetView: View {
                 }
 
                 dictationButton(
-                    titleIdle: "Dictate Question (Speech-to-Text)",
-                    accessibilityId: "revue.question.dictateButton",
-                    initialPrefix: { trimmedQuestion }
-                ) { prefix, transcript in
+                    titleIdle: "Dictate Question (Whisper)",
+                    accessibilityId: "revue.question.dictateButton"
+                ) { transcript in
                     let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if prefix.isEmpty {
+                    guard !cleaned.isEmpty else { return }
+                    let current = trimmedQuestion
+                    if current.isEmpty {
                         questionText = cleaned
-                    } else if cleaned.isEmpty {
-                        questionText = prefix
                     } else {
-                        questionText = prefix + " " + cleaned
+                        questionText = current + " " + cleaned
                     }
                 }
 
@@ -332,30 +331,44 @@ struct AgentQuestionSheetView: View {
     private func dictationButton(
         titleIdle: String,
         accessibilityId: String,
-        initialPrefix: @escaping @MainActor () -> String,
-        onTranscript: @escaping @MainActor (String, String) -> Void
+        onTranscript: @escaping @MainActor (String) -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 isComposerFocused = false
                 isFollowUpFocused = false
-                let capturedPrefix = initialPrefix()
-                speech.toggleRecording(contextualStrings: contextualIdentifiers) { transcript in
-                    onTranscript(capturedPrefix, transcript)
+                speech.toggleRecording(api: api, contextualStrings: contextualIdentifiers) { transcript in
+                    onTranscript(transcript)
                 }
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: (speech.isRecording || speech.isStarting) ? "stop.circle.fill" : "mic.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .symbolEffect(.pulse, isActive: speech.isRecording || speech.isStarting)
+                    if speech.isTranscribing {
+                        ProgressView()
+                            .tint(.indigo)
+                            .frame(width: 24, height: 24)
+                    } else {
+                        Image(systemName: (speech.isRecording || speech.isStarting) ? "stop.circle.fill" : "mic.fill")
+                            .font(.system(size: 20, weight: .semibold))
+                            .symbolEffect(.pulse, isActive: speech.isRecording || speech.isStarting)
+                    }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(speech.isRecording ? "Listening — Tap to Stop" : (speech.isStarting ? "Starting Microphone..." : titleIdle))
-                            .font(.system(.subheadline, design: .rounded).weight(.bold))
+                        Text(
+                            speech.isRecording
+                                ? "Listening — Tap to Transcribe"
+                                : (speech.isTranscribing
+                                    ? "Transcribing with Whisper..."
+                                    : (speech.isStarting ? "Starting Microphone..." : titleIdle))
+                        )
+                        .font(.system(.subheadline, design: .rounded).weight(.bold))
                         if speech.isRecording {
-                            Text("Speak naturally; code symbols on screen are prioritized")
+                            Text("Speak naturally; tap again to transcribe with code symbols")
                                 .font(.caption2)
                                 .opacity(0.9)
+                        } else if speech.isTranscribing {
+                            Text("Tap to cancel")
+                                .font(.caption2)
+                                .opacity(0.85)
                         }
                     }
 
@@ -368,7 +381,11 @@ struct AgentQuestionSheetView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
                 .frame(maxWidth: .infinity)
-                .background(speech.isRecording ? Color.red.opacity(0.88) : Color.indigo.opacity(0.22))
+                .background(
+                    speech.isRecording
+                        ? Color.red.opacity(0.88)
+                        : (speech.isTranscribing ? Color.indigo.opacity(0.14) : Color.indigo.opacity(0.22))
+                )
                 .foregroundStyle(speech.isRecording ? Color.white : Color.indigo)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .overlay(
@@ -823,6 +840,13 @@ struct AgentQuestionSheetView: View {
 
     private func followUpBar(_ q: AgentQuestion) -> some View {
         VStack(spacing: 6) {
+            if let status = speech.statusMessage, !status.isEmpty {
+                Text(status)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+            }
             if let err = speech.errorMessage, !err.isEmpty {
                 Text(err)
                     .font(.caption2)
@@ -833,24 +857,30 @@ struct AgentQuestionSheetView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 Button {
                     isFollowUpFocused = false
-                    let prefix = trimmedFollowUp
-                    speech.toggleRecording(contextualStrings: contextualIdentifiers) { transcript in
+                    speech.toggleRecording(api: api, contextualStrings: contextualIdentifiers) { transcript in
                         let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if prefix.isEmpty {
+                        guard !cleaned.isEmpty else { return }
+                        let current = trimmedFollowUp
+                        if current.isEmpty {
                             followUpText = cleaned
-                        } else if cleaned.isEmpty {
-                            followUpText = prefix
                         } else {
-                            followUpText = prefix + " " + cleaned
+                            followUpText = current + " " + cleaned
                         }
                     }
                 } label: {
-                    Image(systemName: (speech.isRecording || speech.isStarting) ? "stop.circle.fill" : "mic.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .frame(width: 36, height: 36)
-                        .background(speech.isRecording ? Color.red.opacity(0.88) : Color.indigo.opacity(0.20))
-                        .foregroundStyle(speech.isRecording ? .white : .indigo)
-                        .clipShape(Circle())
+                    Group {
+                        if speech.isTranscribing {
+                            ProgressView()
+                                .tint(.indigo)
+                        } else {
+                            Image(systemName: (speech.isRecording || speech.isStarting) ? "stop.circle.fill" : "mic.fill")
+                                .font(.system(size: 18, weight: .semibold))
+                        }
+                    }
+                    .frame(width: 36, height: 36)
+                    .background(speech.isRecording ? Color.red.opacity(0.88) : Color.indigo.opacity(0.20))
+                    .foregroundStyle(speech.isRecording ? .white : .indigo)
+                    .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(q.isRunning || isSubmitting)

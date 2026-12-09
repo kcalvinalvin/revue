@@ -1,0 +1,16 @@
+[Unit]
+Description=revue-whisper — local whisper.cpp transcription server for revued (loopback only)
+After=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+RuntimeDirectory=revue-whisper
+RuntimeDirectoryMode=0700
+Environment=PATH=%h/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin
+ExecStart=%h/.nix-profile/bin/whisper-server --host 127.0.0.1 --port 8791 -m %h/.local/share/revue/whisper/ggml-large-v3-turbo-q8_0.bin --vad -vm %h/.local/share/revue/whisper/ggml-silero-v6.2.0.bin -t 14 -l en --convert --tmp-dir %t/revue-whisper --suppress-nst
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

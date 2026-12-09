@@ -5171,6 +5171,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             existingLineComments: existingLineNotes,
             availableBackends: availableBackends,
             initialBackend: initialBackend,
+            api: api,
             isSubmittingDisabledReason: disabledReason,
             onFixNow: { [weak self] instruction, backend in
                 guard let self else { return }
@@ -5261,6 +5262,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             initialSubject: commit.subject,
             initialBody: commit.body,
             contextualIdentifiers: identifiers,
+            api: api,
             isSubmittingDisabledReason: disabledReason,
             onSave: { [weak self] newMessage in
                 guard let self else { return }

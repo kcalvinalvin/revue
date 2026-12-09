@@ -3,283 +3,467 @@ import Combine
 import Foundation
 import Speech
 
-private struct UncheckedBox<T>: @unchecked Sendable {
-    let value: T
+private final class ContinuationOnce<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+
+    init(_ continuation: CheckedContinuation<T, Error>) {
+        self.continuation = continuation
+    }
+
+    func resume(returning value: T) {
+        lock.lock()
+        let c = continuation
+        continuation = nil
+        lock.unlock()
+        c?.resume(returning: value)
+    }
+
+    func resume(throwing error: Error) {
+        lock.lock()
+        let c = continuation
+        continuation = nil
+        lock.unlock()
+        c?.resume(throwing: error)
+    }
 }
 
-/// Non-isolated audio/speech pipeline isolating AVAudioEngine's real-time audio thread
-/// from Swift 6 @MainActor state.
-private final class SpeechAudioPipeline: @unchecked Sendable {
+private final class LockedString: @unchecked Sendable {
     private let lock = NSLock()
-    private var audioEngine: AVAudioEngine?
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var recognitionTask: SFSpeechRecognitionTask?
-    private var activeSessionID: Int = 0
+    private var value: String = ""
 
-    func start(
-        contextualStrings: [String],
-        onTranscript: @escaping @Sendable (Int, String, Bool) -> Void,
-        onLevel: @escaping @Sendable (Int, Float) -> Void,
-        onError: @escaping @Sendable (Int, String) -> Void
-    ) throws -> Int {
-        stop()
+    func set(_ next: String) {
+        lock.lock()
+        value = next
+        lock.unlock()
+    }
 
-        let preferred = SFSpeechRecognizer(locale: Locale.current)
-        let recognizer: SFSpeechRecognizer?
-        if let preferred, preferred.isAvailable {
-            recognizer = preferred
-        } else if let fallback = SFSpeechRecognizer(locale: Locale(identifier: "en-US")), fallback.isAvailable {
-            recognizer = fallback
-        } else {
-            recognizer = preferred ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    func get() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+private final class LockedSpeechCancelHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var task: SFSpeechRecognitionTask?
+    private var once: ContinuationOnce<String>?
+
+    func bind(task: SFSpeechRecognitionTask, once: ContinuationOnce<String>) {
+        lock.lock()
+        let alreadyCancelled = cancelled
+        if !alreadyCancelled {
+            self.task = task
+            self.once = once
         }
-        guard let recognizer else {
-            throw NSError(
-                domain: "RevueSpeech",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Speech recognizer is unavailable for this locale."]
-            )
+        lock.unlock()
+
+        if alreadyCancelled {
+            task.cancel()
+            once.resume(throwing: CancellationError())
         }
-        guard recognizer.isAvailable else {
-            throw NSError(
-                domain: "RevueSpeech",
-                code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Speech recognition is temporarily unavailable."]
-            )
-        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let activeTask = task
+        let activeOnce = once
+        task = nil
+        once = nil
+        lock.unlock()
+
+        activeTask?.cancel()
+        activeOnce?.resume(throwing: CancellationError())
+    }
+}
+
+private struct RecordedAudioClip: Sendable {
+    let url: URL
+    let durationSec: TimeInterval
+}
+
+/// Non-isolated audio recorder pipeline isolating AVAudioRecorder lifecycle and temp-file cleanup
+/// from Swift 6 @MainActor state (allowing safe cleanup from `deinit`).
+private final class WhisperRecordingPipeline: @unchecked Sendable {
+    private static let maxRecordingDurationSec: TimeInterval = 300 // 5 minutes max per dictation
+
+    private let lock = NSLock()
+    private var recorder: AVAudioRecorder?
+    private var fileURL: URL?
+    private var startedAt: Date?
+
+    func startRecording() throws -> URL {
+        cancelAndCleanup()
 
         let audioSession = AVAudioSession.sharedInstance()
-        try audioSession.setCategory(.record, mode: .measurement, options: [.duckOthers])
+        try audioSession.setCategory(.record, mode: .default, options: [.duckOthers])
         try audioSession.setActive(true, options: [.notifyOthersOnDeactivation])
 
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0 && format.channelCount > 0 else {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("revue-dictation-\(UUID().uuidString).m4a")
+
+        // 16 kHz mono AAC keeps uploads tiny (~48 kbps = ~6 KB/s) while matching Whisper's native rate.
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: 16_000.0,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+            AVEncoderBitRateKey: 48_000,
+        ]
+
+        let rec: AVAudioRecorder
+        do {
+            rec = try AVAudioRecorder(url: tempURL, settings: settings)
+        } catch {
+            try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+            throw error
+        }
+
+        rec.isMeteringEnabled = true
+        guard rec.prepareToRecord(), rec.record(forDuration: Self.maxRecordingDurationSec) else {
+            try? FileManager.default.removeItem(at: tempURL)
             try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
             throw NSError(
                 domain: "RevueSpeech",
                 code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "No active microphone input format detected."]
+                userInfo: [NSLocalizedDescriptionKey: "Could not start microphone recording."]
             )
         }
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.taskHint = .dictation
-        request.addsPunctuation = true
-        if !contextualStrings.isEmpty {
-            request.contextualStrings = contextualStrings
-        }
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
-
         lock.lock()
-        activeSessionID += 1
-        let sessionID = activeSessionID
-        audioEngine = engine
-        recognitionRequest = request
+        recorder = rec
+        fileURL = tempURL
+        startedAt = Date()
         lock.unlock()
 
-        let requestBox = UncheckedBox(value: request)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            requestBox.value.append(buffer)
-            if let channelData = buffer.floatChannelData?[0] {
-                let frameCount = Int(buffer.frameLength)
-                if frameCount > 0 {
-                    var sumSquares: Float = 0
-                    let strideStep = max(1, frameCount / 128)
-                    var samples = 0
-                    var i = 0
-                    while i < frameCount {
-                        let sample = channelData[i]
-                        sumSquares += sample * sample
-                        samples += 1
-                        i += strideStep
-                    }
-                    let rms = sqrt(sumSquares / Float(max(1, samples)))
-                    let level = min(1.0, max(0.0, rms * 6.0))
-                    onLevel(sessionID, level)
-                }
-            }
-        }
-
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            inputNode.removeTap(onBus: 0)
-            try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
-            lock.lock()
-            audioEngine = nil
-            recognitionRequest = nil
-            lock.unlock()
-            throw error
-        }
-
-        let task = recognizer.recognitionTask(with: request) { result, error in
-            if let result {
-                let text = result.bestTranscription.formattedString
-                let isFinal = result.isFinal
-                onTranscript(sessionID, text, isFinal)
-            }
-            if let error {
-                let nsErr = error as NSError
-                // Ignore benign cancellation codes emitted during normal stop.
-                let isBenign = (nsErr.domain == "kAFAssistantErrorDomain" && (nsErr.code == 216 || nsErr.code == 203 || nsErr.code == 1110))
-                if !isBenign {
-                    onError(sessionID, error.localizedDescription)
-                }
-            }
-        }
-
-        lock.lock()
-        if activeSessionID == sessionID {
-            recognitionTask = task
-        } else {
-            task.cancel()
-        }
-        lock.unlock()
-
-        return sessionID
+        return tempURL
     }
 
-    func stop() {
+    func pollMeter() -> (isActive: Bool, level: Float) {
         lock.lock()
-        activeSessionID += 1
-        let engine = audioEngine
-        let request = recognitionRequest
-        let task = recognitionTask
-        audioEngine = nil
-        recognitionRequest = nil
-        recognitionTask = nil
+        let rec = recorder
+        lock.unlock()
+        guard let rec else { return (false, 0) }
+        guard rec.isRecording else { return (false, 0) }
+        rec.updateMeters()
+        let db = rec.averagePower(forChannel: 0)
+        // Map typical voice dB range [-55, -5] into [0, 1].
+        let normalized = (db + 55.0) / 50.0
+        return (true, min(1.0, max(0.0, normalized)))
+    }
+
+    func stopRecording() -> RecordedAudioClip? {
+        lock.lock()
+        let rec = recorder
+        let url = fileURL
+        let started = startedAt
+        recorder = nil
+        fileURL = nil
+        startedAt = nil
         lock.unlock()
 
-        let hadActiveSession = (engine != nil || request != nil || task != nil)
-        if let engine {
-            if engine.isRunning {
-                engine.stop()
-            }
-            engine.inputNode.removeTap(onBus: 0)
-        }
-        request?.endAudio()
-        task?.cancel()
-        if hadActiveSession {
+        let hadActive = (rec != nil || url != nil)
+        let recordedDuration = rec?.currentTime ?? 0
+        rec?.stop()
+        if hadActive {
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        }
+        guard let url else { return nil }
+        let elapsed = started.map { Date().timeIntervalSince($0) } ?? recordedDuration
+        let effectiveDuration = recordedDuration > 0 ? recordedDuration : elapsed
+        return RecordedAudioClip(url: url, durationSec: effectiveDuration)
+    }
+
+    func cancelAndCleanup() {
+        if let clip = stopRecording() {
+            try? FileManager.default.removeItem(at: clip.url)
         }
     }
 }
 
-/// Main-actor controller powering the iPadOS speech-to-text button inside the line comment composer.
+/// Main-actor dictation controller: records compressed 16 kHz audio on the iPad and transcribes
+/// via `revued`'s local Whisper daemon (`POST /v1/transcribe`), falling back to Apple on-device
+/// file recognition only if the server is unreachable.
 @MainActor
 final class SpeechDictationController: ObservableObject {
     @Published private(set) var isRecording = false
     @Published private(set) var isStarting = false
+    @Published private(set) var isTranscribing = false
     @Published private(set) var audioLevel: Float = 0
     @Published private(set) var statusMessage: String?
     @Published private(set) var errorMessage: String?
 
-    private nonisolated let pipeline = SpeechAudioPipeline()
-    private var currentSessionID: Int = 0
-    private var startAttemptID: Int = 0
-    private var onTranscriptCallback: ((String) -> Void)?
+    private nonisolated let pipeline = WhisperRecordingPipeline()
+    private var attemptID: Int = 0
+    private var startTask: Task<Void, Never>?
+    private var meterTask: Task<Void, Never>?
+    private var transcribeTask: Task<Void, Never>?
+    private var activeAPI: RevueAPIClient?
+    private var activeContextualStrings: [String] = []
+    private var onTranscriptCallback: (@MainActor (String) -> Void)?
 
     deinit {
-        pipeline.stop()
+        pipeline.cancelAndCleanup()
     }
 
     func toggleRecording(
+        api: RevueAPIClient? = nil,
         contextualStrings: [String],
-        onTranscript: @escaping (String) -> Void
+        onTranscript: @escaping @MainActor (String) -> Void
     ) {
-        if isRecording || isStarting {
+        if isRecording {
+            finishRecordingAndTranscribe()
+            return
+        }
+        if isStarting || isTranscribing {
             stopRecording()
             return
         }
-        startAttemptID += 1
-        let attempt = startAttemptID
+
+        attemptID += 1
+        let attempt = attemptID
         isStarting = true
+        errorMessage = nil
+        activeAPI = api
+        activeContextualStrings = contextualStrings
         onTranscriptCallback = onTranscript
-        Task { [weak self] in
+        startTask?.cancel()
+        startTask = Task { [weak self] in
             await self?.startRecording(attempt: attempt, contextualStrings: contextualStrings)
         }
     }
 
     func stopRecording() {
-        startAttemptID += 1
-        pipeline.stop()
-        currentSessionID = 0
+        attemptID += 1
+        startTask?.cancel()
+        startTask = nil
+        meterTask?.cancel()
+        meterTask = nil
+        transcribeTask?.cancel()
+        transcribeTask = nil
+        pipeline.cancelAndCleanup()
+        activeAPI = nil
+        activeContextualStrings = []
         onTranscriptCallback = nil
         isStarting = false
         isRecording = false
+        isTranscribing = false
         audioLevel = 0
         statusMessage = nil
     }
 
     private func startRecording(attempt: Int, contextualStrings: [String]) async {
-        errorMessage = nil
-        statusMessage = "Requesting mic & speech permissions..."
-
-        let speechStatus = await Self.requestSpeechAuthorization()
-        guard attempt == startAttemptID else { return }
-        guard speechStatus == .authorized else {
-            isStarting = false
-            statusMessage = nil
-            onTranscriptCallback = nil
-            errorMessage = "Speech recognition permission denied. Enable it in Settings (or use the iPad keyboard mic)."
-            return
-        }
+        statusMessage = "Requesting microphone permission..."
 
         let micGranted = await AVAudioApplication.requestRecordPermission()
-        guard attempt == startAttemptID else { return }
+        guard !Task.isCancelled, attempt == attemptID else { return }
         guard micGranted else {
-            isStarting = false
-            statusMessage = nil
-            onTranscriptCallback = nil
+            stopRecording()
             errorMessage = "Microphone permission denied. Enable it in Settings (or use the iPad keyboard mic)."
             return
         }
 
         do {
-            let sessionID = try pipeline.start(
-                contextualStrings: contextualStrings,
-                onTranscript: { @Sendable [weak self] sid, text, isFinal in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isRecording, self.currentSessionID == sid else { return }
-                        self.onTranscriptCallback?(text)
-                        if isFinal {
-                            self.stopRecording()
-                        }
-                    }
-                },
-                onLevel: { @Sendable [weak self] sid, level in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isRecording, self.currentSessionID == sid else { return }
-                        self.audioLevel = level
-                    }
-                },
-                onError: { @Sendable [weak self] sid, message in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isRecording, self.currentSessionID == sid else { return }
-                        self.stopRecording()
-                        self.errorMessage = message
-                    }
-                }
-            )
-            guard attempt == startAttemptID else {
-                pipeline.stop()
+            _ = try pipeline.startRecording()
+            guard !Task.isCancelled, attempt == attemptID else {
+                pipeline.cancelAndCleanup()
                 return
             }
-            currentSessionID = sessionID
             isStarting = false
             isRecording = true
-            statusMessage = contextualStrings.isEmpty
-                ? "Listening..."
-                : "Listening (biased for \(min(contextualStrings.count, 80)) code symbols)..."
+            let hintCount = min(contextualStrings.count, 32)
+            statusMessage = hintCount > 0
+                ? "Listening (Whisper, biased for \(hintCount) code symbols)..."
+                : "Listening (Whisper on server)..."
+            startLevelMetering(attempt: attempt)
         } catch {
             stopRecording()
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func startLevelMetering(attempt: Int) {
+        meterTask?.cancel()
+        meterTask = Task { [weak self] in
+            var ticks = 0
+            while !Task.isCancelled {
+                guard let self, self.isRecording, self.attemptID == attempt else { return }
+                let sample = self.pipeline.pollMeter()
+                self.audioLevel = sample.level
+                // If iOS interrupts recording (call/Siri/lock) or max duration expires,
+                // automatically transcribe whatever was recorded instead of staying stuck.
+                if !sample.isActive && ticks >= 6 {
+                    self.finishRecordingAndTranscribe()
+                    return
+                }
+                ticks += 1
+                try? await Task.sleep(nanoseconds: 65_000_000)
+            }
+        }
+    }
+
+    private func finishRecordingAndTranscribe() {
+        meterTask?.cancel()
+        meterTask = nil
+        let capturedAttempt = attemptID
+        let hints = activeContextualStrings
+        let callback = onTranscriptCallback
+        let apiClient = activeAPI ?? RevueAPIClient()
+        activeAPI = nil
+
+        guard let clip = pipeline.stopRecording() else {
+            stopRecording()
+            return
+        }
+
+        isRecording = false
+        audioLevel = 0
+
+        if clip.durationSec < 0.2 {
+            try? FileManager.default.removeItem(at: clip.url)
+            onTranscriptCallback = nil
+            activeContextualStrings = []
+            statusMessage = "Recording too short — tap Dictate, speak, then tap Stop."
+            return
+        }
+
+        isTranscribing = true
+        errorMessage = nil
+        statusMessage = "Transcribing with Whisper..."
+
+        transcribeTask?.cancel()
+        transcribeTask = Task { [weak self] in
+            defer { try? FileManager.default.removeItem(at: clip.url) }
+
+            do {
+                let audioData = try Data(contentsOf: clip.url)
+                guard !audioData.isEmpty else {
+                    throw NSError(
+                        domain: "RevueSpeech",
+                        code: 4,
+                        userInfo: [NSLocalizedDescriptionKey: "Recorded audio was empty."]
+                    )
+                }
+
+                let response = try await apiClient.transcribeAudio(
+                    audioData: audioData,
+                    filename: clip.url.lastPathComponent,
+                    hints: hints,
+                    language: "en"
+                )
+                guard !Task.isCancelled, let self, self.attemptID == capturedAttempt else { return }
+
+                self.isTranscribing = false
+                self.onTranscriptCallback = nil
+                self.activeContextualStrings = []
+
+                let cleaned = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleaned.isEmpty {
+                    self.statusMessage = "No speech detected."
+                } else {
+                    callback?(cleaned)
+                    if let ms = response.durationMs, ms > 0 {
+                        let secs = String(format: "%.1fs", Double(ms) / 1000.0)
+                        self.statusMessage = "Transcribed via Whisper (\(secs))"
+                    } else {
+                        self.statusMessage = "Transcribed via Whisper"
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch let serverError {
+                if (serverError as? URLError)?.code == .cancelled || Task.isCancelled {
+                    return
+                }
+                guard self?.attemptID == capturedAttempt else { return }
+
+                // Server Whisper failed or is unreachable — try Apple on-device file recognition
+                // on the already-recorded clip so the user does not have to re-dictate.
+                self?.statusMessage = "Server Whisper unavailable — trying on-device fallback..."
+                let fallbackText = await Self.transcribeFileOnDevice(url: clip.url, contextualStrings: hints)
+                guard !Task.isCancelled, let self, self.attemptID == capturedAttempt else { return }
+
+                self.isTranscribing = false
+                self.onTranscriptCallback = nil
+                self.activeContextualStrings = []
+
+                if let fallbackText {
+                    let cleaned = fallbackText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cleaned.isEmpty {
+                        self.statusMessage = "No speech detected (on-device fallback)."
+                    } else {
+                        callback?(cleaned)
+                        self.statusMessage = "Whisper unreachable — transcribed on-device"
+                    }
+                    return
+                }
+
+                self.statusMessage = nil
+                self.errorMessage = "Whisper transcription failed: \(serverError.localizedDescription)"
+            }
+        }
+    }
+
+    private nonisolated static func transcribeFileOnDevice(
+        url: URL,
+        contextualStrings: [String]
+    ) async -> String? {
+        guard !Task.isCancelled else { return nil }
+        let authStatus = await requestSpeechAuthorization()
+        guard !Task.isCancelled, authStatus == .authorized else { return nil }
+
+        let preferred = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        let recognizer: SFSpeechRecognizer?
+        if let preferred, preferred.isAvailable {
+            recognizer = preferred
+        } else if let current = SFSpeechRecognizer(locale: Locale.current), current.isAvailable {
+            recognizer = current
+        } else {
+            recognizer = nil
+        }
+        guard let recognizer else { return nil }
+
+        let cancelHandle = LockedSpeechCancelHandle()
+        return try? await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                let once = ContinuationOnce(continuation)
+                let latest = LockedString()
+
+                let request = SFSpeechURLRecognitionRequest(url: url)
+                request.shouldReportPartialResults = false
+                request.taskHint = .dictation
+                request.addsPunctuation = true
+                if !contextualStrings.isEmpty {
+                    request.contextualStrings = contextualStrings
+                }
+                if recognizer.supportsOnDeviceRecognition {
+                    request.requiresOnDeviceRecognition = true
+                }
+
+                let task = recognizer.recognitionTask(with: request) { result, error in
+                    if let result {
+                        latest.set(result.bestTranscription.formattedString)
+                        if result.isFinal {
+                            once.resume(returning: result.bestTranscription.formattedString)
+                            return
+                        }
+                    }
+                    if let error {
+                        let partial = latest.get()
+                        if !partial.isEmpty {
+                            once.resume(returning: partial)
+                        } else {
+                            once.resume(throwing: error)
+                        }
+                    }
+                }
+                cancelHandle.bind(task: task, once: once)
+            }
+        } onCancel: {
+            cancelHandle.cancel()
         }
     }
 

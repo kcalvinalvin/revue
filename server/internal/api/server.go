@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"github.com/kcalvinalvin/revue/server/internal/diff"
 	"github.com/kcalvinalvin/revue/server/internal/outbound"
 	"github.com/kcalvinalvin/revue/server/internal/review"
+	"github.com/kcalvinalvin/revue/server/internal/transcribe"
 	"github.com/kcalvinalvin/revue/server/internal/tunables"
 )
 
@@ -37,6 +39,7 @@ type Config struct {
 	Reviews              *review.Manager
 	Broker               *broker.Broker
 	AgentEdits           *agentedit.Manager
+	Transcriber          transcribe.Transcriber
 	HeartbeatInterval    time.Duration
 }
 
@@ -107,6 +110,10 @@ func NewServer(cfg Config) *Server {
 	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/followup", s.handleFollowUpQuestion)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/cancel", s.handleCancelQuestion)
 	s.mux.HandleFunc("DELETE /v1/reviews/{id}/questions/{questionId}", s.handleDeleteQuestion)
+
+	// Local speech-to-text transcription endpoints (backed by loopback whisper-server)
+	s.mux.HandleFunc("GET /v1/transcribe/status", s.handleTranscribeStatus)
+	s.mux.HandleFunc("POST /v1/transcribe", s.handleTranscribe)
 
 	if s.cfg.AgentEdits != nil {
 		s.cfg.AgentEdits.SetEventHandler(func(kind, msg string) {
@@ -848,6 +855,91 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func (s *Server) handleTranscribeStatus(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Transcriber == nil {
+		writeJSON(w, http.StatusOK, transcribe.Status{
+			Available: false,
+			Engine:    "none",
+			Error:     "server transcription not configured",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.cfg.Transcriber.Status(r.Context()))
+}
+
+func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Transcriber == nil {
+		http.Error(w, "server transcription not configured", http.StatusServiceUnavailable)
+		return
+	}
+	const maxUploadBytes = 25 << 20 // 25 MiB
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "audio upload exceeds 25 MiB limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid multipart form: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+
+	file, hdr, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, "missing audio file field: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	var hints []string
+	if rawHints := strings.TrimSpace(r.FormValue("hints")); rawHints != "" {
+		var parsed []string
+		if strings.HasPrefix(rawHints, "[") && json.Unmarshal([]byte(rawHints), &parsed) == nil {
+			hints = append(hints, parsed...)
+		} else {
+			for _, part := range strings.Split(rawHints, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					hints = append(hints, p)
+				}
+			}
+		}
+	}
+	if r.MultipartForm != nil {
+		for _, h := range r.MultipartForm.Value["hint"] {
+			if p := strings.TrimSpace(h); p != "" {
+				hints = append(hints, p)
+			}
+		}
+	}
+
+	res, err := s.cfg.Transcriber.Transcribe(r.Context(), transcribe.Request{
+		Audio:    file,
+		Filename: hdr.Filename,
+		Prompt:   r.FormValue("prompt"),
+		Hints:    hints,
+		Language: r.FormValue("language"),
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		if errors.Is(err, transcribe.ErrAudioTooLarge) {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
+		if errors.Is(err, transcribe.ErrUnavailable) {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

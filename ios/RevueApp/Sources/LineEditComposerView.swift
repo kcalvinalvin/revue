@@ -8,6 +8,7 @@ struct LineEditComposerView: View {
     let existingLineComments: [LineComment]
     let availableBackends: [AgentBackendInfo]
     let initialBackend: String
+    let api: RevueAPIClient?
     let isSubmittingDisabledReason: String?
     let onFixNow: @MainActor (String, String) async throws -> Void
     let onQueueComment: @MainActor (String) async throws -> Void
@@ -51,6 +52,7 @@ struct LineEditComposerView: View {
         existingLineComments: [LineComment],
         availableBackends: [AgentBackendInfo],
         initialBackend: String,
+        api: RevueAPIClient? = nil,
         isSubmittingDisabledReason: String? = nil,
         onFixNow: @escaping @MainActor (String, String) async throws -> Void,
         onQueueComment: @escaping @MainActor (String) async throws -> Void,
@@ -60,6 +62,7 @@ struct LineEditComposerView: View {
         self.existingLineComments = existingLineComments
         self.availableBackends = availableBackends
         self.initialBackend = initialBackend
+        self.api = api
         self.isSubmittingDisabledReason = isSubmittingDisabledReason
         self.onFixNow = onFixNow
         self.onQueueComment = onQueueComment
@@ -228,30 +231,45 @@ struct LineEditComposerView: View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 isEditorFocused = false
-                let prefix = trimmedInstruction
-                speech.toggleRecording(contextualStrings: anchor.contextualIdentifiers) { transcript in
+                speech.toggleRecording(api: api, contextualStrings: anchor.contextualIdentifiers) { transcript in
                     let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if prefix.isEmpty {
+                    guard !cleaned.isEmpty else { return }
+                    let current = trimmedInstruction
+                    if current.isEmpty {
                         instructionText = cleaned
-                    } else if cleaned.isEmpty {
-                        instructionText = prefix
                     } else {
-                        instructionText = prefix + " " + cleaned
+                        instructionText = current + " " + cleaned
                     }
                 }
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: (speech.isRecording || speech.isStarting) ? "stop.circle.fill" : "mic.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .symbolEffect(.pulse, isActive: speech.isRecording || speech.isStarting)
+                    if speech.isTranscribing {
+                        ProgressView()
+                            .tint(.cyan)
+                            .frame(width: 24, height: 24)
+                    } else {
+                        Image(systemName: (speech.isRecording || speech.isStarting) ? "stop.circle.fill" : "mic.fill")
+                            .font(.system(size: 20, weight: .semibold))
+                            .symbolEffect(.pulse, isActive: speech.isRecording || speech.isStarting)
+                    }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(speech.isRecording ? "Listening — Tap to Stop" : (speech.isStarting ? "Starting Microphone..." : "Dictate Instruction (Speech-to-Text)"))
-                            .font(.system(.subheadline, design: .rounded).weight(.bold))
+                        Text(
+                            speech.isRecording
+                                ? "Listening — Tap to Transcribe"
+                                : (speech.isTranscribing
+                                    ? "Transcribing with Whisper..."
+                                    : (speech.isStarting ? "Starting Microphone..." : "Dictate Instruction (Whisper)"))
+                        )
+                        .font(.system(.subheadline, design: .rounded).weight(.bold))
                         if speech.isRecording {
-                            Text("Speak naturally; code symbols on screen are prioritized")
+                            Text("Speak naturally; tap again to transcribe with code symbols")
                                 .font(.caption2)
                                 .opacity(0.9)
+                        } else if speech.isTranscribing {
+                            Text("Tap to cancel")
+                                .font(.caption2)
+                                .opacity(0.85)
                         }
                     }
 
@@ -264,7 +282,11 @@ struct LineEditComposerView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
                 .frame(maxWidth: .infinity)
-                .background(speech.isRecording ? Color.red.opacity(0.88) : Color.cyan.opacity(0.22))
+                .background(
+                    speech.isRecording
+                        ? Color.red.opacity(0.88)
+                        : (speech.isTranscribing ? Color.cyan.opacity(0.14) : Color.cyan.opacity(0.22))
+                )
                 .foregroundStyle(speech.isRecording ? Color.white : Color.cyan)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .overlay(

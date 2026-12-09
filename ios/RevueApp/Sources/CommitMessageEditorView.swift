@@ -9,6 +9,7 @@ struct CommitMessageEditorView: View {
     let initialSubject: String
     let initialBody: String
     let contextualIdentifiers: [String]
+    let api: RevueAPIClient?
     let isSubmittingDisabledReason: String?
     let onSave: @MainActor (String) async throws -> Void
 
@@ -34,6 +35,7 @@ struct CommitMessageEditorView: View {
         initialSubject: String,
         initialBody: String,
         contextualIdentifiers: [String] = [],
+        api: RevueAPIClient? = nil,
         isSubmittingDisabledReason: String? = nil,
         onSave: @escaping @MainActor (String) async throws -> Void
     ) {
@@ -42,6 +44,7 @@ struct CommitMessageEditorView: View {
         self.initialSubject = initialSubject
         self.initialBody = initialBody
         self.contextualIdentifiers = contextualIdentifiers
+        self.api = api
         self.isSubmittingDisabledReason = isSubmittingDisabledReason
         self.onSave = onSave
         _subjectText = State(initialValue: initialSubject)
@@ -233,19 +236,15 @@ struct CommitMessageEditorView: View {
                 let targetSubject = (focusedField == .subject)
                 dictationTargetIsSubject = targetSubject
                 focusedField = nil
-                let prefix = targetSubject
-                    ? subjectText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    : bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
-                speech.toggleRecording(contextualStrings: contextualIdentifiers) { transcript in
+                speech.toggleRecording(api: api, contextualStrings: contextualIdentifiers) { transcript in
                     let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let updated: String
-                    if prefix.isEmpty {
-                        updated = cleaned
-                    } else if cleaned.isEmpty {
-                        updated = prefix
-                    } else {
-                        updated = prefix + (targetSubject ? " " : "\n\n") + cleaned
-                    }
+                    guard !cleaned.isEmpty else { return }
+                    let current = targetSubject
+                        ? subjectText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        : bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let updated = current.isEmpty
+                        ? cleaned
+                        : current + (targetSubject ? " " : "\n\n") + cleaned
                     if targetSubject {
                         subjectText = updated
                     } else {
@@ -254,19 +253,33 @@ struct CommitMessageEditorView: View {
                 }
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: (speech.isRecording || speech.isStarting) ? "stop.circle.fill" : "mic.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .symbolEffect(.pulse, isActive: speech.isRecording || speech.isStarting)
+                    if speech.isTranscribing {
+                        ProgressView()
+                            .tint(.cyan)
+                            .frame(width: 22, height: 22)
+                    } else {
+                        Image(systemName: (speech.isRecording || speech.isStarting) ? "stop.circle.fill" : "mic.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .symbolEffect(.pulse, isActive: speech.isRecording || speech.isStarting)
+                    }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(speech.isRecording
-                             ? "Listening — Tap to Stop"
-                             : (speech.isStarting ? "Starting Microphone..." : "Dictate into Commit Message"))
-                            .font(.system(.subheadline, design: .rounded).weight(.bold))
+                        Text(
+                            speech.isRecording
+                                ? "Listening — Tap to Transcribe"
+                                : (speech.isTranscribing
+                                    ? "Transcribing with Whisper..."
+                                    : (speech.isStarting ? "Starting Microphone..." : "Dictate into Commit Message (Whisper)"))
+                        )
+                        .font(.system(.subheadline, design: .rounded).weight(.bold))
                         if speech.isRecording {
                             Text("Appending to \(dictationTargetIsSubject ? "subject" : "body") with code symbol hints")
                                 .font(.caption2)
                                 .opacity(0.9)
+                        } else if speech.isTranscribing {
+                            Text("Tap to cancel")
+                                .font(.caption2)
+                                .opacity(0.85)
                         }
                     }
 
@@ -279,7 +292,11 @@ struct CommitMessageEditorView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity)
-                .background(speech.isRecording ? Color.red.opacity(0.88) : Color.cyan.opacity(0.18))
+                .background(
+                    speech.isRecording
+                        ? Color.red.opacity(0.88)
+                        : (speech.isTranscribing ? Color.cyan.opacity(0.12) : Color.cyan.opacity(0.18))
+                )
                 .foregroundStyle(speech.isRecording ? Color.white : Color.cyan)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .overlay(

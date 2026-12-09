@@ -16,6 +16,7 @@ import (
 	"github.com/kcalvinalvin/revue/server/internal/broker"
 	"github.com/kcalvinalvin/revue/server/internal/diff"
 	"github.com/kcalvinalvin/revue/server/internal/review"
+	"github.com/kcalvinalvin/revue/server/internal/transcribe"
 	"github.com/kcalvinalvin/revue/server/internal/tunables"
 )
 
@@ -33,6 +34,8 @@ func main() {
 	agentBackend := flag.String("agent-backend", "agy", "default coding agent CLI for in-app commit edits (agy, claude, codex, opencode)")
 	agentModel := flag.String("agent-model", "", "optional default model override for the coding agent")
 	agentTimeout := flag.Duration("agent-timeout", 10*time.Minute, "timeout per in-app agent edit job")
+	whisperURL := flag.String("whisper-url", "http://127.0.0.1:8791", "loopback whisper-server URL for POST /v1/transcribe (empty disables)")
+	whisperModel := flag.String("whisper-model", "large-v3-turbo-q8_0", "display name of the whisper model served at -whisper-url")
 	flag.Parse()
 
 	var fix *diff.ReviewFixture
@@ -90,6 +93,11 @@ func main() {
 		log.Fatalf("init agent editor: %v", err)
 	}
 
+	var transcriber transcribe.Transcriber
+	if trimmed := strings.TrimSpace(*whisperURL); trimmed != "" {
+		transcriber = transcribe.NewWhisperClient(trimmed, *whisperModel)
+	}
+
 	srv := api.NewServer(api.Config{
 		AllowedTailscaleUser: *allowedUser,
 		BearerToken:          token,
@@ -98,6 +106,7 @@ func main() {
 		Reviews:              mgr,
 		Broker:               lspBroker,
 		AgentEdits:           agentMgr,
+		Transcriber:          transcriber,
 		HeartbeatInterval:    15 * time.Second,
 	})
 
@@ -106,7 +115,7 @@ func main() {
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	fmt.Printf("revued (Stage 2+Edit) listening on http://%s (state=%s, scan=%s, agent=%s)\n", *listen, *stateDir, *scanRootsCSV, agentMgr.DefaultBackend())
+	fmt.Printf("revued (Stage 2+Edit) listening on http://%s (state=%s, scan=%s, agent=%s, whisper=%s)\n", *listen, *stateDir, *scanRootsCSV, agentMgr.DefaultBackend(), strings.TrimSpace(*whisperURL))
 	log.Fatal(httpSrv.ListenAndServe())
 }
 

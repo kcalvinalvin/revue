@@ -416,4 +416,56 @@ final class RevueAPIClient: Sendable {
             throw RevueAPIError(message: "Delete question failed (HTTP \(http.statusCode)): \(msg)")
         }
     }
+
+    // MARK: - Server Speech-to-Text (Whisper)
+
+    struct TranscribeResponse: Decodable, Sendable {
+        let text: String
+        let engine: String
+        let model: String?
+        let durationMs: Int64?
+    }
+
+    func transcribeAudio(
+        audioData: Data,
+        filename: String = "dictation.m4a",
+        hints: [String] = [],
+        language: String = "en"
+    ) async throws -> TranscribeResponse {
+        var req = URLRequest(url: try makeURL("/v1/transcribe"), timeoutInterval: 90)
+        req.httpMethod = "POST"
+        let boundary = "Boundary-\(UUID().uuidString)"
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+        var body = Data()
+        func appendTextField(name: String, value: String) {
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            body.append(Data("\(value)\r\n".utf8))
+        }
+
+        if !language.isEmpty {
+            appendTextField(name: "language", value: language)
+        }
+        if !hints.isEmpty,
+           let encodedHints = try? JSONEncoder().encode(Array(hints.prefix(64))),
+           let hintsJSON = String(data: encodedHints, encoding: .utf8) {
+            appendTextField(name: "hints", value: hintsJSON)
+        }
+
+        let safeFilename = filename
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        let effectiveFilename = safeFilename.isEmpty ? "dictation.m4a" : safeFilename
+        let mimeType = effectiveFilename.lowercased().hasSuffix(".wav") ? "audio/wav" : "audio/mp4"
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(effectiveFilename)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
+        body.append(audioData)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        req.httpBody = body
+        return try await decode(TranscribeResponse.self, from: req)
+    }
 }
