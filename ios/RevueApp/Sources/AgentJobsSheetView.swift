@@ -579,6 +579,14 @@ struct AgentJobsSheetView: View {
 
     private var editHistorySection: some View {
         let hasActiveOrQueued = !activeRunningJobs.isEmpty || !orderedQueuedJobs.isEmpty
+        let emptyCopy: String
+        if !orderedQueuedJobs.isEmpty {
+            emptyCopy = "Queued edits above will run automatically in order."
+        } else if !activeRunningJobs.isEmpty {
+            emptyCopy = "Active edit is shown above. Completed edits will appear here."
+        } else {
+            emptyCopy = "No agent edits yet. Tap any commit message line, gutter line number, or code token to edit directly or with an agent."
+        }
         return VStack(alignment: .leading, spacing: 10) {
             sectionHeader(
                 title: hasActiveOrQueued ? "Edit History" : "Agent Commit Edits",
@@ -604,14 +612,6 @@ struct AgentJobsSheetView: View {
                         .stroke(neutralCardBorder, lineWidth: 1)
                 )
             } else if historyJobs.isEmpty {
-                let emptyCopy: String
-                if !orderedQueuedJobs.isEmpty {
-                    emptyCopy = "Queued edits above will run automatically in order."
-                } else if !activeRunningJobs.isEmpty {
-                    emptyCopy = "Active edit is shown above. Completed edits will appear here."
-                } else {
-                    emptyCopy = "No agent edits yet. Tap any commit message line, gutter line number, or code token to edit directly or with an agent."
-                }
                 Text(emptyCopy)
                     .font(.system(.footnote, design: .monospaced))
                     .foregroundStyle(.secondary)
