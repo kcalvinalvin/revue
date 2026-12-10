@@ -430,6 +430,7 @@ func (m *Manager) scheduleAfterEdit(repoKey, sourceQuestionID string) {
 		m.scheduleQuestion(repoKey, sourceQuestionID)
 	}
 	m.scheduleRepo(repoKey)
+	m.scheduleSessions()
 }
 
 // scheduleAllPending wakes any queued repos and Q&A threads after startup reattachment.
@@ -459,7 +460,7 @@ func (m *Manager) scheduleRepo(repoKey string) {
 		m.mu.Unlock()
 		return
 	}
-	if _, busy := m.activeRepo[repoKey]; busy {
+	if m.isRepoBusyLocked(repoKey) {
 		m.mu.Unlock()
 		return
 	}

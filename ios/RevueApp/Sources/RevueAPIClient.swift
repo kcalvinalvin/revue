@@ -534,6 +534,214 @@ final class RevueAPIClient: Sendable {
         }
     }
 
+    // MARK: - Repositories & Standalone Work Queue Sessions
+
+    func listRepos() async throws -> [RepoInfo] {
+        let req = URLRequest(url: try makeURL("/v1/repos"), timeoutInterval: 15)
+        let resp = try await decode(RepoListResponse.self, from: req)
+        return resp.repos
+    }
+
+    func listRepoRefs(repoPath: String) async throws -> RepoRefsResponse {
+        let url = try makeURL("/v1/repos/refs", query: [URLQueryItem(name: "repoPath", value: repoPath)])
+        let req = URLRequest(url: url, timeoutInterval: 15)
+        return try await decode(RepoRefsResponse.self, from: req)
+    }
+
+    func listWorkSessions() async throws -> WorkSessionsResponse {
+        let req = URLRequest(url: try makeURL("/v1/sessions"), timeoutInterval: 15)
+        return try await decode(WorkSessionsResponse.self, from: req)
+    }
+
+    func getWorkSession(sessionId: String) async throws -> WorkSession {
+        let req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)"), timeoutInterval: 15)
+        return try await decode(WorkSession.self, from: req)
+    }
+
+    func createWorkSession(
+        repoPath: String,
+        title: String? = nil,
+        prompt: String,
+        baseRef: String? = nil,
+        branch: String? = nil,
+        workspaceMode: String = "worktree",
+        backend: String? = nil,
+        startMode: String = "queue"
+    ) async throws -> WorkSession {
+        var req = URLRequest(url: try makeURL("/v1/sessions"), timeoutInterval: 25)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct CreateSessionBody: Encodable {
+            let repoPath: String
+            let title: String?
+            let prompt: String
+            let baseRef: String?
+            let branch: String?
+            let workspaceMode: String
+            let backend: String?
+            let startMode: String
+        }
+        req.httpBody = try JSONEncoder().encode(CreateSessionBody(
+            repoPath: repoPath,
+            title: title,
+            prompt: prompt,
+            baseRef: baseRef,
+            branch: branch,
+            workspaceMode: workspaceMode,
+            backend: backend,
+            startMode: startMode
+        ))
+        return try await decode(WorkSession.self, from: req)
+    }
+
+    func setWorkQueuePaused(_ paused: Bool) async throws -> WorkSessionsResponse {
+        var req = URLRequest(url: try makeURL("/v1/sessions/queue/pause"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct PauseBody: Encodable {
+            let paused: Bool
+        }
+        req.httpBody = try JSONEncoder().encode(PauseBody(paused: paused))
+        return try await decode(WorkSessionsResponse.self, from: req)
+    }
+
+    func reorderWorkSessions(sessionId: String, beforeSessionId: String?) async throws -> WorkSessionsResponse {
+        var req = URLRequest(url: try makeURL("/v1/sessions/reorder"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct ReorderBody: Encodable {
+            let sessionId: String
+            let beforeSessionId: String?
+        }
+        req.httpBody = try JSONEncoder().encode(ReorderBody(sessionId: sessionId, beforeSessionId: beforeSessionId))
+        return try await decode(WorkSessionsResponse.self, from: req)
+    }
+
+    func updateQueuedWorkSession(
+        sessionId: String,
+        title: String? = nil,
+        prompt: String? = nil,
+        repoPath: String? = nil,
+        baseRef: String? = nil,
+        branch: String? = nil,
+        workspaceMode: String? = nil,
+        backend: String? = nil
+    ) async throws -> WorkSession {
+        var req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)"), timeoutInterval: 15)
+        req.httpMethod = "PATCH"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct UpdateBody: Encodable {
+            let title: String?
+            let prompt: String?
+            let repoPath: String?
+            let baseRef: String?
+            let branch: String?
+            let workspaceMode: String?
+            let backend: String?
+        }
+        req.httpBody = try JSONEncoder().encode(UpdateBody(
+            title: title,
+            prompt: prompt,
+            repoPath: repoPath,
+            baseRef: baseRef,
+            branch: branch,
+            workspaceMode: workspaceMode,
+            backend: backend
+        ))
+        return try await decode(WorkSession.self, from: req)
+    }
+
+    func startQueuedWorkSession(sessionId: String) async throws -> WorkSession {
+        var req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)/start"), timeoutInterval: 20)
+        req.httpMethod = "POST"
+        return try await decode(WorkSession.self, from: req)
+    }
+
+    func cancelWorkSession(sessionId: String) async throws -> WorkSession {
+        var req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)/cancel"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        return try await decode(WorkSession.self, from: req)
+    }
+
+    func setWorkSessionSettled(sessionId: String, settled: Bool) async throws -> WorkSession {
+        var req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)/settle"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct SettleBody: Encodable {
+            let settled: Bool
+        }
+        req.httpBody = try JSONEncoder().encode(SettleBody(settled: settled))
+        return try await decode(WorkSession.self, from: req)
+    }
+
+    func deleteWorkSession(sessionId: String, removeWorktree: Bool = false) async throws {
+        var query: [URLQueryItem] = []
+        if removeWorktree {
+            query.append(URLQueryItem(name: "removeWorktree", value: "true"))
+        }
+        var req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)", query: query), timeoutInterval: 20)
+        req.httpMethod = "DELETE"
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw RevueAPIError(message: "Invalid HTTP response")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw RevueAPIError(message: "Delete session failed (HTTP \(http.statusCode)): \(msg)")
+        }
+    }
+
+    func addWorkSessionTurn(
+        sessionId: String,
+        prompt: String,
+        backend: String? = nil
+    ) async throws -> WorkSession {
+        var req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)/turns"), timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct AddTurnBody: Encodable {
+            let prompt: String
+            let backend: String?
+        }
+        req.httpBody = try JSONEncoder().encode(AddTurnBody(prompt: prompt, backend: backend))
+        return try await decode(WorkSession.self, from: req)
+    }
+
+    func updateQueuedWorkSessionTurn(
+        sessionId: String,
+        turnId: String,
+        prompt: String? = nil,
+        backend: String? = nil
+    ) async throws -> WorkSession {
+        var req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)/turns/\(turnId)"), timeoutInterval: 15)
+        req.httpMethod = "PATCH"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct UpdateTurnBody: Encodable {
+            let prompt: String?
+            let backend: String?
+        }
+        req.httpBody = try JSONEncoder().encode(UpdateTurnBody(prompt: prompt, backend: backend))
+        return try await decode(WorkSession.self, from: req)
+    }
+
+    func cancelWorkSessionTurn(sessionId: String, turnId: String) async throws -> WorkSession {
+        var req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)/turns/\(turnId)/cancel"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        return try await decode(WorkSession.self, from: req)
+    }
+
+    func reorderWorkSessionTurns(sessionId: String, turnId: String, beforeTurnId: String?) async throws -> WorkSession {
+        var req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)/turns/reorder"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct ReorderTurnsBody: Encodable {
+            let turnId: String
+            let beforeTurnId: String?
+        }
+        req.httpBody = try JSONEncoder().encode(ReorderTurnsBody(turnId: turnId, beforeTurnId: beforeTurnId))
+        return try await decode(WorkSession.self, from: req)
+    }
+
     // MARK: - Server Speech-to-Text (Whisper)
 
     struct TranscribeResponse: Decodable, Sendable {

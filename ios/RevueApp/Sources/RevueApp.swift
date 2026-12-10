@@ -4,7 +4,7 @@ import SwiftUI
 struct RevueApp: App {
     var body: some Scene {
         WindowGroup {
-            InboxView()
+            MainTabView()
         }
     }
 }

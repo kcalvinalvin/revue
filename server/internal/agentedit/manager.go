@@ -149,16 +149,19 @@ type Manager struct {
 	watcherWG    sync.WaitGroup
 	criticalWG   sync.WaitGroup
 
-	mu                    sync.Mutex
-	activeRepo            map[string]string             // repoPath -> running edit jobID
-	activeEditReviews     map[string]string             // edit jobID -> reviewID
-	queuedEditReviews     map[string]string             // queued edit jobID -> reviewID
-	cancels               map[string]context.CancelFunc // edit jobID -> cancel func
-	activeQuestions       map[string]bool               // questionID -> currently running
-	activeQuestionReviews map[string]string             // questionID -> reviewID
-	queuedTurnReviews     map[string]string             // queued turnID -> reviewID
-	questionCancels       map[string]context.CancelFunc // questionID -> cancel func
-	repoOps               map[string]*sync.Mutex        // repoPath -> serialized git mutation lock
+	mu                     sync.Mutex
+	activeRepo             map[string]string             // repoPath -> running edit jobID
+	activeEditReviews      map[string]string             // edit jobID -> reviewID
+	queuedEditReviews      map[string]string             // queued edit jobID -> reviewID
+	cancels                map[string]context.CancelFunc // edit jobID -> cancel func
+	activeQuestions        map[string]bool               // questionID -> currently running
+	activeQuestionReviews  map[string]string             // questionID -> reviewID
+	queuedTurnReviews      map[string]string             // queued turnID -> reviewID
+	questionCancels        map[string]context.CancelFunc // questionID -> cancel func
+	activeSessions       map[string]bool               // sessionID -> currently running
+	activeSessionWorkdir map[string]string             // cleaned checkout dir (local repo or session worktree) -> running sessionID
+	sessionCancels       map[string]context.CancelFunc // sessionID -> cancel func
+	repoOps                map[string]*sync.Mutex        // repoPath -> serialized git mutation lock
 }
 
 // NewManager creates an agent edit Manager and reattaches to any detached agent workers
@@ -178,6 +181,9 @@ func NewManager(cfg Config) (*Manager, error) {
 		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Join(stateDir, "agent-runs"), 0700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(stateDir, "session-worktrees"), 0700); err != nil {
 		return nil, err
 	}
 	defBackend, err := NormalizeBackend(cfg.DefaultBackend, "agy")
@@ -211,15 +217,22 @@ func NewManager(cfg Config) (*Manager, error) {
 		activeEditReviews:     make(map[string]string),
 		queuedEditReviews:     make(map[string]string),
 		cancels:               make(map[string]context.CancelFunc),
-		activeQuestions:       make(map[string]bool),
-		activeQuestionReviews: make(map[string]string),
-		queuedTurnReviews:     make(map[string]string),
-		questionCancels:       make(map[string]context.CancelFunc),
-		repoOps:               make(map[string]*sync.Mutex),
+		activeQuestions:        make(map[string]bool),
+		activeQuestionReviews:  make(map[string]string),
+		queuedTurnReviews:      make(map[string]string),
+		questionCancels:        make(map[string]context.CancelFunc),
+		activeSessions:       make(map[string]bool),
+		activeSessionWorkdir: make(map[string]string),
+		sessionCancels:       make(map[string]context.CancelFunc),
+		repoOps:                make(map[string]*sync.Mutex),
 	}
 	editAttaches, reposToSched, qToSchedFromEdits := m.reattachRunningJobs()
 	questionAttaches, reposFromQs, qToSched := m.reattachRunningQuestions()
+	sessionAttaches, reposFromSessions := m.reattachRunningSessions()
 	for r := range reposFromQs {
+		reposToSched[r] = true
+	}
+	for r := range reposFromSessions {
 		reposToSched[r] = true
 	}
 	for repoKey, qs := range qToSchedFromEdits {
@@ -247,7 +260,16 @@ func NewManager(cfg Config) (*Manager, error) {
 		m.mu.Unlock()
 		go m.executeQuestionTurn(cancelCtx, cancel, item.reg, item.meta, item.questionID, item.turnID, true)
 	}
+	for _, item := range sessionAttaches {
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		m.mu.Lock()
+		m.sessionCancels[item.sessionID] = cancel
+		m.watcherWG.Add(1)
+		m.mu.Unlock()
+		go m.executeWorkSessionTurn(cancelCtx, cancel, item.sessionID, item.turnID, true)
+	}
 	m.scheduleAllPending(reposToSched, qToSched)
+	m.scheduleSessions()
 	return m, nil
 }
 
@@ -278,6 +300,21 @@ func (m *Manager) isShuttingDown() bool {
 	default:
 		return false
 	}
+}
+
+func (m *Manager) isRepoBusyLocked(repoKey string) bool {
+	repoKey = filepath.Clean(repoKey)
+	return m.activeRepo[repoKey] != "" || m.activeSessionWorkdir[repoKey] != ""
+}
+
+// IsCheckoutBusy reports whether an active agent edit job or work session is currently mutating repoPath.
+func (m *Manager) IsCheckoutBusy(repoPath string) bool {
+	if m == nil || strings.TrimSpace(repoPath) == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.isRepoBusyLocked(repoPath)
 }
 
 // ActiveCountsByReview returns a snapshot of currently running and queued edit jobs and questions per reviewID.
@@ -368,7 +405,7 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 	// Snapshot whether the repo was already busy BEFORE git preflight so we never run directly
 	// against a potentially stale HEAD if an in-flight edit completes during preflight.
 	m.mu.Lock()
-	_, wasRepoBusy := m.activeRepo[repoKey]
+	wasRepoBusy := m.isRepoBusyLocked(repoKey)
 	priorJobsSnapshot, _ := m.loadJobsLocked(repoKey)
 	m.mu.Unlock()
 
@@ -655,7 +692,7 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 	// we read it, enqueue so prepareAndExecuteQueuedJob re-reads fresh HEAD and Q&A context.
 	headMutatedDuringPreflight := hasNewHeadMutationLocked(priorJobsSnapshot, jobsList, reviewID)
 	blockedByQ := m.isEditBlockedByQuestionLocked(job, qByID, jobsList)
-	_, repoBusyNow := m.activeRepo[repoKey]
+	repoBusyNow := m.isRepoBusyLocked(repoKey)
 	hasPriorEligible := m.hasEligibleQueuedEditLocked(jobsList, questionsList)
 	canStartNow := !wasRepoBusy && !repoBusyNow && !blockedByQ && !hasPriorEligible && !wasSrcQBusy && !headMutatedDuringPreflight
 
@@ -782,6 +819,10 @@ func (m *Manager) EditCommitMessage(ctx context.Context, reviewID string, req Ed
 		m.mu.Unlock()
 		return Job{}, fmt.Errorf("%w (job %s)", ErrEditInProgress, existingID)
 	}
+	if sessID, busy := m.activeSessionWorkdir[repoKey]; busy {
+		m.mu.Unlock()
+		return Job{}, fmt.Errorf("%w (session %s)", ErrEditInProgress, sessID)
+	}
 	jobID := newJobID()
 	m.activeRepo[repoKey] = jobID
 	m.mu.Unlock()
@@ -792,6 +833,7 @@ func (m *Manager) EditCommitMessage(ctx context.Context, reviewID string, req Ed
 		}
 		m.mu.Unlock()
 		m.scheduleRepo(repoKey)
+		m.scheduleSessions()
 	}()
 
 	if reg.Branch == "" || reg.Branch == "HEAD" {
@@ -1084,6 +1126,7 @@ func (m *Manager) RevertJob(ctx context.Context, reviewID, jobID string) (Job, e
 	defer func() {
 		if scheduleAfterRevert {
 			m.scheduleRepo(repoKey)
+			m.scheduleSessions()
 		}
 	}()
 
@@ -1095,6 +1138,10 @@ func (m *Manager) RevertJob(ctx context.Context, reviewID, jobID string) (Job, e
 	if busyID, busy := m.activeRepo[repoKey]; busy {
 		m.mu.Unlock()
 		return Job{}, fmt.Errorf("%w (job %s)", ErrEditInProgress, busyID)
+	}
+	if sessID, busy := m.activeSessionWorkdir[repoKey]; busy {
+		m.mu.Unlock()
+		return Job{}, fmt.Errorf("%w (session %s)", ErrEditInProgress, sessID)
 	}
 	revertToken := "revert:" + jobID
 	m.activeRepo[repoKey] = revertToken
@@ -2069,6 +2116,7 @@ func (m *Manager) pruneOrphanedRunDirs() {
 			}
 		}
 	})
+	m.collectActiveSessionRunIDs(activeRuns)
 
 	cutoff := time.Now().Add(-1 * time.Hour)
 	for _, de := range entries {

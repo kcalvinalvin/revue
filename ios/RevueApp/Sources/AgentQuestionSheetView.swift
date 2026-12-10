@@ -2517,7 +2517,7 @@ struct AgentQuestionSheetView: View {
 
 /// Lightweight native SwiftUI Markdown renderer that separates fenced code blocks
 /// into monospaced scrollable blocks while preserving inline formatting in prose.
-private struct MarkdownAnswerView: View {
+struct MarkdownAnswerView: View {
     let markdown: String
 
     private enum Segment: Identifiable {

@@ -19,7 +19,8 @@ struct InboxView: View {
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var whisperEngine = LocalWhisperEngine.shared
 
-    @State private var serverURL: String = UserDefaults.standard.string(forKey: RevueAPIClient.serverURLDefaultsKey) ?? RevueAPIClient.defaultServerURL
+    @Binding var serverURL: String
+    var refreshTick: Int = 0
     @State private var reviews: [ReviewSummary] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -225,6 +226,14 @@ struct InboxView: View {
                 if newPhase == .active && activeTarget == nil {
                     Task { await refreshInbox(silent: true) }
                 }
+            }
+            .onChange(of: refreshTick) { _, _ in
+                if activeTarget == nil {
+                    Task { await refreshInbox(silent: true) }
+                }
+            }
+            .onChange(of: serverURL) { _, _ in
+                Task { await refreshInbox() }
             }
             .sheet(isPresented: $showSettings) {
                 NavigationStack {
@@ -717,7 +726,7 @@ struct InboxView: View {
     }
 }
 
-private struct ReviewReaderCover: UIViewControllerRepresentable {
+struct ReviewReaderCover: UIViewControllerRepresentable {
     let target: SelectedReviewTarget
     let serverURL: String
     let restoreCommitSha: String?

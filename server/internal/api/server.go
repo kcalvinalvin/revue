@@ -122,6 +122,24 @@ func NewServer(cfg Config) *Server {
 	s.mux.HandleFunc("POST /v1/reviews/{id}/questions/{questionId}/queue/reorder", s.handleReorderQuestionQueue)
 	s.mux.HandleFunc("DELETE /v1/reviews/{id}/questions/{questionId}", s.handleDeleteQuestion)
 
+	// Standalone feature/task Work Queue sessions (new branches/worktrees, T3-Code style)
+	s.mux.HandleFunc("GET /v1/repos", s.handleListRepos)
+	s.mux.HandleFunc("GET /v1/repos/refs", s.handleListRepoRefs)
+	s.mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
+	s.mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
+	s.mux.HandleFunc("POST /v1/sessions/queue/pause", s.handleSetSessionQueuePaused)
+	s.mux.HandleFunc("POST /v1/sessions/reorder", s.handleReorderSessions)
+	s.mux.HandleFunc("GET /v1/sessions/{sessionId}", s.handleGetSession)
+	s.mux.HandleFunc("PATCH /v1/sessions/{sessionId}", s.handleUpdateSession)
+	s.mux.HandleFunc("POST /v1/sessions/{sessionId}/start", s.handleStartQueuedSession)
+	s.mux.HandleFunc("POST /v1/sessions/{sessionId}/cancel", s.handleCancelSession)
+	s.mux.HandleFunc("POST /v1/sessions/{sessionId}/settle", s.handleSettleSession)
+	s.mux.HandleFunc("DELETE /v1/sessions/{sessionId}", s.handleDeleteSession)
+	s.mux.HandleFunc("POST /v1/sessions/{sessionId}/turns", s.handleAddSessionTurn)
+	s.mux.HandleFunc("POST /v1/sessions/{sessionId}/turns/reorder", s.handleReorderSessionTurns)
+	s.mux.HandleFunc("PATCH /v1/sessions/{sessionId}/turns/{turnId}", s.handleUpdateSessionTurn)
+	s.mux.HandleFunc("POST /v1/sessions/{sessionId}/turns/{turnId}/cancel", s.handleCancelSessionTurn)
+
 	// Local speech-to-text transcription endpoints (backed by loopback whisper-server)
 	s.mux.HandleFunc("GET /v1/transcribe/status", s.handleTranscribeStatus)
 	s.mux.HandleFunc("POST /v1/transcribe", s.handleTranscribe)
@@ -856,14 +874,298 @@ func (s *Server) handleDeleteQuestion(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": questionID})
 }
 
+func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"repos": []any{}})
+		return
+	}
+	repos, err := s.cfg.Reviews.ListRepos(r.Context())
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	if repos == nil {
+		repos = []review.RepoInfo{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"repos": repos})
+}
+
+func (s *Server) handleListRepoRefs(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	repoPath := strings.TrimSpace(r.URL.Query().Get("repoPath"))
+	if repoPath == "" {
+		http.Error(w, "repoPath query parameter is required", http.StatusBadRequest)
+		return
+	}
+	info, refs, err := s.cfg.Reviews.ListRepoBaseRefs(r.Context(), repoPath)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	if refs == nil {
+		refs = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"repo":           info,
+		"defaultBaseRef": info.DefaultBaseRef,
+		"refs":           refs,
+	})
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"queuePaused": false, "sessions": []any{}})
+		return
+	}
+	st, err := s.cfg.AgentEdits.ListWorkSessions()
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	var req agentedit.CreateWorkSessionRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	sess, err := s.cfg.AgentEdits.CreateWorkSession(r.Context(), req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, sess)
+}
+
+func (s *Server) handleSetSessionQueuePaused(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Paused bool `json:"paused"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	st, err := s.cfg.AgentEdits.SetWorkQueuePaused(req.Paused)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleReorderSessions(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	var req agentedit.ReorderWorkSessionsRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	st, err := s.cfg.AgentEdits.ReorderQueuedWorkSessions(req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	sess, err := s.cfg.AgentEdits.GetWorkSession(sessionID)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	var req agentedit.UpdateWorkSessionRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	sess, err := s.cfg.AgentEdits.UpdateQueuedWorkSession(r.Context(), sessionID, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleStartQueuedSession(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	sess, err := s.cfg.AgentEdits.StartQueuedWorkSession(sessionID)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, sess)
+}
+
+func (s *Server) handleCancelSession(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	sess, err := s.cfg.AgentEdits.CancelWorkSession(sessionID)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleSettleSession(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	var req struct {
+		Settled bool `json:"settled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	sess, err := s.cfg.AgentEdits.SetWorkSessionSettled(sessionID, req.Settled)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	removeWT := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("removeWorktree")), "true")
+	if err := s.cfg.AgentEdits.DeleteWorkSession(sessionID, removeWT); err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": sessionID})
+}
+
+func (s *Server) handleAddSessionTurn(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	var req agentedit.AddWorkSessionTurnRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	sess, err := s.cfg.AgentEdits.AddWorkSessionTurn(r.Context(), sessionID, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, sess)
+}
+
+func (s *Server) handleUpdateSessionTurn(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	turnID := r.PathValue("turnId")
+	var req agentedit.UpdateWorkSessionTurnRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	sess, err := s.cfg.AgentEdits.UpdateQueuedWorkSessionTurn(sessionID, turnID, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleCancelSessionTurn(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	turnID := r.PathValue("turnId")
+	sess, err := s.cfg.AgentEdits.CancelWorkSessionTurn(sessionID, turnID)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleReorderSessionTurns(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AgentEdits == nil {
+		http.Error(w, "agent editor not configured", http.StatusServiceUnavailable)
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	var req agentedit.ReorderWorkSessionTurnsRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	sess, err := s.cfg.AgentEdits.ReorderWorkSessionTurns(sessionID, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+
 func writeReviewError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, review.ErrReviewNotFound),
 		errors.Is(err, review.ErrCommentNotFound),
 		errors.Is(err, agentedit.ErrJobNotFound),
-		errors.Is(err, agentedit.ErrQuestionNotFound):
+		errors.Is(err, agentedit.ErrQuestionNotFound),
+		errors.Is(err, agentedit.ErrSessionNotFound),
+		errors.Is(err, agentedit.ErrSessionTurnNotFound):
 		http.Error(w, err.Error(), http.StatusNotFound)
-	case errors.Is(err, review.ErrSensitiveRefused), errors.Is(err, outbound.ErrPushHostDenied):
+	case errors.Is(err, review.ErrSensitiveRefused),
+		errors.Is(err, review.ErrRepoNotAllowed),
+		errors.Is(err, outbound.ErrPushHostDenied):
 		http.Error(w, err.Error(), http.StatusForbidden)
 	case errors.Is(err, review.ErrHeadMoved),
 		errors.Is(err, review.ErrCommitNotInBranch),
@@ -881,7 +1183,11 @@ func writeReviewError(w http.ResponseWriter, err error) {
 		errors.Is(err, agentedit.ErrQuestionRunning),
 		errors.Is(err, agentedit.ErrQuestionNotCancellable),
 		errors.Is(err, agentedit.ErrNotQueued),
-		errors.Is(err, agentedit.ErrCommentInUse):
+		errors.Is(err, agentedit.ErrCommentInUse),
+		errors.Is(err, agentedit.ErrSessionRunning),
+		errors.Is(err, agentedit.ErrSessionNotCancellable),
+		errors.Is(err, agentedit.ErrSessionNotQueued),
+		errors.Is(err, agentedit.ErrSessionWorkspaceLocked):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		http.Error(w, err.Error(), http.StatusBadRequest)

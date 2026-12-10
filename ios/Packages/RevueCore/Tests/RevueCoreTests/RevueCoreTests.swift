@@ -3863,6 +3863,141 @@ final class RevueCoreTests: XCTestCase {
         )
     }
 
+    func testWorkSessionModelsDecodePartitionOrderAndBranchPreview() throws {
+        let json = """
+        {
+          "queuePaused": true,
+          "sessions": [
+            {
+              "id": "sess_q2",
+              "title": "Second feature",
+              "repoPath": "/repos/utreexod",
+              "repoName": "utreexod",
+              "repoDisplayName": "utreexod/utreexod",
+              "workspaceMode": "worktree",
+              "baseRef": "origin/main",
+              "backend": "claude",
+              "status": "queued",
+              "queueOrder": 5,
+              "queuePosition": 2,
+              "turns": [
+                {"id": "st_1", "prompt": "Add metrics", "backend": "claude", "status": "queued", "turnOrder": 1, "createdAt": "2026-12-10T06:00:00Z"},
+                {"id": "st_2", "prompt": "Add docs", "backend": "claude", "status": "queued", "turnOrder": 2, "createdAt": "2026-12-10T06:01:00Z"}
+              ],
+              "createdAt": "2026-12-10T06:00:00Z",
+              "updatedAt": "2026-12-10T06:01:00Z"
+            },
+            {
+              "id": "sess_q1",
+              "title": "First feature",
+              "repoPath": "/repos/btcd",
+              "repoName": "btcd",
+              "status": "queued",
+              "queueOrder": 2,
+              "queuePosition": 1,
+              "turns": [
+                {"id": "st_a", "prompt": "Rate limit peers", "backend": "agy", "status": "queued", "turnOrder": 1, "createdAt": "2026-12-10T05:59:00Z"}
+              ],
+              "createdAt": "2026-12-10T05:59:00Z",
+              "updatedAt": "2026-12-10T05:59:00Z"
+            },
+            {
+              "id": "sess_run",
+              "title": "Active feature",
+              "repoPath": "/repos/revue",
+              "repoName": "revue",
+              "branch": "revue/queue-tab",
+              "reviewId": "rev_123",
+              "status": "running",
+              "turns": [
+                {"id": "st_r1", "prompt": "Build queue tab", "backend": "agy", "status": "running", "progress": ["agy writing swift"], "turnOrder": 1, "createdAt": "2026-12-10T05:50:00Z"},
+                {"id": "st_r2", "prompt": "Add search", "backend": "agy", "status": "queued", "turnOrder": 2, "createdAt": "2026-12-10T05:55:00Z"}
+              ],
+              "createdAt": "2026-12-10T05:50:00Z",
+              "updatedAt": "2026-12-10T05:55:00Z"
+            },
+            {
+              "id": "sess_done",
+              "title": "Completed feature",
+              "repoPath": "/repos/revue",
+              "repoName": "revue",
+              "branch": "feat/done",
+              "reviewId": "rev_done",
+              "status": "completed",
+              "commitCount": 2,
+              "headSha": "abcdef123456",
+              "shortHead": "abcdef1234",
+              "turns": [],
+              "createdAt": "2026-12-10T04:00:00Z",
+              "updatedAt": "2026-12-10T04:10:00Z"
+            },
+            {
+              "id": "sess_settled",
+              "title": "Old settled feature",
+              "repoPath": "/repos/revue",
+              "repoName": "revue",
+              "status": "completed",
+              "settled": true,
+              "turns": [],
+              "createdAt": "2026-12-09T04:00:00Z",
+              "updatedAt": "2026-12-09T04:10:00Z"
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(WorkSessionsResponse.self, from: Data(json.utf8))
+        XCTAssertTrue(decoded.queuePaused)
+        XCTAssertEqual(decoded.sessions.count, 5)
+
+        let running = WorkSessionQueueHelper.runningSessions(from: decoded.sessions)
+        XCTAssertEqual(running.map(\.id), ["sess_run"])
+        XCTAssertEqual(running[0].latestProgressLine, "agy writing swift")
+        XCTAssertEqual(running[0].queuedFollowUpCount, 1)
+
+        let queued = WorkSessionQueueHelper.orderedQueuedSessions(from: decoded.sessions)
+        XCTAssertEqual(queued.map(\.id), ["sess_q1", "sess_q2"])
+        XCTAssertEqual(queued[0].queuedFollowUpCount, 0)
+        XCTAssertEqual(queued[1].queuedFollowUpCount, 1)
+
+        let ready = WorkSessionQueueHelper.readySessions(from: decoded.sessions)
+        XCTAssertEqual(ready.map(\.id), ["sess_done"])
+        XCTAssertTrue(ready[0].canOpenReview)
+
+        let settled = WorkSessionQueueHelper.settledSessions(from: decoded.sessions)
+        XCTAssertEqual(settled.map(\.id), ["sess_settled"])
+
+        XCTAssertEqual(WorkSessionQueueHelper.activeBadgeCount(from: decoded.sessions), 3)
+        XCTAssertEqual(WorkSessionQueueHelper.filtered(decoded.sessions, filter: .all).count, 4)
+        XCTAssertEqual(WorkSessionQueueHelper.filtered(decoded.sessions, filter: .all, searchQuery: "utreexo").map(\.id), ["sess_q2"])
+        XCTAssertEqual(WorkSessionQueueHelper.autoBranchPreview(from: "Add Per-Peer Rate Limiter!"), "revue/add-per-peer-rate-limiter")
+        XCTAssertEqual(WorkSessionQueueHelper.autoBranchPreview(from: "   "), "revue/feature")
+
+        // Reordered completed turns sort by turnOrder (execution order), and re-queued sessions expose
+        // hasStartedWorkspace + nextQueuedTurn + queuedDisplayPrompt accurately.
+        let reorderedSess = WorkSession(
+            id: "sess_reordered",
+            title: "Multi-turn session",
+            repoPath: "/repos/demo",
+            repoName: "demo",
+            worktreePath: "/state/session-worktrees/sess_reordered",
+            status: "queued",
+            turns: [
+                WorkSessionTurn(id: "t1", prompt: "First", status: "succeeded", turnOrder: 1, createdAt: "2026-12-10T01:00:00Z", completedAt: "2026-12-10T01:01:00Z"),
+                WorkSessionTurn(id: "t2", prompt: "Ran third", status: "succeeded", turnOrder: 3, createdAt: "2026-12-10T01:02:00Z", completedAt: "2026-12-10T01:04:00Z"),
+                WorkSessionTurn(id: "t3", prompt: "Ran second", status: "succeeded", turnOrder: 2, createdAt: "2026-12-10T01:03:00Z", completedAt: "2026-12-10T01:03:30Z"),
+                WorkSessionTurn(id: "t4", prompt: "Waiting follow-up", backend: "claude", status: "queued", turnOrder: 4, createdAt: "2026-12-10T01:05:00Z"),
+            ],
+            createdAt: "2026-12-10T01:00:00Z",
+            updatedAt: "2026-12-10T01:05:00Z"
+        )
+        XCTAssertTrue(reorderedSess.hasStartedWorkspace)
+        XCTAssertFalse(queued[0].hasStartedWorkspace)
+        XCTAssertEqual(reorderedSess.nonQueuedTurns.map(\.id), ["t1", "t3", "t2"])
+        XCTAssertEqual(reorderedSess.nextQueuedTurn?.id, "t4")
+        XCTAssertEqual(reorderedSess.queuedDisplayPrompt, "Waiting follow-up")
+    }
+
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -3902,5 +4037,6 @@ final class RevueCoreTests: XCTestCase {
         ("testSessionQueueModelsTimelinePartitioningBannerPriorityAndReorderMath", testSessionQueueModelsTimelinePartitioningBannerPriorityAndReorderMath),
         ("testQueuePartitioningCompactLocationsAndPreviewFormatting", testQueuePartitioningCompactLocationsAndPreviewFormatting),
         ("testDictationPreferencesDefaultsAndWhisperPromptCleanup", testDictationPreferencesDefaultsAndWhisperPromptCleanup),
+        ("testWorkSessionModelsDecodePartitionOrderAndBranchPreview", testWorkSessionModelsDecodePartitionOrderAndBranchPreview),
     ]
 }

@@ -178,6 +178,12 @@ func (m *Manager) Register(ctx context.Context, repoPath, branch, baseRef string
 
 // RegisterWithCompare adds or updates an agent branch in inbox.json with an optional default compare target (`revue send --against`).
 func (m *Manager) RegisterWithCompare(ctx context.Context, repoPath, branch, baseRef, compareRef string) (RegisteredReview, error) {
+	return m.RegisterNamed(ctx, repoPath, "", branch, baseRef, compareRef)
+}
+
+// RegisterNamed adds or updates an agent branch in inbox.json with an optional explicit display repoName
+// (useful when registering an isolated session worktree whose directory name is an opaque ID).
+func (m *Manager) RegisterNamed(ctx context.Context, repoPath, repoName, branch, baseRef, compareRef string) (RegisteredReview, error) {
 	absRepo, err := filepath.Abs(repoPath)
 	if err != nil {
 		return RegisteredReview{}, err
@@ -222,9 +228,14 @@ func (m *Manager) RegisterWithCompare(ctx context.Context, repoPath, branch, bas
 		compareSHA = csha
 	}
 
+	displayRepoName := strings.TrimSpace(repoName)
+	if displayRepoName == "" {
+		displayRepoName = filepath.Base(absRepo)
+	}
+
 	entry := RegisteredReview{
 		ID:         StableReviewID(absRepo, branch),
-		RepoName:   filepath.Base(absRepo),
+		RepoName:   displayRepoName,
 		RepoPath:   absRepo,
 		Branch:     branch,
 		BaseRef:    baseRef,
@@ -259,6 +270,36 @@ func (m *Manager) RegisterWithCompare(ctx context.Context, repoPath, branch, bas
 		Event:    "register",
 	})
 	return entry, nil
+}
+
+// Unregister removes a review entry from inbox.json by review ID if present.
+func (m *Manager) Unregister(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list, err := m.loadInboxLocked()
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	filtered := make([]RegisteredReview, 0, len(list))
+	removed := false
+	for _, item := range list {
+		if item.ID == id {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	if !removed {
+		return nil
+	}
+	return m.saveInboxLocked(filtered)
 }
 
 // ListReviews returns registered reviews plus auto-discovered local git repos (excluding sensitive paths).
