@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kcalvinalvin/revue/server/internal/agentedit"
 	"github.com/kcalvinalvin/revue/server/internal/api"
 	"github.com/kcalvinalvin/revue/server/internal/review"
 )
@@ -69,9 +70,60 @@ func TestPushStatusAndUnregisterHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := api.NewServer(api.Config{Reviews: mgr})
+	agentMgr, err := agentedit.NewManager(agentedit.Config{
+		StateDir: filepath.Join(tmp, "state"),
+		Reviews:  mgr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agentMgr.Shutdown(ctx)
+
+	srv := api.NewServer(api.Config{Reviews: mgr, AgentEdits: agentMgr})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
+
+	// Invalid remoteBranch query param -> 400 Bad Request.
+	badResp, err := http.Get(ts.URL + "/v1/reviews/" + reg.ID + "/push-status?refresh=false&remoteBranch=--evil")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid remoteBranch status = %d, want 400", badResp.StatusCode)
+	}
+
+	// Checkout lock held by an active edit/session -> push-status reports activeAgentEdits=1 and POST /push returns 409.
+	releaseLock, err := agentMgr.AcquireCheckoutLock(repo, "test-edit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockedStatusResp, err := http.Get(ts.URL + "/v1/reviews/" + reg.ID + "/push-status?refresh=false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockedSt review.PushStatus
+	if err := json.NewDecoder(lockedStatusResp.Body).Decode(&lockedSt); err != nil {
+		t.Fatal(err)
+	}
+	lockedStatusResp.Body.Close()
+	if lockedSt.ActiveAgentEdits != 1 {
+		t.Fatalf("locked ActiveAgentEdits = %d, want 1", lockedSt.ActiveAgentEdits)
+	}
+	lockedPushBody, _ := json.Marshal(review.PushOptions{
+		ExpectedHeadSHA: head,
+		Remote:          "calvin",
+		AllowUnapproved: true,
+	})
+	lockedPushResp, err := http.Post(ts.URL+"/v1/reviews/"+reg.ID+"/push", "application/json", bytes.NewReader(lockedPushBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockedPushResp.Body.Close()
+	if lockedPushResp.StatusCode != http.StatusConflict {
+		t.Fatalf("push while checkout locked status = %d, want 409", lockedPushResp.StatusCode)
+	}
+	releaseLock()
 
 	// GET /v1/reviews/{id}/push-status?refresh=false
 	resp, err := http.Get(ts.URL + "/v1/reviews/" + reg.ID + "/push-status?refresh=false")

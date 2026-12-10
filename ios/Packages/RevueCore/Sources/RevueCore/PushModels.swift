@@ -186,6 +186,7 @@ public struct PushStatus: Codable, Equatable, Sendable {
     public let upstreamRepo: String?
     public let upstreamBaseBranch: String?
     public let defaultRemote: String
+    public let defaultSetUpstream: Bool
     public let remotes: [PushRemoteTarget]
     public let pullRequest: PullRequestInfo?
     public let suggestedPrTitle: String?
@@ -227,6 +228,7 @@ public struct PushStatus: Codable, Equatable, Sendable {
         upstreamRepo: String? = nil,
         upstreamBaseBranch: String? = nil,
         defaultRemote: String = "",
+        defaultSetUpstream: Bool = true,
         remotes: [PushRemoteTarget] = [],
         pullRequest: PullRequestInfo? = nil,
         suggestedPrTitle: String? = nil,
@@ -262,6 +264,7 @@ public struct PushStatus: Codable, Equatable, Sendable {
         self.upstreamRepo = upstreamRepo
         self.upstreamBaseBranch = upstreamBaseBranch
         self.defaultRemote = defaultRemote
+        self.defaultSetUpstream = defaultSetUpstream
         self.remotes = remotes
         self.pullRequest = pullRequest
         self.suggestedPrTitle = suggestedPrTitle
@@ -300,6 +303,7 @@ public struct PushStatus: Codable, Equatable, Sendable {
         self.upstreamRepo = try c.decodeIfPresent(String.self, forKey: .upstreamRepo)
         self.upstreamBaseBranch = try c.decodeIfPresent(String.self, forKey: .upstreamBaseBranch)
         self.defaultRemote = try c.decodeIfPresent(String.self, forKey: .defaultRemote) ?? ""
+        self.defaultSetUpstream = try c.decodeIfPresent(Bool.self, forKey: .defaultSetUpstream) ?? true
         self.remotes = try c.decodeIfPresent([PushRemoteTarget].self, forKey: .remotes) ?? []
         self.pullRequest = try c.decodeIfPresent(PullRequestInfo.self, forKey: .pullRequest)
         self.suggestedPrTitle = try c.decodeIfPresent(String.self, forKey: .suggestedPrTitle)

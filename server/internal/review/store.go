@@ -147,6 +147,7 @@ type Manager struct {
 	Guard          *outbound.Guard
 
 	mu                sync.Mutex
+	pushMu            map[string]*sync.Mutex
 	ghRunner          func(ctx context.Context, repoDir string, args ...string) ([]byte, error)
 	gitNetworkRunner  func(ctx context.Context, repoDir string, args ...string) (string, error)
 	ghUserCache       string
@@ -861,17 +862,20 @@ func (m *Manager) buildPushInfo(ctx context.Context, reg RegisteredReview, headS
 	savedPush, hasSaved := m.getPushRecordLocked(reg.ID)
 	m.mu.Unlock()
 
-	ghUser, _ := m.detectGitHubUser(ctx, reg.RepoPath)
+	ghUser := ""
+	if !m.isSensitive(reg.RepoPath) {
+		ghUser, _ = m.detectGitHubUser(ctx, reg.RepoPath)
+	}
 	remoteNames := listGitRemotes(ctx, reg.RepoPath)
 	trackedRemote, _ := gitOut(ctx, reg.RepoPath, "config", "--get", "branch."+reg.Branch+".remote")
 	trackedMergeRaw, _ := gitOut(ctx, reg.RepoPath, "config", "--get", "branch."+reg.Branch+".merge")
 	trackedMerge := strings.TrimPrefix(trackedMergeRaw, "refs/heads/")
-	originURL, _ := gitOut(ctx, reg.RepoPath, "remote", "get-url", "origin")
+	originURL, _ := gitOut(ctx, reg.RepoPath, "remote", "get-url", "--", "origin")
 	_, originRepoName, _ := ParseGitHubRepo(originURL)
 
 	targets := make([]PushRemoteTarget, 0, len(remoteNames))
 	for _, name := range remoteNames {
-		u, err := gitOut(ctx, reg.RepoPath, "remote", "get-url", name)
+		u, err := gitOut(ctx, reg.RepoPath, "remote", "get-url", "--", name)
 		if err != nil || u == "" {
 			continue
 		}

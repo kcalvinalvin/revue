@@ -218,7 +218,7 @@ struct InboxView: View {
                                     Button {
                                         UIApplication.shared.open(prURL)
                                     } label: {
-                                        Label("Open PR #\(rev.prNumber ?? 0) on GitHub", systemImage: "arrow.up.right.square")
+                                        Label(Self.openPRMenuLabel(number: rev.prNumber), systemImage: "arrow.up.right.square")
                                     }
                                 }
                                 if rev.registered {
@@ -804,6 +804,13 @@ struct InboxView: View {
             return "ASKING"
         }
         return "ASK QUEUED (\(queued))"
+    }
+
+    private static func openPRMenuLabel(number: Int?) -> String {
+        if let num = number, num > 0 {
+            return "Open PR #\(num) on GitHub"
+        }
+        return "Open Pull Request on GitHub"
     }
 
     private static func editBadgeLabel(running: Int, queued: Int) -> String {

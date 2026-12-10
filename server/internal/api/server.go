@@ -523,10 +523,12 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.AgentEdits != nil {
 		if reg, err := s.cfg.Reviews.ResolveReview(r.Context(), id); err == nil {
-			if s.cfg.AgentEdits.IsCheckoutBusy(reg.RepoPath) {
-				writeReviewError(w, agentedit.ErrEditInProgress)
+			release, lockErr := s.cfg.AgentEdits.AcquireCheckoutLock(reg.RepoPath, "push:"+id)
+			if lockErr != nil {
+				writeReviewError(w, lockErr)
 				return
 			}
+			defer release()
 		}
 	}
 	// Preserve strict legacy contract for minimal {"expectedHeadSha":"..."} callers;

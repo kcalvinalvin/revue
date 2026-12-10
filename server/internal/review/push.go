@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kcalvinalvin/revue/server/internal/diff"
@@ -103,6 +104,7 @@ type PushStatus struct {
 	UpstreamRepo       string              `json:"upstreamRepo,omitempty"`
 	UpstreamBaseBranch string              `json:"upstreamBaseBranch,omitempty"`
 	DefaultRemote      string              `json:"defaultRemote"`
+	DefaultSetUpstream bool                `json:"defaultSetUpstream"`
 	Remotes            []PushRemoteTarget  `json:"remotes"`
 	PullRequest        *PullRequestInfo    `json:"pullRequest,omitempty"`
 	SuggestedPRTitle   string              `json:"suggestedPrTitle,omitempty"`
@@ -192,6 +194,21 @@ func (m *Manager) GetPushStatus(ctx context.Context, id string, opts PushStatusO
 	return m.buildPushStatus(ctx, reg, isReg, opts)
 }
 
+func (m *Manager) repoPushMutex(repoPath string) *sync.Mutex {
+	key := filepath.Clean(repoPath)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pushMu == nil {
+		m.pushMu = make(map[string]*sync.Mutex)
+	}
+	mu, ok := m.pushMu[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.pushMu[key] = mu
+	}
+	return mu
+}
+
 // PushWithOptions executes a safe git push (normal or --force-with-lease) to a user-selected or smart-default remote.
 func (m *Manager) PushWithOptions(ctx context.Context, id string, opts PushOptions) (*PushResult, error) {
 	reg, isReg, err := m.resolveReviewWithFlag(ctx, id)
@@ -201,6 +218,10 @@ func (m *Manager) PushWithOptions(ctx context.Context, id string, opts PushOptio
 	if m.isSensitive(reg.RepoPath) {
 		return nil, ErrSensitiveRefused
 	}
+
+	repoMu := m.repoPushMutex(reg.RepoPath)
+	repoMu.Lock()
+	defer repoMu.Unlock()
 
 	status, err := m.buildPushStatus(ctx, reg, isReg, PushStatusOptions{
 		Remote:       strings.TrimSpace(opts.Remote),
@@ -259,16 +280,7 @@ func (m *Manager) PushWithOptions(ctx context.Context, id string, opts PushOptio
 		m.populateRemoteBranchState(ctx, reg.RepoPath, status.HeadSHA, target, remoteBranch, status.UpstreamRepo, status.UpstreamBaseBranch, true)
 	}
 
-	// Optionally mark all undecided commits approved before pushing.
-	if opts.ApproveAll {
-		for _, c := range status.Commits {
-			if c.Decision == "undecided" {
-				_, _ = m.Decide(ctx, id, fmt.Sprintf("push_approve_%s_%d", shortSHA(c.SHA), time.Now().UnixNano()), c.SHA, "yes", 0, 0)
-			}
-		}
-	}
-
-	// Check push kind & force-with-lease safety.
+	// Check push kind & force-with-lease safety BEFORE mutating any decisions or pushing.
 	if target.PushKind == "force_with_lease" && !opts.ForceWithLease {
 		return nil, fmt.Errorf("%w (%s/%s is at %s, local HEAD is %s)",
 			ErrForcePushRequired, target.Name, remoteBranch, shortSHA(target.RemoteHeadSHA), status.ShortHead)
@@ -305,7 +317,7 @@ func (m *Manager) PushWithOptions(ctx context.Context, id string, opts PushOptio
 		if setUpstream && !status.IsDetachedHead {
 			// Update local tracking ref & upstream quietly if the ref exists locally.
 			if _, err := gitOut(ctx, reg.RepoPath, "rev-parse", "--verify", "refs/remotes/"+target.Name+"/"+remoteBranch); err == nil {
-				_, _ = gitOut(ctx, reg.RepoPath, "branch", "--set-upstream-to="+target.Name+"/"+remoteBranch, reg.Branch)
+				_, _ = gitOut(ctx, reg.RepoPath, "branch", "--set-upstream-to="+target.Name+"/"+remoteBranch, "--", reg.Branch)
 			}
 		}
 	} else {
@@ -313,9 +325,10 @@ func (m *Manager) PushWithOptions(ctx context.Context, id string, opts PushOptio
 		if setUpstream {
 			args = append(args, "--set-upstream")
 		}
-		if target.PushKind == "force_with_lease" {
+		explicitLeaseSHA := strings.TrimSpace(opts.ExpectedRemoteSHA)
+		if target.PushKind == "force_with_lease" || (opts.ForceWithLease && explicitLeaseSHA != "") {
 			usedForce = true
-			leaseExpect := strings.TrimSpace(opts.ExpectedRemoteSHA)
+			leaseExpect := explicitLeaseSHA
 			if leaseExpect == "" {
 				leaseExpect = target.RemoteHeadSHA
 			}
@@ -339,6 +352,15 @@ func (m *Manager) PushWithOptions(ctx context.Context, id string, opts PushOptio
 			return nil, err
 		}
 		gitOutput = out
+	}
+
+	// Only mark pending commits approved AFTER the push itself succeeded (or was already up-to-date).
+	if opts.ApproveAll {
+		for _, c := range status.Commits {
+			if c.Decision == "undecided" {
+				_, _ = m.Decide(ctx, id, fmt.Sprintf("push_approve_%s_%d", shortSHA(c.SHA), time.Now().UnixNano()), c.SHA, "yes", 0, 0)
+			}
+		}
 	}
 
 	// Best-effort PR lookup after push if not already known.
@@ -370,6 +392,13 @@ func (m *Manager) PushWithOptions(ctx context.Context, id string, opts PushOptio
 	}
 
 	m.mu.Lock()
+	// Preserve previously recorded PR metadata for the same remote+branch if gh lookup was unavailable or timed out.
+	if rec.PullRequest == nil {
+		if prev, ok := m.getPushRecordLocked(id); ok && prev.PullRequest != nil && prev.Remote == rec.Remote && prev.RemoteBranch == rec.RemoteBranch {
+			rec.PullRequest = prev.PullRequest
+			prInfo = prev.PullRequest
+		}
+	}
 	_ = m.savePushRecordLocked(rec)
 	if pushStatusStr == "pushed" {
 		_ = m.appendDecisionLocked(reg.RepoPath, DecisionRecord{
@@ -524,11 +553,11 @@ func (m *Manager) CreatePullRequest(ctx context.Context, id string, req CreatePR
 
 	args := []string{
 		"pr", "create",
-		"--repo", baseRepo,
-		"--base", baseBranch,
-		"--head", headSpec,
-		"--title", title,
-		"--body", body,
+		"--repo=" + baseRepo,
+		"--base=" + baseBranch,
+		"--head=" + headSpec,
+		"--title=" + title,
+		"--body=" + body,
 	}
 	if req.Draft {
 		args = append(args, "--draft")
@@ -668,6 +697,9 @@ func (m *Manager) buildPushStatus(ctx context.Context, reg RegisteredReview, isR
 	}
 	requestedBranch := strings.TrimSpace(opts.RemoteBranch)
 	if requestedBranch != "" {
+		if err := validateRemoteBranchName(ctx, reg.RepoPath, requestedBranch); err != nil {
+			return nil, err
+		}
 		defaultTargetBranch = requestedBranch
 	}
 
@@ -686,12 +718,12 @@ func (m *Manager) buildPushStatus(ctx context.Context, reg RegisteredReview, isR
 	trackedRemote, _ := gitOut(ctx, reg.RepoPath, "config", "--get", "branch."+reg.Branch+".remote")
 	trackedMergeRaw, _ := gitOut(ctx, reg.RepoPath, "config", "--get", "branch."+reg.Branch+".merge")
 	trackedMerge := strings.TrimPrefix(trackedMergeRaw, "refs/heads/")
-	originURL, _ := gitOut(ctx, reg.RepoPath, "remote", "get-url", "origin")
+	originURL, _ := gitOut(ctx, reg.RepoPath, "remote", "get-url", "--", "origin")
 	_, originRepoName, _ := ParseGitHubRepo(originURL)
 
 	targets := make([]PushRemoteTarget, 0, len(remoteNames))
 	for _, name := range remoteNames {
-		u, err := gitOut(ctx, reg.RepoPath, "remote", "get-url", name)
+		u, err := gitOut(ctx, reg.RepoPath, "remote", "get-url", "--", name)
 		if err != nil || u == "" {
 			continue
 		}
@@ -804,6 +836,11 @@ func (m *Manager) buildPushStatus(ctx context.Context, reg RegisteredReview, isR
 		warnings = append(warnings, fmt.Sprintf("Pushing to %s/%s requires --force-with-lease (rewrites remote %s).", activeTarget.Name, defaultTargetBranch, activeTarget.RemoteShortSHA))
 	}
 
+	defaultSetUpstream := false
+	if !isDetached && activeTarget != nil && defaultTargetBranch != "" {
+		defaultSetUpstream = shouldDefaultSetUpstream(ctx, reg.RepoPath, reg.Branch, activeTarget.Name, defaultTargetBranch)
+	}
+
 	status := &PushStatus{
 		ReviewID:           reg.ID,
 		RepoName:           reg.RepoName,
@@ -828,6 +865,7 @@ func (m *Manager) buildPushStatus(ctx context.Context, reg RegisteredReview, isR
 		UpstreamRepo:       upstreamRepo,
 		UpstreamBaseBranch: upstreamBaseBranch,
 		DefaultRemote:      defaultRemote,
+		DefaultSetUpstream: defaultSetUpstream,
 		Remotes:            targets,
 		PullRequest:        prInfo,
 		SuggestedPRTitle:   suggestedTitle,
@@ -895,7 +933,7 @@ func (m *Manager) populateRemoteBranchState(
 	queriedLive := false
 	if queryLiveRemote {
 		lsCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		out, err := m.runGitNetwork(lsCtx, repoPath, "ls-remote", "--heads", target.Name, "refs/heads/"+remoteBranch)
+		out, err := m.runGitNetwork(lsCtx, repoPath, "ls-remote", "--heads", "--", target.Name, "refs/heads/"+remoteBranch)
 		cancel()
 		if err == nil {
 			queriedLive = true
@@ -970,15 +1008,19 @@ func (m *Manager) detectUpstreamPRTarget(ctx context.Context, repoPath, baseRef 
 	if idx := strings.IndexByte(baseRef, '/'); idx > 0 {
 		candRemote := baseRef[:idx]
 		candBranch := baseRef[idx+1:]
-		if _, err := gitOut(ctx, repoPath, "remote", "get-url", candRemote); err == nil {
-			baseRemote = candRemote
-			baseBranch = candBranch
+		if !strings.HasPrefix(candRemote, "-") {
+			if _, err := gitOut(ctx, repoPath, "remote", "get-url", "--", candRemote); err == nil {
+				baseRemote = candRemote
+				if candBranch != "" && candBranch != "HEAD" {
+					baseBranch = candBranch
+				}
+			}
 		}
 	}
 
 	if baseRemote == "" {
 		for _, cand := range []string{"upstream", "origin"} {
-			if _, err := gitOut(ctx, repoPath, "remote", "get-url", cand); err == nil {
+			if _, err := gitOut(ctx, repoPath, "remote", "get-url", "--", cand); err == nil {
 				baseRemote = cand
 				break
 			}
@@ -1004,7 +1046,7 @@ func (m *Manager) detectUpstreamPRTarget(ctx context.Context, repoPath, baseRef 
 
 	upstreamRepo := ""
 	if baseRemote != "" {
-		if u, err := gitOut(ctx, repoPath, "remote", "get-url", baseRemote); err == nil {
+		if u, err := gitOut(ctx, repoPath, "remote", "get-url", "--", baseRemote); err == nil {
 			if owner, repo, ok := ParseGitHubRepo(u); ok {
 				upstreamRepo = owner + "/" + repo
 			}
@@ -1073,11 +1115,11 @@ func (m *Manager) lookupPullRequest(ctx context.Context, repoPath, baseRepo, hea
 	defer cancel()
 	out, err := m.runGH(prCtx, repoPath,
 		"pr", "list",
-		"--repo", baseRepo,
-		"--head", headSpec,
-		"--state", "all",
-		"--limit", "5",
-		"--json", "number,title,url,state,isDraft,baseRefName,headRefName",
+		"--repo="+baseRepo,
+		"--head="+headSpec,
+		"--state=all",
+		"--limit=5",
+		"--json=number,title,url,state,isDraft,baseRefName,headRefName",
 	)
 	if err != nil {
 		return nil
@@ -1221,8 +1263,15 @@ func isValidGitHubSlug(slug string) bool {
 		return false
 	}
 	for _, p := range parts {
-		if p == "" || p == "." || p == ".." || strings.ContainsAny(p, " \t\r\n:@") {
+		if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "-") {
 			return false
+		}
+		for i := 0; i < len(p); i++ {
+			ch := p[i]
+			ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.'
+			if !ok {
+				return false
+			}
 		}
 	}
 	return true

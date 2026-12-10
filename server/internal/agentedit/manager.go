@@ -317,6 +317,44 @@ func (m *Manager) IsCheckoutBusy(repoPath string) bool {
 	return m.isRepoBusyLocked(repoPath)
 }
 
+// AcquireCheckoutLock reserves repoPath exclusively (blocking concurrent agent edits,
+// reverts, work sessions, and pushes on that checkout) until the returned release function is called.
+func (m *Manager) AcquireCheckoutLock(repoPath, owner string) (func(), error) {
+	if m == nil || strings.TrimSpace(repoPath) == "" {
+		return func() {}, nil
+	}
+	repoKey := filepath.Clean(repoPath)
+	token := "lock:" + strings.TrimSpace(owner)
+	if token == "lock:" {
+		token = fmt.Sprintf("lock:%d", time.Now().UnixNano())
+	}
+
+	m.mu.Lock()
+	if busyID, busy := m.activeRepo[repoKey]; busy {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w (%s)", ErrEditInProgress, busyID)
+	}
+	if sessID, busy := m.activeSessionWorkdir[repoKey]; busy {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w (session %s)", ErrEditInProgress, sessID)
+	}
+	m.activeRepo[repoKey] = token
+	m.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if m.activeRepo[repoKey] == token {
+				delete(m.activeRepo, repoKey)
+			}
+			m.mu.Unlock()
+			m.scheduleRepo(repoKey)
+			m.scheduleSessions()
+		})
+	}, nil
+}
+
 // ActiveCountsByReview returns a snapshot of currently running and queued edit jobs and questions per reviewID.
 func (m *Manager) ActiveCountsByReview() map[string]ReviewAgentCounts {
 	m.mu.Lock()

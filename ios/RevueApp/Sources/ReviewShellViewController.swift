@@ -4184,6 +4184,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             fg = pal.typeColor
         }
 
+        let previousTitle = topPushButton.configuration?.title
         var cfg = topPushButton.configuration ?? UIButton.Configuration.filled()
         cfg.title = title
         cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold))
@@ -4201,6 +4202,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         topPushButton.configuration = cfg
         topPushButton.updateConfiguration()
+        if previousTitle != title {
+            view.setNeedsLayout()
+        }
     }
 
     private func updateTextSizeButtonAppearance() {

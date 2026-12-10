@@ -4041,7 +4041,14 @@ final class RevueCoreTests: XCTestCase {
         """
         let status = try JSONDecoder().decode(PushStatus.self, from: Data(statusJSON.utf8))
         XCTAssertEqual(status.defaultRemote, "calvin")
+        XCTAssertTrue(status.defaultSetUpstream)
         XCTAssertEqual(status.remotes.first?.displayRepoLabel, "kcalvinalvin/utreexod")
+
+        let noUpstreamJSON = """
+        {"reviewId":"r","repoName":"r","branch":"main","headSha":"abc","defaultSetUpstream":false}
+        """
+        let noUp = try JSONDecoder().decode(PushStatus.self, from: Data(noUpstreamJSON.utf8))
+        XCTAssertFalse(noUp.defaultSetUpstream)
         XCTAssertEqual(PushWorkflowHelper.pushKindLabel(status.remotes[0]), "New Remote Branch")
         XCTAssertNil(PushWorkflowHelper.blockingReason(
             status: status,

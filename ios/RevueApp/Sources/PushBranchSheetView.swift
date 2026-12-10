@@ -25,9 +25,13 @@ struct PushBranchSheetView: View {
     @State private var selectedRemoteName: String = ""
     @State private var remoteBranchDraft: String = ""
     @State private var setUpstream: Bool = true
+    @State private var hasInitializedSetUpstream: Bool = false
     @State private var approveAllPending: Bool = false
     @State private var allowRejectedOverride: Bool = false
     @State private var commitsExpanded: Bool = false
+
+    @State private var statusLoadGeneration: Int = 0
+    @State private var branchCheckTask: Task<Void, Never>?
 
     // Two-step confirmation state (600 ms arming delay so accidental taps never push).
     @State private var isConfirmingPush: Bool = false
@@ -80,22 +84,33 @@ struct PushBranchSheetView: View {
         remoteBranchDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var isBranchSyncedWithServer: Bool {
+        guard let remote = selectedRemote else { return false }
+        return !trimmedRemoteBranch.isEmpty && remote.remoteBranch == trimmedRemoteBranch
+    }
+
     private var isEffectivelyPushedUpToDate: Bool {
         if let res = lastPushResult, res.remote == selectedRemote?.name, res.remoteBranch == trimmedRemoteBranch {
             return true
         }
-        if let remote = selectedRemote, remote.isUpToDate && remote.remoteBranch == trimmedRemoteBranch {
+        if isBranchSyncedWithServer, let remote = selectedRemote, remote.isUpToDate {
             return true
         }
         return false
     }
 
     private var canShowPullRequestSection: Bool {
-        guard let remote = selectedRemote, remote.allowed, let gh = remote.githubRepo, !gh.isEmpty else {
+        guard isBranchSyncedWithServer,
+              let remote = selectedRemote,
+              remote.allowed,
+              let gh = remote.githubRepo,
+              !gh.isEmpty else {
             return false
         }
         if activePR != nil { return true }
-        if lastPushResult != nil { return true }
+        if let res = lastPushResult, res.remote == remote.name, res.remoteBranch == trimmedRemoteBranch {
+            return true
+        }
         return remote.branchExists
     }
 
@@ -126,7 +141,7 @@ struct PushBranchSheetView: View {
                             pullRequestSection(status)
                         }
 
-                        if status.registered && !unregisteredDone && (status.isPushedUpToDate || lastPushResult != nil) {
+                        if status.registered && !unregisteredDone && (isEffectivelyPushedUpToDate || status.isPushedUpToDate || lastPushResult != nil) {
                             cleanupCard
                         } else if unregisteredDone {
                             unregisteredBanner
@@ -165,6 +180,7 @@ struct PushBranchSheetView: View {
             }
             .onDisappear {
                 armTask?.cancel()
+                branchCheckTask?.cancel()
             }
         }
         .preferredColorScheme(.dark)
@@ -279,17 +295,22 @@ struct PushBranchSheetView: View {
     }
 
     private func pushKindBadge(_ remote: PushRemoteTarget) -> some View {
-        let label = PushWorkflowHelper.pushKindLabel(remote)
-        let tint: Color = {
-            if isEffectivelyPushedUpToDate { return .green }
+        let text: String
+        let tint: Color
+        if !isBranchSyncedWithServer {
+            text = isRefreshingRemote ? "Checking..." : "Check Pending"
+            tint = .secondary
+        } else if isEffectivelyPushedUpToDate {
+            text = "Up to Date"
+            tint = .green
+        } else {
+            text = PushWorkflowHelper.pushKindLabel(remote)
             switch remote.pushKind {
-            case "up_to_date": return .green
-            case "fast_forward": return .green
-            case "force_with_lease": return .orange
-            default: return .cyan
+            case "up_to_date", "fast_forward": tint = .green
+            case "force_with_lease": tint = .orange
+            default: tint = .cyan
             }
-        }()
-        let text = isEffectivelyPushedUpToDate ? "Up to Date" : label
+        }
         return Text(text.uppercased())
             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
             .padding(.horizontal, 7)
@@ -324,7 +345,7 @@ struct PushBranchSheetView: View {
                         text: "You are targeting default branch '\(trimmedRemoteBranch)'. Double-check this is intentional."
                     )
                 }
-                if let remote = selectedRemote, remote.requiresForceWithLease && !isEffectivelyPushedUpToDate {
+                if isBranchSyncedWithServer, let remote = selectedRemote, remote.requiresForceWithLease && !isEffectivelyPushedUpToDate {
                     warningRow(
                         icon: "arrow.triangle.2.circlepath",
                         color: .orange,
@@ -371,7 +392,7 @@ struct PushBranchSheetView: View {
 
     private func hasWarnings(for st: PushStatus) -> Bool {
         let isDefaultTarget = PushWorkflowHelper.isDefaultBranch(trimmedRemoteBranch)
-        let hasForce = selectedRemote?.requiresForceWithLease == true && !isEffectivelyPushedUpToDate
+        let hasForce = isBranchSyncedWithServer && selectedRemote?.requiresForceWithLease == true && !isEffectivelyPushedUpToDate
         return st.activeAgentEdits > 0 || st.worktreeDirty || st.rejected > 0 || isDefaultTarget || hasForce || (selectedRemote?.allowed == false)
     }
 
@@ -390,13 +411,6 @@ struct PushBranchSheetView: View {
     private func remoteMenuRowTitle(_ r: PushRemoteTarget) -> String {
         let suffix = r.isDefault ? " (Recommended)" : (!r.allowed ? " (Blocked)" : "")
         return "\(r.name) — \(r.displayRepoLabel)\(suffix)"
-    }
-
-    private func pushButtonTitle(for remote: PushRemoteTarget) -> String {
-        if remote.requiresForceWithLease {
-            return "Force Push (with lease) to \(remote.name)/\(trimmedRemoteBranch)"
-        }
-        return "Push to \(remote.name)/\(trimmedRemoteBranch)"
     }
 
     private func warningRow(icon: String, color: Color, text: String) -> some View {
@@ -577,10 +591,11 @@ struct PushBranchSheetView: View {
                                 .stroke(Color.white.opacity(0.1), lineWidth: 1)
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .onChange(of: remoteBranchDraft) { _, _ in
-                            cancelConfirm()
+                        .onChange(of: remoteBranchDraft) { _, newValue in
+                            handleRemoteBranchEdited(newValue)
                         }
                         .onSubmit {
+                            branchCheckTask?.cancel()
                             Task {
                                 await loadStatus(
                                     remote: selectedRemoteName.isEmpty ? nil : selectedRemoteName,
@@ -652,14 +667,23 @@ struct PushBranchSheetView: View {
     }
 
     private func startPushButtonSection(status st: PushStatus, remote: PushRemoteTarget) -> some View {
-        let blockReason = PushWorkflowHelper.blockingReason(
+        let baseBlockReason = PushWorkflowHelper.blockingReason(
             status: st,
             selectedRemote: remote,
             remoteBranch: remoteBranchDraft,
             allowRejected: allowRejectedOverride
         )
-        let isForce = remote.requiresForceWithLease
-        let buttonTitle = pushButtonTitle(for: remote)
+        let syncPendingReason: String?
+        if baseBlockReason == nil && !isBranchSyncedWithServer {
+            syncPendingReason = isRefreshingRemote ? "Checking remote branch on \(remote.name)..." : "Verifying remote branch status..."
+        } else {
+            syncPendingReason = nil
+        }
+        let effectiveBlockReason = baseBlockReason ?? syncPendingReason
+        let isForce = isBranchSyncedWithServer && remote.requiresForceWithLease
+        let buttonTitle = isForce
+            ? "Force Push (with lease) to \(remote.name)/\(trimmedRemoteBranch)"
+            : "Push to \(remote.name)/\(trimmedRemoteBranch)"
         return VStack(alignment: .leading, spacing: 6) {
             Button {
                 armPushConfirmation()
@@ -677,13 +701,13 @@ struct PushBranchSheetView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(isForce ? .orange : .green)
-            .disabled(blockReason != nil || isPushing || isRefreshingRemote)
+            .disabled(effectiveBlockReason != nil || isPushing || isRefreshingRemote)
             .accessibilityIdentifier("revue.pushSheet.startPushButton")
 
-            if let blockReason {
-                Text(blockReason)
+            if let effectiveBlockReason {
+                Text(effectiveBlockReason)
                     .font(.caption2)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(baseBlockReason != nil ? .orange : .secondary)
             }
         }
     }
@@ -862,6 +886,12 @@ struct PushBranchSheetView: View {
                             }
                             .buttonStyle(.bordered)
                         }
+                    }
+
+                    if let copiedLabel, lastPushResult == nil {
+                        Text(copiedLabel)
+                            .font(.caption2)
+                            .foregroundStyle(.cyan)
                     }
                 }
                 .padding(10)
@@ -1053,6 +1083,8 @@ struct PushBranchSheetView: View {
     // MARK: - Actions
 
     private func loadStatus(remote: String?, remoteBranch: String?) async {
+        statusLoadGeneration += 1
+        let gen = statusLoadGeneration
         if status == nil {
             isLoading = true
         } else {
@@ -1060,8 +1092,10 @@ struct PushBranchSheetView: View {
         }
         loadError = nil
         defer {
-            isLoading = false
-            isRefreshingRemote = false
+            if gen == statusLoadGeneration {
+                isLoading = false
+                isRefreshingRemote = false
+            }
         }
         do {
             let st = try await api.getPushStatus(
@@ -1070,6 +1104,7 @@ struct PushBranchSheetView: View {
                 remoteBranch: remoteBranch,
                 refresh: true
             )
+            guard gen == statusLoadGeneration else { return }
             status = st
             if selectedRemoteName.isEmpty || !st.remotes.contains(where: { $0.name == selectedRemoteName }) {
                 selectedRemoteName = st.defaultRemote.isEmpty ? (st.remotes.first?.name ?? "") : st.defaultRemote
@@ -1081,16 +1116,49 @@ struct PushBranchSheetView: View {
                     remoteBranchDraft = st.branch
                 }
             }
+            if !hasInitializedSetUpstream {
+                setUpstream = st.defaultSetUpstream
+                hasInitializedSetUpstream = true
+            }
             activePR = st.pullRequest
             preparePRDraft(st)
         } catch {
+            guard gen == statusLoadGeneration else { return }
             loadError = error.localizedDescription
+        }
+    }
+
+    private func handleRemoteBranchEdited(_ newValue: String) {
+        cancelConfirm()
+        pushError = nil
+        let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let res = lastPushResult, res.remoteBranch != trimmed {
+            lastPushResult = nil
+        }
+        if selectedRemote?.remoteBranch != trimmed {
+            activePR = nil
+        }
+        branchCheckTask?.cancel()
+        guard status != nil,
+              selectedRemote?.remoteBranch != trimmed,
+              PushWorkflowHelper.validateRemoteBranchName(trimmed) == nil else {
+            return
+        }
+        let remoteToCheck = selectedRemoteName.isEmpty ? nil : selectedRemoteName
+        branchCheckTask = Task {
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled else { return }
+            await loadStatus(remote: remoteToCheck, remoteBranch: trimmed)
         }
     }
 
     private func selectRemote(_ name: String) {
         guard name != selectedRemoteName else { return }
+        branchCheckTask?.cancel()
         selectedRemoteName = name
+        hasInitializedSetUpstream = false
+        prBaseRepo = ""
+        activePR = nil
         cancelConfirm()
         pushError = nil
         lastPushResult = nil

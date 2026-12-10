@@ -519,9 +519,9 @@ func TestCreatePullRequestWithMockGH(t *testing.T) {
 
 	joined := strings.Join(capturedCreateArgs, " ")
 	for _, want := range []string{
-		"--repo utreexo/utreexod",
-		"--base main",
-		"--head kcalvinalvin:" + branch,
+		"--repo=utreexo/utreexod",
+		"--base=main",
+		"--head=kcalvinalvin:" + branch,
 		"--draft",
 	} {
 		if !strings.Contains(joined, want) {
@@ -549,5 +549,142 @@ func TestCreatePullRequestWithMockGH(t *testing.T) {
 	}
 	if summaries[0].PRNumber != 470 || summaries[0].PRURL != pr.URL {
 		t.Fatalf("ListReviews missing PR metadata: %+v", summaries[0])
+	}
+}
+
+func TestAuditRegressionsApproveAllPRPreservationAndHardening(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	bareFork := filepath.Join(tmp, "fork.git")
+	work := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(bareFork, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(work, 0755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, bareFork, "init", "--bare", "-b", "main")
+	runGitTest(t, work, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("base\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, work, "add", ".")
+	runGitTest(t, work, "commit", "-m", "base")
+	runGitTest(t, work, "remote", "add", "origin", "git@github.com:utreexo/utreexod.git")
+	runGitTest(t, work, "remote", "add", "calvin", bareFork)
+	runGitTest(t, work, "update-ref", "refs/remotes/origin/main", "HEAD")
+	runGitTest(t, work, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+
+	branch := "2026-12-10-audit-test"
+	runGitTest(t, work, "checkout", "-b", branch, "--track", "origin/main")
+	if err := os.WriteFile(filepath.Join(work, "b.txt"), []byte("v1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, work, "add", ".")
+	runGitTest(t, work, "commit", "-m", "v1")
+	head1 := runGitTest(t, work, "rev-parse", "HEAD")
+
+	mgr, err := NewManager(filepath.Join(tmp, "state"), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.allowLocalRemotes = true
+	mgr.ghRunner = func(ctx context.Context, repoDir string, args ...string) ([]byte, error) {
+		return nil, errors.New("gh unavailable")
+	}
+
+	// 1. Register with baseRef="origin/HEAD" -> UpstreamBaseBranch must resolve to "main", not "HEAD".
+	reg, err := mgr.Register(ctx, work, branch, "origin/HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st0, err := mgr.GetPushStatus(ctx, reg.ID, PushStatusOptions{Remote: "calvin", Refresh: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st0.UpstreamBaseBranch != "main" {
+		t.Fatalf("UpstreamBaseBranch for origin/HEAD = %q, want main", st0.UpstreamBaseBranch)
+	}
+	if !st0.DefaultSetUpstream {
+		t.Fatalf("expected DefaultSetUpstream=true for feature branch tracking origin/main")
+	}
+
+	// 2. GetPushStatus must reject invalid remoteBranch names.
+	if _, err := mgr.GetPushStatus(ctx, reg.ID, PushStatusOptions{Remote: "calvin", RemoteBranch: "--evil"}); !errors.Is(err, ErrInvalidBranchName) {
+		t.Fatalf("GetPushStatus(--evil) = %v, want ErrInvalidBranchName", err)
+	}
+
+	// 3. Push v1 cleanly, then persist a known PR on the record.
+	if _, err := mgr.PushWithOptions(ctx, reg.ID, PushOptions{
+		ExpectedHeadSHA: head1,
+		Remote:          "calvin",
+		AllowUnapproved: true,
+	}); err != nil {
+		t.Fatalf("push v1 failed: %v", err)
+	}
+	mgr.mu.Lock()
+	rec, _ := mgr.getPushRecordLocked(reg.ID)
+	rec.PullRequest = &PullRequestInfo{Number: 555, Title: "Existing PR", URL: "https://github.com/utreexo/utreexod/pull/555", State: "OPEN"}
+	_ = mgr.savePushRecordLocked(rec)
+	mgr.mu.Unlock()
+
+	// 4. Amend commit so remote diverges -> Push with ApproveAll=true & ForceWithLease=false MUST fail
+	// AND MUST NOT have marked the commit approved!
+	if err := os.WriteFile(filepath.Join(work, "b.txt"), []byte("v1-amended\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, work, "add", ".")
+	runGitTest(t, work, "commit", "--amend", "-m", "v1 amended")
+	head2 := runGitTest(t, work, "rev-parse", "HEAD")
+
+	if _, err := mgr.PushWithOptions(ctx, reg.ID, PushOptions{
+		ExpectedHeadSHA: head2,
+		Remote:          "calvin",
+		ApproveAll:      true,
+		AllowUnapproved: true,
+		ForceWithLease:  false,
+	}); !errors.Is(err, ErrForcePushRequired) {
+		t.Fatalf("expected ErrForcePushRequired, got %v", err)
+	}
+	stAfterFail, err := mgr.GetPushStatus(ctx, reg.ID, PushStatusOptions{Remote: "calvin", Refresh: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfterFail.Approved != 0 || stAfterFail.Pending != 1 {
+		t.Fatalf("ApproveAll leaked approval on failed push: approved=%d pending=%d", stAfterFail.Approved, stAfterFail.Pending)
+	}
+
+	// 5. Re-push with ForceWithLease=true while gh fails -> must preserve existing PR #555!
+	res2, err := mgr.PushWithOptions(ctx, reg.ID, PushOptions{
+		ExpectedHeadSHA:   head2,
+		Remote:            "calvin",
+		ApproveAll:        true,
+		AllowUnapproved:   true,
+		ForceWithLease:    true,
+		ExpectedRemoteSHA: head1,
+	})
+	if err != nil {
+		t.Fatalf("force-with-lease re-push failed: %v", err)
+	}
+	if res2.PullRequest == nil || res2.PullRequest.Number != 555 {
+		t.Fatalf("expected existing PR #555 preserved across re-push, got %+v", res2.PullRequest)
+	}
+	stAfterOK, err := mgr.GetPushStatus(ctx, reg.ID, PushStatusOptions{Remote: "calvin", Refresh: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfterOK.Approved != 1 || stAfterOK.Pending != 0 {
+		t.Fatalf("expected commit approved after successful push, got approved=%d pending=%d", stAfterOK.Approved, stAfterOK.Pending)
+	}
+
+	// 6. isValidGitHubSlug rejects leading dash and invalid chars.
+	for _, bad := range []string{"-evil/repo", "owner/-repo", "owner/repo;rm", "owner/repo/extra", ""} {
+		if isValidGitHubSlug(bad) {
+			t.Fatalf("isValidGitHubSlug(%q) = true, want false", bad)
+		}
+	}
+	if !isValidGitHubSlug("utreexo/utreexod") || !isValidGitHubSlug("kcalvinalvin/btc.d_1-2") {
+		t.Fatalf("expected valid GitHub slugs to pass")
 	}
 }
