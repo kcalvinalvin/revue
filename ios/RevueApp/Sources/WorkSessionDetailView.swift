@@ -251,7 +251,7 @@ struct WorkSessionDetailView: View {
             PushBranchSheetView(
                 reviewId: revID,
                 repoName: session.repoDisplayName,
-                branchName: session.branch,
+                branchName: session.branch ?? "HEAD",
                 api: api,
                 onPushed: { _ in
                     foregroundTick += 1
