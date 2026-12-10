@@ -91,23 +91,47 @@ struct WorkSessionDetailView: View {
         let queued = session.queuedTurns
         let lastNonQueuedID = nonQueued.last?.id
 
-        return ScrollViewReader { proxy in
+        return timelineScrollView(nonQueued: nonQueued, lastNonQueuedID: lastNonQueuedID)
+            .safeAreaInset(edge: .bottom) {
+                bottomInsetArea(queued: queued)
+            }
+            .navigationTitle(session.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    toolbarTrailingItems
+                }
+            }
+            .sheet(isPresented: $showPushSheet) {
+                pushSheetContent
+            }
+            .confirmationDialog("Delete Session?", isPresented: $showDeleteDialog, titleVisibility: .visible) {
+                deleteDialogButtons
+            } message: {
+                Text("Removing the worktree also unregisters this branch from Reviews, while keeping the git branch preserves commits in your repo.")
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    foregroundTick += 1
+                }
+            }
+            .onDisappear {
+                speech.stopRecording()
+            }
+            .task(id: "\(session.id):\(foregroundTick):\(pollGeneration)") {
+                await syncAndPollSession()
+            }
+            .preferredColorScheme(.dark)
+    }
+
+    private func timelineScrollView(nonQueued: [WorkSessionTurn], lastNonQueuedID: String?) -> some View {
+        ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     sessionHeaderCard
 
                     if let errorMessage {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text(errorMessage)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.orange)
-                        }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.orange.opacity(0.14))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        sessionErrorBanner(errorMessage)
                     }
 
                     if nonQueued.isEmpty && session.isQueued {
@@ -134,120 +158,123 @@ struct WorkSessionDetailView: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 0) {
-                if !queued.isEmpty {
-                    queuedTurnsTray(queued)
-                }
-                bottomComposerBar(queuedCount: queued.count)
-            }
+    }
+
+    private func sessionErrorBanner(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.orange)
         }
-        .navigationTitle(session.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if session.canOpenReview, let revID = session.reviewId {
-                    if session.commitCount > 0 {
-                        Button {
-                            showPushSheet = true
-                        } label: {
-                            Label("Push", systemImage: "arrow.up.circle.fill")
-                                .font(.caption.weight(.bold))
-                        }
-                        .tint(.green)
-                        .disabled(session.isActiveOrQueued)
-                        .accessibilityIdentifier("revue.session.toolbarPushButton")
-                    }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.14))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
 
-                    Button {
-                        onOpenReview(revID)
-                    } label: {
-                        Label(
-                            session.commitCount > 0 ? "Review (\(session.commitCount))" : "Review",
-                            systemImage: "doc.text.magnifyingglass"
-                        )
-                        .font(.caption.weight(.bold))
-                    }
-                    .tint(.cyan)
-                    .accessibilityIdentifier("revue.session.toolbarReviewButton")
-                }
+    private func bottomInsetArea(queued: [WorkSessionTurn]) -> some View {
+        VStack(spacing: 0) {
+            if !queued.isEmpty {
+                queuedTurnsTray(queued)
+            }
+            bottomComposerBar(queuedCount: queued.count)
+        }
+    }
 
-                Menu {
-                    if session.isQueued {
-                        Button {
-                            promoteSessionNow()
-                        } label: {
-                            Label("Run Now", systemImage: "play.fill")
-                        }
-                    }
-                    if session.isActiveOrQueued {
-                        Button(role: .destructive) {
-                            cancelSession()
-                        } label: {
-                            Label("Cancel Session", systemImage: "xmark.circle")
-                        }
-                    } else {
-                        Button {
-                            toggleSettled()
-                        } label: {
-                            Label(
-                                session.settled ? "Reopen Session" : "Settle Session",
-                                systemImage: session.settled ? "arrow.uturn.left.circle" : "checkmark.circle"
-                            )
-                        }
-                        Button(role: .destructive) {
-                            showDeleteDialog = true
-                        } label: {
-                            Label("Delete Session", systemImage: "trash")
-                        }
-                    }
+    @ViewBuilder
+    private var toolbarTrailingItems: some View {
+        if session.canOpenReview, let revID = session.reviewId {
+            if session.commitCount > 0 {
+                Button {
+                    showPushSheet = true
                 } label: {
-                    Image(systemName: "ellipsis.circle")
+                    Label("Push", systemImage: "arrow.up.circle.fill")
+                        .font(.caption.weight(.bold))
                 }
+                .tint(.green)
+                .disabled(session.isActiveOrQueued)
+                .accessibilityIdentifier("revue.session.toolbarPushButton")
             }
-        }
-        .sheet(isPresented: $showPushSheet) {
-            if let revID = session.reviewId {
-                PushBranchSheetView(
-                    reviewId: revID,
-                    repoName: session.repoDisplayName,
-                    branchName: session.branch,
-                    api: api,
-                    onPushed: { _ in
-                        foregroundTick += 1
-                    },
-                    onPullRequestCreated: { _ in
-                        foregroundTick += 1
-                    },
-                    onUnregistered: nil
+
+            Button {
+                onOpenReview(revID)
+            } label: {
+                Label(
+                    session.commitCount > 0 ? "Review (\(session.commitCount))" : "Review",
+                    systemImage: "doc.text.magnifyingglass"
                 )
+                .font(.caption.weight(.bold))
             }
+            .tint(.cyan)
+            .accessibilityIdentifier("revue.session.toolbarReviewButton")
         }
-        .confirmationDialog("Delete Session?", isPresented: $showDeleteDialog, titleVisibility: .visible) {
-            if session.isWorktree && (session.worktreePath?.isEmpty == false) {
-                Button("Delete Session & Remove Worktree", role: .destructive) {
-                    deleteSession(removeWorktree: true)
+
+        Menu {
+            if session.isQueued {
+                Button {
+                    promoteSessionNow()
+                } label: {
+                    Label("Run Now", systemImage: "play.fill")
                 }
             }
-            Button("Delete Session (Keep Git Branch)", role: .destructive) {
-                deleteSession(removeWorktree: false)
+            if session.isActiveOrQueued {
+                Button(role: .destructive) {
+                    cancelSession()
+                } label: {
+                    Label("Cancel Session", systemImage: "xmark.circle")
+                }
+            } else {
+                Button {
+                    toggleSettled()
+                } label: {
+                    Label(
+                        session.settled ? "Reopen Session" : "Settle Session",
+                        systemImage: session.settled ? "arrow.uturn.left.circle" : "checkmark.circle"
+                    )
+                }
+                Button(role: .destructive) {
+                    showDeleteDialog = true
+                } label: {
+                    Label("Delete Session", systemImage: "trash")
+                }
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Removing the worktree also unregisters this branch from Reviews, while keeping the git branch preserves commits in your repo.")
+        } label: {
+            Image(systemName: "ellipsis.circle")
         }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
-                foregroundTick += 1
+    }
+
+    @ViewBuilder
+    private var pushSheetContent: some View {
+        if let revID = session.reviewId {
+            PushBranchSheetView(
+                reviewId: revID,
+                repoName: session.repoDisplayName,
+                branchName: session.branch,
+                api: api,
+                onPushed: { _ in
+                    foregroundTick += 1
+                },
+                onPullRequestCreated: { _ in
+                    foregroundTick += 1
+                },
+                onUnregistered: nil
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var deleteDialogButtons: some View {
+        if session.isWorktree && (session.worktreePath?.isEmpty == false) {
+            Button("Delete Session & Remove Worktree", role: .destructive) {
+                deleteSession(removeWorktree: true)
             }
         }
-        .onDisappear {
-            speech.stopRecording()
+        Button("Delete Session (Keep Git Branch)", role: .destructive) {
+            deleteSession(removeWorktree: false)
         }
-        .task(id: "\(session.id):\(foregroundTick):\(pollGeneration)") {
-            await syncAndPollSession()
-        }
-        .preferredColorScheme(.dark)
+        Button("Cancel", role: .cancel) {}
     }
 
     // MARK: - Header & Status
