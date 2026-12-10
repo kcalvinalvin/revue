@@ -2,45 +2,46 @@ import RevueCore
 import SwiftUI
 import UIKit
 
-/// T3-Code-style composer sheet for creating or queueing a brand-new feature session
-/// on any local repository — automatically spinning up an isolated git worktree + branch.
+/// T3-Code-style right-pane "New thread" composer workspace:
+/// clean top bar with sidebar toggle & branch/repo capsule, centered
+/// "What should we build in <repo>?" hero, workspace/branch selector row,
+/// and rounded bottom composer card with backend picker, Queue/Now selector,
+/// Whisper dictation, and blue circular send button.
 @MainActor
-struct NewWorkSessionSheetView: View {
-    private static let lastRepoPathKey = "revue.workQueue.lastRepoPath"
-
+struct T3NewThreadPane: View {
     let api: RevueAPIClient
-    let initialRepos: [RepoInfo]
+    let serverURL: String
+    let repos: [RepoInfo]
+    let isLoadingRepos: Bool
     let availableBackends: [AgentBackendInfo]
-    let initialBackend: String
     let queuePaused: Bool
     let activeCount: Int
     let queuedCount: Int
-    let onCreated: @MainActor (WorkSession) -> Void
+    let isSidebarVisible: Bool
 
-    @Environment(\.dismiss) private var dismiss
+    @Binding var selectedRepo: RepoInfo?
+    @Binding var workspaceMode: String
+    @Binding var availableRefs: [String]
+    @Binding var selectedBaseRef: String
+    @Binding var isLoadingRefs: Bool
+    @Binding var branchName: String
+    @Binding var titleText: String
+    @Binding var promptText: String
+    @Binding var selectedBackend: String
+    @Binding var startMode: String
+
+    let isSubmitting: Bool
+    let submitError: String?
+    let onToggleSidebar: @MainActor () -> Void
+    let onOpenRepoPicker: @MainActor () -> Void
+    let onOpenBranchOptions: @MainActor () -> Void
+    let onRefreshRepos: @MainActor () -> Void
+    let onSubmit: @MainActor () -> Void
+
     @StateObject private var speech = SpeechDictationController()
-
-    @State private var repos: [RepoInfo]
-    @State private var selectedRepo: RepoInfo?
-    @State private var showRepoPicker = false
-    @State private var repoSearchText = ""
-    @State private var isLoadingRepos = false
-
-    @State private var workspaceMode: String = "worktree"
-    @State private var availableRefs: [String] = []
-    @State private var selectedBaseRef: String = ""
-    @State private var isLoadingRefs = false
-    @State private var branchName: String = ""
-
-    @State private var titleText: String = ""
-    @State private var promptText: String = ""
-    @State private var selectedBackend: String = "agy"
-
-    @State private var submittingMode: String?
-    @State private var submitError: String?
     @FocusState private var isPromptFocused: Bool
 
-    private static let quickChips = [
+    private static let quickTemplates = [
         "Implement feature: ",
         "Add unit tests for ",
         "Investigate & fix ",
@@ -48,43 +49,24 @@ struct NewWorkSessionSheetView: View {
         "Prototype & benchmark: ",
     ]
 
-    init(
-        api: RevueAPIClient,
-        initialRepos: [RepoInfo],
-        availableBackends: [AgentBackendInfo],
-        initialBackend: String,
-        queuePaused: Bool,
-        activeCount: Int,
-        queuedCount: Int,
-        onCreated: @escaping @MainActor (WorkSession) -> Void
-    ) {
-        self.api = api
-        self.initialRepos = initialRepos
-        self.availableBackends = availableBackends
-        self.initialBackend = initialBackend
-        self.queuePaused = queuePaused
-        self.activeCount = activeCount
-        self.queuedCount = queuedCount
-        self.onCreated = onCreated
-        _repos = State(initialValue: initialRepos)
-
-        let lastPath = UserDefaults.standard.string(forKey: Self.lastRepoPathKey)
-        let preferredRepo = initialRepos.first(where: { $0.path == lastPath }) ?? initialRepos.first
-        _selectedRepo = State(initialValue: preferredRepo)
-        _selectedBaseRef = State(initialValue: preferredRepo?.defaultBaseRef ?? "")
-        _selectedBackend = State(initialValue: initialBackend.isEmpty ? "agy" : initialBackend)
-    }
-
     private var trimmedPrompt: String {
         promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedBranch: String {
+        branchName.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var trimmedTitle: String {
         titleText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var trimmedBranch: String {
-        branchName.trimmingCharacters(in: .whitespacesAndNewlines)
+    private var canSubmit: Bool {
+        selectedRepo != nil && !trimmedPrompt.isEmpty && !isSubmitting
+    }
+
+    private var hostLabel: String {
+        WorkSessionQueueHelper.hostLabel(from: serverURL)
     }
 
     private var backendChoices: [AgentBackendInfo] {
@@ -97,34 +79,587 @@ struct NewWorkSessionSheetView: View {
         ]
     }
 
-    private var isSubmitting: Bool {
-        submittingMode != nil
+    private var workspaceControlLabel: String {
+        workspaceMode == "local" ? "Current checkout" : "New worktree"
     }
 
-    private var canSubmit: Bool {
-        selectedRepo != nil && !trimmedPrompt.isEmpty && !isSubmitting
+    private var branchControlLabel: String {
+        if workspaceMode == "local" {
+            return selectedRepo?.currentBranch ?? "HEAD"
+        }
+        if !trimmedBranch.isEmpty {
+            return trimmedBranch
+        }
+        if !selectedBaseRef.isEmpty {
+            return selectedBaseRef
+        }
+        if let def = selectedRepo?.defaultBaseRef, !def.isEmpty {
+            return def
+        }
+        return "Choose branch"
     }
 
-    private var autoBranchPlaceholder: String {
-        let seed = trimmedTitle.isEmpty ? trimmedPrompt : trimmedTitle
-        return "auto: \(WorkSessionQueueHelper.autoBranchPreview(from: seed))"
+    private var startModeShortLabel: String {
+        startMode == "now" ? "Now" : "Queue"
     }
 
-    private var queueBehaviorHint: String {
+    var body: some View {
+        VStack(spacing: 0) {
+            topHeaderBar
+            centerHeroArea
+            bottomComposerSection
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(T3QueuePalette.canvasBackground.ignoresSafeArea())
+        .onDisappear {
+            speech.stopRecording()
+        }
+    }
+
+    // MARK: - Top Header Bar
+
+    private var topHeaderBar: some View {
+        HStack(spacing: 12) {
+            T3CircleIconButton(
+                systemImage: "sidebar.left",
+                size: 36,
+                isActive: false
+            ) {
+                onToggleSidebar()
+            }
+            .accessibilityLabel(isSidebarVisible ? "Hide Sidebar" : "Show Sidebar")
+            .accessibilityIdentifier("revue.workQueue.sidebarToggle")
+
+            Text("New thread")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(T3QueuePalette.textPrimary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 0) {
+                Button {
+                    onOpenBranchOptions()
+                } label: {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(
+                            (!trimmedBranch.isEmpty || !trimmedTitle.isEmpty)
+                                ? T3QueuePalette.accentBlue
+                                : T3QueuePalette.textPrimary
+                        )
+                        .frame(width: 42, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Branch and Title Options")
+
+                Rectangle()
+                    .fill(T3QueuePalette.hairline)
+                    .frame(width: 1, height: 18)
+
+                Button {
+                    onOpenRepoPicker()
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(T3QueuePalette.textPrimary)
+                        .frame(width: 42, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Choose Repository")
+                .accessibilityIdentifier("revue.newSession.repoPickerButton")
+            }
+            .background(T3QueuePalette.elevatedSurface)
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(T3QueuePalette.border, lineWidth: 1)
+            )
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: - Center Hero
+
+    private var centerHeroArea: some View {
+        GeometryReader { geo in
+            ScrollView {
+                VStack(spacing: 12) {
+                    Spacer(minLength: 12)
+
+                    VStack(spacing: 4) {
+                        Text("What should we build")
+                            .font(.system(size: 22, weight: .medium))
+                            .foregroundStyle(T3QueuePalette.textPrimary)
+                            .multilineTextAlignment(.center)
+
+                        HStack(spacing: 6) {
+                            Text("in")
+                                .font(.system(size: 22, weight: .medium))
+                                .foregroundStyle(T3QueuePalette.textPrimary)
+                                .fixedSize()
+
+                            Button {
+                                onOpenRepoPicker()
+                            } label: {
+                                HStack(spacing: 2) {
+                                    Text(selectedRepo?.displayName ?? (isLoadingRepos ? "loading..." : "select repo"))
+                                        .font(.system(size: 22, weight: .semibold))
+                                        .foregroundStyle(T3QueuePalette.textPrimary)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.70)
+                                        .overlay(alignment: .bottom) {
+                                            Rectangle()
+                                                .fill(T3QueuePalette.textPrimary.opacity(0.85))
+                                                .frame(height: 1.5)
+                                                .offset(y: 2)
+                                        }
+                                    Text("?")
+                                        .font(.system(size: 22, weight: .medium))
+                                        .foregroundStyle(T3QueuePalette.textPrimary)
+                                        .fixedSize()
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+
+                    Button {
+                        onRefreshRepos()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isLoadingRepos {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(T3QueuePalette.textSecondary)
+                            } else {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            Text("on \(hostLabel)")
+                                .font(.system(size: 13, weight: .regular))
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(T3QueuePalette.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    if !trimmedTitle.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "tag")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(trimmedTitle)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                            Button {
+                                titleText = ""
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9.5, weight: .bold))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .foregroundStyle(T3QueuePalette.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(T3QueuePalette.elevatedSurface)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(T3QueuePalette.border, lineWidth: 1))
+                        .padding(.top, 4)
+                    }
+
+                    if let submitError, !submitError.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(T3QueuePalette.errorRed)
+                            Text(submitError)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(T3QueuePalette.errorRed)
+                                .multilineTextAlignment(.leading)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(T3QueuePalette.errorRed.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(.horizontal, 24)
+                        .padding(.top, 6)
+                    }
+
+                    Spacer(minLength: 12)
+                }
+                .frame(maxWidth: .infinity, minHeight: geo.size.height)
+            }
+            .scrollDismissesKeyboard(.interactively)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Bottom Controls & Rounded Composer Card
+
+    private var bottomComposerSection: some View {
+        VStack(spacing: 8) {
+            if let status = speech.statusMessage, !status.isEmpty {
+                HStack(spacing: 8) {
+                    if speech.isRecording {
+                        recordingMeter
+                    }
+                    Text(status)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(speech.isRecording ? T3QueuePalette.errorRed : T3QueuePalette.textSecondary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(.horizontal, 18)
+            }
+
+            WhisperDownloadProgressStrip(horizontalPadding: 18)
+
+            if let err = speech.errorMessage, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(T3QueuePalette.queuedAmber)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+            }
+
+            preComposerContextRow
+            roundedComposerCard
+        }
+        .padding(.bottom, 10)
+    }
+
+    private var preComposerContextRow: some View {
+        HStack(spacing: 14) {
+            Menu {
+                Button {
+                    workspaceMode = "worktree"
+                } label: {
+                    if workspaceMode != "local" {
+                        Label("New worktree (isolated branch)", systemImage: "checkmark")
+                    } else {
+                        Text("New worktree (isolated branch)")
+                    }
+                }
+                Button {
+                    workspaceMode = "local"
+                } label: {
+                    if workspaceMode == "local" {
+                        Label("Current checkout (local)", systemImage: "checkmark")
+                    } else {
+                        Text("Current checkout (local)")
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: workspaceMode == "local" ? "folder" : "folder.badge.plus")
+                        .font(.system(size: 12.5, weight: .medium))
+                    Text(workspaceControlLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(T3QueuePalette.textSecondary)
+            }
+
+            Button {
+                onOpenBranchOptions()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 12, weight: .medium))
+                    if isLoadingRefs {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Text(branchControlLabel)
+                            .font(.system(size: 13, weight: .regular))
+                            .lineLimit(1)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                .foregroundStyle(
+                    !trimmedBranch.isEmpty ? T3QueuePalette.textPrimary : T3QueuePalette.textTertiary
+                )
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 18)
+    }
+
+    private var roundedComposerCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField(
+                "Describe a feature or task...",
+                text: $promptText,
+                axis: .vertical
+            )
+            .focused($isPromptFocused)
+            .lineLimit(1...6)
+            .textFieldStyle(.plain)
+            .font(.system(size: 15.5))
+            .foregroundStyle(T3QueuePalette.textPrimary)
+            .disabled(isSubmitting)
+            .accessibilityIdentifier("revue.newSession.promptEditor")
+
+            composerBottomToolbar
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
+        .background(T3QueuePalette.elevatedSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(
+                    isPromptFocused ? T3QueuePalette.focusedBorder : T3QueuePalette.border,
+                    lineWidth: 1
+                )
+        )
+        .padding(.horizontal, 14)
+    }
+
+    private var queueModeMenuTitle: String {
         if queuePaused {
-            return "Queue is paused — Add to Queue will stage as #\(queuedCount + 1) until resumed; Start Now launches immediately."
+            return "Queue (Paused · #\(queuedCount + 1))"
         }
         if activeCount > 0 {
-            if workspaceMode == "local" {
-                return "\(activeCount) active session\(activeCount == 1 ? "" : "s") — Add to Queue schedules as #\(queuedCount + 1) in FIFO order; Start Now runs in the local checkout (or queues if that repo is busy)."
-            }
-            return "\(activeCount) active session\(activeCount == 1 ? "" : "s") — Add to Queue schedules as #\(queuedCount + 1) in FIFO order; Start Now runs in parallel in its own worktree."
+            return "Queue (#\(queuedCount + 1) in FIFO)"
         }
-        return "Add to Queue starts automatically when the queue is clear, or tap Start Now to launch immediately."
+        return "Queue (Auto)"
     }
 
-    private var filteredPickerRepos: [RepoInfo] {
-        let q = repoSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private var composerBottomToolbar: some View {
+        HStack(spacing: 8) {
+            composerPlusMenu
+            Spacer(minLength: 4)
+            composerBackendMenu
+            composerStartModeMenu
+            composerMicButton
+            composerSendButton
+        }
+    }
+
+    private var composerPlusMenu: some View {
+        Menu {
+            Section("Quick templates") {
+                ForEach(Self.quickTemplates, id: \.self) { template in
+                    Button(template.trimmingCharacters(in: .whitespaces)) {
+                        speech.stopRecording()
+                        if trimmedPrompt.isEmpty {
+                            promptText = template
+                        } else {
+                            let sep = promptText.hasSuffix(" ") ? "" : " "
+                            promptText += sep + template
+                        }
+                        isPromptFocused = true
+                    }
+                }
+            }
+            Section("Thread options") {
+                Button {
+                    onOpenBranchOptions()
+                } label: {
+                    Label("Branch & Title Options...", systemImage: "arrow.triangle.branch")
+                }
+                Button {
+                    onOpenRepoPicker()
+                } label: {
+                    Label("Choose Repository...", systemImage: "folder")
+                }
+                if !promptText.isEmpty {
+                    Button(role: .destructive) {
+                        speech.stopRecording()
+                        promptText = ""
+                    } label: {
+                        Label("Clear Draft", systemImage: "trash")
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 19, weight: .regular))
+                .foregroundStyle(T3QueuePalette.textPrimary)
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+        }
+    }
+
+    private var composerBackendMenu: some View {
+        Menu {
+            ForEach(backendChoices) { backend in
+                Button {
+                    selectedBackend = backend.id
+                } label: {
+                    let label = backend.available ? backend.name : "\(backend.name) (missing)"
+                    if backend.id == selectedBackend {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Text(label)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                T3AgentBackendGlyph(backend: selectedBackend, size: 15)
+                Text(WorkSessionQueueHelper.shortBackendLabel(for: selectedBackend))
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(T3QueuePalette.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+            }
+            .padding(.vertical, 4)
+        }
+        .accessibilityIdentifier("revue.newSession.backendPicker")
+    }
+
+    private var composerStartModeMenu: some View {
+        Menu {
+            Button {
+                startMode = "queue"
+            } label: {
+                if startMode != "now" {
+                    Label(queueModeMenuTitle, systemImage: "checkmark")
+                } else {
+                    Text(queueModeMenuTitle)
+                }
+            }
+            Button {
+                startMode = "now"
+            } label: {
+                if startMode == "now" {
+                    Label("Run Now (Parallel)", systemImage: "checkmark")
+                } else {
+                    Text("Run Now (Parallel)")
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                if startMode != "now" && (queuePaused || activeCount > 0) {
+                    Circle()
+                        .fill(T3QueuePalette.queuedAmber)
+                        .frame(width: 6, height: 6)
+                }
+                Text(startModeShortLabel)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(T3QueuePalette.textTertiary)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var composerMicButton: some View {
+        Button {
+            isPromptFocused = false
+            let hints = selectedRepo.map { [$0.name, $0.currentBranch] } ?? []
+            speech.toggleRecording(api: api, contextualStrings: hints) { transcript in
+                let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { return }
+                let current = trimmedPrompt
+                if current.isEmpty {
+                    promptText = cleaned
+                } else {
+                    promptText = current + " " + cleaned
+                }
+            }
+        } label: {
+            Group {
+                if speech.isTranscribing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(T3QueuePalette.textPrimary)
+                } else {
+                    Image(systemName: (speech.isRecording || speech.isStarting) ? "stop.fill" : "mic")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(
+                            (speech.isRecording || speech.isStarting)
+                                ? Color.white
+                                : T3QueuePalette.textPrimary
+                        )
+                }
+            }
+            .frame(width: 34, height: 34)
+            .background(
+                (speech.isRecording || speech.isStarting)
+                    ? T3QueuePalette.errorRed
+                    : Color.clear
+            )
+            .clipShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isSubmitting)
+        .accessibilityIdentifier("revue.newSession.dictateButton")
+    }
+
+    private var composerSendButton: some View {
+        Button {
+            speech.stopRecording()
+            isPromptFocused = false
+            onSubmit()
+        } label: {
+            Group {
+                if isSubmitting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                } else {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(canSubmit ? Color.white : T3QueuePalette.textTertiary)
+                }
+            }
+            .frame(width: 34, height: 34)
+            .background(canSubmit ? T3QueuePalette.accentBlue : Color.white.opacity(0.08))
+            .clipShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canSubmit)
+        .accessibilityIdentifier(
+            startMode == "now"
+                ? "revue.newSession.startNowButton"
+                : "revue.newSession.addToQueueButton"
+        )
+    }
+
+    private var recordingMeter: some View {
+        HStack(spacing: 2.5) {
+            ForEach(0..<4, id: \.self) { idx in
+                let threshold = Float(idx) * 0.22
+                let active = speech.audioLevel > threshold
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(T3QueuePalette.errorRed.opacity(active ? 1.0 : 0.3))
+                    .frame(width: 3, height: CGFloat(6 + idx * 3))
+            }
+        }
+    }
+}
+
+// MARK: - Searchable Repository Picker Sheet
+
+@MainActor
+struct T3RepoPickerSheet: View {
+    let repos: [RepoInfo]
+    let isLoading: Bool
+    let selectedRepoPath: String?
+    let onSelect: @MainActor (RepoInfo) -> Void
+    let onRefresh: @MainActor () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var searchText = ""
+
+    private var filteredRepos: [RepoInfo] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return repos }
         return repos.filter {
             $0.displayName.lowercased().contains(q)
@@ -135,596 +670,66 @@ struct NewWorkSessionSheetView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    repoSelectorCard
-                    workspaceSection
-                    dictationSection
-                    promptEditorSection
-                    quickChipStrip
-                    titleFieldSection
-                    backendSelectorCard
-                    queueHintBanner
-
-                    if let submitError {
-                        Text(submitError)
-                            .font(.system(.footnote, design: .monospaced))
-                            .foregroundStyle(.red)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.red.opacity(0.14))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                }
-                .padding(16)
-            }
-            .background(Color(red: 0.06, green: 0.07, blue: 0.085).ignoresSafeArea())
-            .safeAreaInset(edge: .bottom) {
-                bottomActionBar
-            }
-            .navigationTitle("New Feature / Queue Item")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        speech.stopRecording()
-                        dismiss()
-                    }
-                }
-            }
-            .sheet(isPresented: $showRepoPicker) {
-                repoPickerSheet
-            }
-            .task {
-                if repos.isEmpty {
-                    await loadRepos()
-                }
-                if let repo = selectedRepo {
-                    await loadRefs(for: repo)
-                }
-            }
-            .onDisappear {
-                speech.stopRecording()
-            }
-        }
-        .preferredColorScheme(.dark)
-    }
-
-    // MARK: - Sections
-
-    private var repoSelectorCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("REPOSITORY")
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .foregroundStyle(.secondary)
-
-            Button {
-                showRepoPicker = true
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "folder.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.cyan)
-                        .frame(width: 30, height: 30)
-                        .background(Color.cyan.opacity(0.16))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        if let repo = selectedRepo {
-                            HStack(spacing: 6) {
-                                Text(repo.displayName)
-                                    .font(.system(.subheadline, design: .monospaced).weight(.bold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                if repo.registered {
-                                    Text("ACTIVE")
-                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1.5)
-                                        .background(Color.cyan.opacity(0.2))
-                                        .foregroundStyle(.cyan)
-                                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                                }
-                            }
-                            Text("HEAD: \(repo.currentBranch) (\(repo.shortHead))")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        } else if isLoadingRepos {
-                            Text("Discovering repositories...")
-                                .font(.system(.subheadline, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("Select a repository...")
-                                .font(.system(.subheadline, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    Spacer()
-
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(red: 0.115, green: 0.125, blue: 0.15))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("revue.newSession.repoPickerButton")
-        }
-    }
-
-    private var workspaceSection: some View {
-        let isWorktree = (workspaceMode == "worktree")
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text("WORKSPACE & BRANCH")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                HStack(spacing: 3) {
-                    Button {
-                        workspaceMode = "worktree"
-                    } label: {
-                        Label("New Worktree", systemImage: "arrow.triangle.branch")
-                            .font(.system(size: 11, weight: .bold, design: .rounded))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(isWorktree ? Color.cyan.opacity(0.24) : Color.clear)
-                            .foregroundStyle(isWorktree ? Color.cyan : Color.secondary)
-                            .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        workspaceMode = "local"
-                    } label: {
-                        Label("Local", systemImage: "terminal")
-                            .font(.system(size: 11, weight: .bold, design: .rounded))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(!isWorktree ? Color.indigo.opacity(0.26) : Color.clear)
-                            .foregroundStyle(!isWorktree ? Color.indigo : Color.secondary)
-                            .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(3)
-                .background(Color(red: 0.115, green: 0.125, blue: 0.15))
-                .clipShape(Capsule())
-            }
-
-            if isWorktree {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Label("Base", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
-                            .font(.system(.caption, design: .monospaced).weight(.semibold))
-                            .foregroundStyle(.secondary)
-
-                        Spacer()
-
-                        if isLoadingRefs {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Menu {
-                                ForEach(availableRefs, id: \.self) { ref in
-                                    Button {
-                                        selectedBaseRef = ref
-                                    } label: {
-                                        if ref == selectedBaseRef {
-                                            Label(ref, systemImage: "checkmark")
-                                        } else {
-                                            Text(ref)
-                                        }
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Text(selectedBaseRef.isEmpty ? (selectedRepo?.defaultBaseRef ?? "main") : selectedBaseRef)
-                                        .font(.system(.caption, design: .monospaced).weight(.bold))
-                                        .foregroundStyle(.cyan)
-                                        .lineLimit(1)
-                                    Image(systemName: "chevron.up.chevron.down")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(.cyan.opacity(0.8))
-                                }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(Color.cyan.opacity(0.14))
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            }
-                        }
-                    }
-
-                    Divider().opacity(0.35)
-
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        TextField(autoBranchPlaceholder, text: $branchName)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.system(.caption, design: .monospaced))
-                            .accessibilityIdentifier("revue.newSession.branchField")
-                        if !branchName.isEmpty {
-                            Button {
-                                branchName = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    Text("Creates an isolated git worktree + branch so your main checkout stays untouched, and registers it automatically in Reviews.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(12)
-                .background(Color(red: 0.115, green: 0.125, blue: 0.15))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
-                )
-            } else {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle")
-                        .foregroundStyle(.indigo)
-                    Text("Runs directly in \(selectedRepo?.displayName ?? "repo") on its checked-out branch (\(selectedRepo?.currentBranch ?? "HEAD")).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.indigo.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-        }
-    }
-
-    private var dictationSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                isPromptFocused = false
-                let hints = selectedRepo.map { [$0.name, $0.currentBranch] } ?? []
-                speech.toggleRecording(api: api, contextualStrings: hints) { transcript in
-                    let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !cleaned.isEmpty else { return }
-                    let current = trimmedPrompt
-                    if current.isEmpty {
-                        promptText = cleaned
-                    } else {
-                        promptText = current + " " + cleaned
-                    }
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    if speech.isTranscribing {
-                        ProgressView()
-                            .tint(.cyan)
-                            .frame(width: 24, height: 24)
-                    } else {
-                        Image(systemName: (speech.isRecording || speech.isStarting) ? "stop.circle.fill" : "mic.fill")
-                            .font(.system(size: 20, weight: .semibold))
-                            .symbolEffect(.pulse, isActive: speech.isRecording || speech.isStarting)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(
-                            speech.isRecording
-                                ? "Listening — Tap to Transcribe"
-                                : (speech.isTranscribing
-                                    ? "Transcribing with Whisper..."
-                                    : (speech.isStarting ? "Starting Microphone..." : "Dictate Feature / Task (Whisper)"))
-                        )
-                        .font(.system(.subheadline, design: .rounded).weight(.bold))
-                        if speech.isRecording {
-                            Text("Describe the feature or task; tap again to transcribe")
-                                .font(.caption2)
-                                .opacity(0.9)
-                        } else if speech.isTranscribing {
-                            Text("Tap to cancel")
-                                .font(.caption2)
-                                .opacity(0.85)
-                        }
-                    }
-
-                    Spacer()
-
-                    if speech.isRecording {
-                        levelMeter
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity)
-                .background(
-                    speech.isRecording
-                        ? Color.red.opacity(0.88)
-                        : (speech.isTranscribing ? Color.cyan.opacity(0.14) : Color.cyan.opacity(0.20))
-                )
-                .foregroundStyle(speech.isRecording ? Color.white : Color.cyan)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(speech.isRecording ? Color.red : Color.cyan.opacity(0.45), lineWidth: 1.5)
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("revue.newSession.dictateButton")
-
-            if let status = speech.statusMessage, !status.isEmpty {
-                Text(status)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            WhisperDownloadProgressStrip()
-            if let err = speech.errorMessage, !err.isEmpty {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-        }
-    }
-
-    private var levelMeter: some View {
-        HStack(spacing: 3) {
-            ForEach(0..<5, id: \.self) { idx in
-                let threshold = Float(idx) * 0.18
-                let active = speech.audioLevel > threshold
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.white.opacity(active ? 1.0 : 0.3))
-                    .frame(width: 4, height: CGFloat(8 + idx * 4))
-            }
-        }
-    }
-
-    private var promptEditorSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("PROMPT / SPECIFICATION")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if !promptText.isEmpty {
-                    Button("Clear") {
-                        speech.stopRecording()
-                        promptText = ""
-                    }
-                    .font(.caption)
-                }
-            }
-
-            ZStack(alignment: .topLeading) {
-                TextEditor(text: $promptText)
-                    .focused($isPromptFocused)
-                    .font(.system(.body))
-                    .frame(minHeight: 126, maxHeight: 210)
-                    .padding(8)
-                    .scrollContentBackground(.hidden)
-                    .background(Color(red: 0.115, green: 0.125, blue: 0.15))
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(isPromptFocused ? Color.cyan : Color.white.opacity(0.12), lineWidth: 1)
-                    )
-                    .accessibilityIdentifier("revue.newSession.promptEditor")
-
-                if promptText.isEmpty {
-                    Text("Describe the new feature, bug fix, or experiment to build on a fresh branch...")
-                        .font(.system(.body))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 16)
-                        .allowsHitTesting(false)
-                }
-            }
-        }
-    }
-
-    private var quickChipStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(Self.quickChips, id: \.self) { chip in
-                    Button(chip.trimmingCharacters(in: .whitespaces)) {
-                        speech.stopRecording()
-                        if trimmedPrompt.isEmpty {
-                            promptText = chip
-                        } else {
-                            let sep = promptText.hasSuffix(" ") ? "" : " "
-                            promptText += sep + chip
-                        }
-                        isPromptFocused = true
-                    }
-                    .font(.system(.caption, design: .monospaced).weight(.medium))
-                    .buttonStyle(.bordered)
-                }
-            }
-        }
-    }
-
-    private var titleFieldSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("TITLE (OPTIONAL)")
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .foregroundStyle(.secondary)
-            TextField("Auto-generated from your prompt", text: $titleText)
-                .font(.subheadline)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color(red: 0.115, green: 0.125, blue: 0.15))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
-                )
-                .accessibilityIdentifier("revue.newSession.titleField")
-        }
-    }
-
-    private var backendSelectorCard: some View {
-        HStack {
-            Label("Agent CLI", systemImage: "sparkles")
-                .font(.subheadline.weight(.semibold))
-            Spacer()
-            Picker("Agent", selection: $selectedBackend) {
-                ForEach(backendChoices) { backend in
-                    let label = backend.available ? backend.name : "\(backend.name) (missing)"
-                    Text(label).tag(backend.id)
-                }
-            }
-            .pickerStyle(.menu)
-            .accessibilityIdentifier("revue.newSession.backendPicker")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color(red: 0.115, green: 0.125, blue: 0.15))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.white.opacity(0.10), lineWidth: 1)
-        )
-    }
-
-    private var queueHintBanner: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: queuePaused ? "pause.circle.fill" : "clock.arrow.2.circlepath")
-                .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.20))
-                .padding(.top, 1)
-            Text(queueBehaviorHint)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(red: 1.0, green: 0.72, blue: 0.20).opacity(0.10))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    private var bottomActionBar: some View {
-        let queueTint = Color(red: 1.0, green: 0.72, blue: 0.20)
-        let queueBtnLabel: String = (submittingMode == "queue") ? "Queueing..." : "Add to Queue"
-        let startBtnLabel: String = (submittingMode == "now") ? "Starting..." : "Start Now"
-
-        return HStack(spacing: 10) {
-            Button {
-                submit(startMode: "queue")
-            } label: {
-                HStack(spacing: 6) {
-                    if submittingMode == "queue" {
-                        ProgressView()
-                            .tint(queueTint)
-                    } else {
-                        Image(systemName: "clock.arrow.2.circlepath")
-                    }
-                    Text(queueBtnLabel)
-                        .font(.system(.subheadline, design: .rounded).weight(.bold))
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
-            }
-            .buttonStyle(.bordered)
-            .tint(queueTint)
-            .disabled(!canSubmit)
-            .accessibilityIdentifier("revue.newSession.addToQueueButton")
-
-            Button {
-                submit(startMode: "now")
-            } label: {
-                HStack(spacing: 6) {
-                    if submittingMode == "now" {
-                        ProgressView()
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "play.fill")
-                    }
-                    Text(startBtnLabel)
-                        .font(.system(.subheadline, design: .rounded).weight(.bold))
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.cyan)
-            .disabled(!canSubmit)
-            .accessibilityIdentifier("revue.newSession.startNowButton")
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(.bar)
-    }
-
-    // MARK: - Searchable Repo Picker Sheet
-
-    private var repoPickerSheet: some View {
-        NavigationStack {
             List {
-                if filteredPickerRepos.isEmpty {
-                    Text(isLoadingRepos ? "Loading repositories..." : "No matching repositories found.")
+                if filteredRepos.isEmpty {
+                    Text(isLoading ? "Loading repositories..." : "No matching repositories found.")
                         .font(.system(.footnote, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(T3QueuePalette.textSecondary)
+                        .listRowBackground(T3QueuePalette.canvasBackground)
                 } else {
-                    ForEach(filteredPickerRepos) { repo in
+                    ForEach(filteredRepos) { repo in
                         Button {
-                            selectedRepo = repo
-                            UserDefaults.standard.set(repo.path, forKey: Self.lastRepoPathKey)
-                            selectedBaseRef = repo.defaultBaseRef
-                            showRepoPicker = false
-                            Task { await loadRefs(for: repo) }
+                            onSelect(repo)
+                            dismiss()
                         } label: {
                             HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 3) {
+                                T3RepoMonogramBadge(name: repo.displayName, colorKey: repo.path, size: 24)
+                                VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
                                         Text(repo.displayName)
-                                            .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                                            .foregroundStyle(.primary)
+                                            .font(.system(size: 14.5, weight: .semibold))
+                                            .foregroundStyle(T3QueuePalette.textPrimary)
                                         if repo.registered {
                                             Text("INBOX")
-                                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                                .font(.system(size: 9, weight: .bold, design: .monospaced))
                                                 .padding(.horizontal, 5)
                                                 .padding(.vertical, 1.5)
-                                                .background(Color.cyan.opacity(0.22))
-                                                .foregroundStyle(.cyan)
-                                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                                .background(T3QueuePalette.accentBlue.opacity(0.20))
+                                                .foregroundStyle(T3QueuePalette.accentBlue)
+                                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                                         }
                                     }
-                                    Text("branch: \(repo.currentBranch) · base: \(repo.defaultBaseRef)")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(.secondary)
+                                    Text("\(repo.currentBranch) · base \(repo.defaultBaseRef)")
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(T3QueuePalette.textSecondary)
                                 }
                                 Spacer()
-                                if selectedRepo?.path == repo.path {
+                                if selectedRepoPath == repo.path {
                                     Image(systemName: "checkmark")
-                                        .font(.subheadline.weight(.bold))
-                                        .foregroundStyle(.cyan)
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundStyle(T3QueuePalette.accentBlue)
                                 }
                             }
-                            .padding(.vertical, 2)
+                            .padding(.vertical, 3)
                         }
+                        .listRowBackground(T3QueuePalette.canvasBackground)
+                        .listRowSeparatorTint(T3QueuePalette.hairline)
                     }
                 }
             }
-            .searchable(text: $repoSearchText, prompt: "Filter repositories")
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(T3QueuePalette.canvasBackground.ignoresSafeArea())
+            .searchable(text: $searchText, prompt: "Filter repositories")
             .navigationTitle("Choose Repository")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { showRepoPicker = false }
+                    Button("Done") { dismiss() }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        Task { await loadRepos() }
+                        onRefresh()
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -733,89 +738,231 @@ struct NewWorkSessionSheetView: View {
         }
         .preferredColorScheme(.dark)
     }
+}
 
-    // MARK: - Networking
+// MARK: - Branch, Base Ref & Title Options Sheet
 
-    private func loadRepos() async {
-        isLoadingRepos = true
-        defer { isLoadingRepos = false }
-        do {
-            let fetched = try await api.listRepos()
-            repos = fetched
-            if selectedRepo == nil {
-                let lastPath = UserDefaults.standard.string(forKey: Self.lastRepoPathKey)
-                let match = fetched.first(where: { $0.path == lastPath }) ?? fetched.first
-                selectedRepo = match
-                if let match {
-                    selectedBaseRef = match.defaultBaseRef
-                    await loadRefs(for: match)
+@MainActor
+struct T3BranchOptionsSheet: View {
+    let repo: RepoInfo?
+    let availableRefs: [String]
+    let isLoadingRefs: Bool
+    let promptSeed: String
+
+    @Binding var workspaceMode: String
+    @Binding var selectedBaseRef: String
+    @Binding var branchName: String
+    @Binding var titleText: String
+
+    @Environment(\.dismiss) private var dismiss
+
+    private var autoBranchPlaceholder: String {
+        let seed = titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? promptSeed : titleText
+        return "auto: \(WorkSessionQueueHelper.autoBranchPreview(from: seed))"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Workspace") {
+                    Picker("Mode", selection: $workspaceMode) {
+                        Text("New Worktree (isolated branch)").tag("worktree")
+                        Text("Current Checkout (local)").tag("local")
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                }
+                .listRowBackground(T3QueuePalette.elevatedSurface)
+
+                if workspaceMode != "local" {
+                    Section("Branch") {
+                        HStack {
+                            Text("Base ref")
+                                .foregroundStyle(T3QueuePalette.textSecondary)
+                            Spacer()
+                            if isLoadingRefs {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Menu {
+                                    ForEach(availableRefs, id: \.self) { ref in
+                                        Button {
+                                            selectedBaseRef = ref
+                                        } label: {
+                                            if ref == selectedBaseRef {
+                                                Label(ref, systemImage: "checkmark")
+                                            } else {
+                                                Text(ref)
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(selectedBaseRef.isEmpty ? (repo?.defaultBaseRef ?? "main") : selectedBaseRef)
+                                            .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                                            .foregroundStyle(T3QueuePalette.accentBlue)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.caption2)
+                                            .foregroundStyle(T3QueuePalette.accentBlue)
+                                    }
+                                }
+                            }
+                        }
+
+                        TextField(autoBranchPlaceholder, text: $branchName)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.subheadline, design: .monospaced))
+                            .accessibilityIdentifier("revue.newSession.branchField")
+                    }
+                    .listRowBackground(T3QueuePalette.elevatedSurface)
+                }
+
+                Section("Thread Title (Optional)") {
+                    TextField("Auto-generated from your prompt", text: $titleText)
+                        .accessibilityIdentifier("revue.newSession.titleField")
+                }
+                .listRowBackground(T3QueuePalette.elevatedSurface)
+            }
+            .scrollContentBackground(.hidden)
+            .background(T3QueuePalette.canvasBackground.ignoresSafeArea())
+            .navigationTitle("Branch & Options")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
                 }
             }
-        } catch {
-            submitError = error.localizedDescription
         }
+        .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - Queued Session Edit Sheet
+
+@MainActor
+struct T3QueuedSessionEditSheet: View {
+    let session: WorkSession
+    let availableBackends: [AgentBackendInfo]
+    let onSave: @MainActor (String, String, String?, String) async -> String?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String
+    @State private var prompt: String
+    @State private var branch: String
+    @State private var backend: String
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    init(
+        session: WorkSession,
+        availableBackends: [AgentBackendInfo],
+        onSave: @escaping @MainActor (String, String, String?, String) async -> String?
+    ) {
+        self.session = session
+        self.availableBackends = availableBackends
+        self.onSave = onSave
+        _title = State(initialValue: session.title)
+        _prompt = State(initialValue: session.queuedDisplayPrompt)
+        _branch = State(initialValue: session.branch ?? "")
+        let initialBackend = session.nextQueuedTurn?.backend ?? session.backend
+        _backend = State(initialValue: initialBackend.isEmpty ? "agy" : initialBackend)
     }
 
-    private func loadRefs(for repo: RepoInfo) async {
-        let requestedPath = repo.path
-        isLoadingRefs = true
-        defer {
-            if selectedRepo?.path == requestedPath {
-                isLoadingRefs = false
-            }
-        }
-        do {
-            let res = try await api.listRepoRefs(repoPath: requestedPath)
-            guard selectedRepo?.path == requestedPath else { return }
-            availableRefs = res.refs
-            if selectedBaseRef.isEmpty || !res.refs.contains(selectedBaseRef) {
-                selectedBaseRef = res.defaultBaseRef
-            }
-        } catch {
-            guard selectedRepo?.path == requestedPath else { return }
-            availableRefs = [repo.defaultBaseRef]
-            if selectedBaseRef.isEmpty {
-                selectedBaseRef = repo.defaultBaseRef
-            }
-        }
+    private var canEditBranch: Bool {
+        session.isWorktree && !session.hasStartedWorkspace
     }
 
-    private func submit(startMode: String) {
-        guard let repo = selectedRepo, !trimmedPrompt.isEmpty else { return }
-        speech.stopRecording()
-        isPromptFocused = false
-        submittingMode = startMode
-        submitError = nil
+    private var backendChoices: [AgentBackendInfo] {
+        if !availableBackends.isEmpty { return availableBackends }
+        return [
+            AgentBackendInfo(id: "agy", name: "Antigravity (agy)", binary: "agy", available: true, isDefault: true),
+            AgentBackendInfo(id: "claude", name: "Claude Code", binary: "claude", available: true, isDefault: false),
+            AgentBackendInfo(id: "codex", name: "Codex CLI", binary: "codex", available: true, isDefault: false),
+            AgentBackendInfo(id: "opencode", name: "OpenCode", binary: "opencode", available: true, isDefault: false),
+        ]
+    }
 
-        let repoPath = repo.path
-        let titleArg = trimmedTitle.isEmpty ? nil : trimmedTitle
-        let promptArg = trimmedPrompt
-        let baseArg = selectedBaseRef.isEmpty ? nil : selectedBaseRef
-        let branchArg = (workspaceMode == "worktree" && !trimmedBranch.isEmpty) ? trimmedBranch : nil
-        let modeArg = workspaceMode
-        let backendArg = selectedBackend
+    private var trimmedPrompt: String {
+        prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
-        UserDefaults.standard.set(repoPath, forKey: Self.lastRepoPathKey)
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Title") {
+                    TextField("Title (optional)", text: $title)
+                }
+                .listRowBackground(T3QueuePalette.elevatedSurface)
 
+                Section("Prompt") {
+                    TextEditor(text: $prompt)
+                        .frame(minHeight: 120)
+                        .scrollContentBackground(.hidden)
+                }
+                .listRowBackground(T3QueuePalette.elevatedSurface)
+
+                if canEditBranch {
+                    Section("Branch") {
+                        TextField("Blank = auto-generated", text: $branch)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.subheadline, design: .monospaced))
+                    }
+                    .listRowBackground(T3QueuePalette.elevatedSurface)
+                }
+
+                Section("Agent") {
+                    Picker("Backend", selection: $backend) {
+                        ForEach(backendChoices) { item in
+                            Text(item.available ? item.name : "\(item.name) (missing)")
+                                .tag(item.id)
+                        }
+                    }
+                }
+                .listRowBackground(T3QueuePalette.elevatedSurface)
+
+                if let errorMessage, !errorMessage.isEmpty {
+                    Section {
+                        Text(errorMessage)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(T3QueuePalette.errorRed)
+                    }
+                    .listRowBackground(T3QueuePalette.errorRed.opacity(0.12))
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(T3QueuePalette.canvasBackground.ignoresSafeArea())
+            .navigationTitle("Edit Queued Thread")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isSaving ? "Saving..." : "Save") {
+                        save()
+                    }
+                    .disabled(trimmedPrompt.isEmpty || isSaving)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func save() {
+        isSaving = true
+        errorMessage = nil
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrompt = trimmedPrompt
+        let cleanBranch: String? = canEditBranch ? branch.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let chosenBackend = backend
         Task {
-            do {
-                let created = try await RevueBackgroundTask.run(name: "RevueCreateWorkSession") {
-                    try await api.createWorkSession(
-                        repoPath: repoPath,
-                        title: titleArg,
-                        prompt: promptArg,
-                        baseRef: baseArg,
-                        branch: branchArg,
-                        workspaceMode: modeArg,
-                        backend: backendArg,
-                        startMode: startMode
-                    )
-                }
-                onCreated(created)
+            defer { isSaving = false }
+            if let err = await onSave(cleanTitle, cleanPrompt, cleanBranch, chosenBackend) {
+                errorMessage = err
+            } else {
                 dismiss()
-            } catch {
-                submitError = error.localizedDescription
-                submittingMode = nil
             }
         }
     }

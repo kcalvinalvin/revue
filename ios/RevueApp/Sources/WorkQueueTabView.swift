@@ -2,12 +2,21 @@ import RevueCore
 import SwiftUI
 import UIKit
 
-/// Dedicated T3-Code-inspired Work Queue & Feature Sessions tab on Revue's main menu.
-/// Lets you queue new features/tasks on any local repository even before a branch exists,
-/// manage FIFO queue order, monitor live detached runs, chat/queue follow-ups inside any
-/// session, and jump straight into Revue's diff reader once commits land.
+/// T3-Code-inspired split-pane Work Queue & Feature Sessions tab:
+/// - Left pure-black sidebar with search, agent/repo dropdown pills, live Unsent draft row,
+///   high-density flat thread list (repo monogram + 2-line title + relative time + agent glyph),
+///   floating 4-icon navigation capsule, and expandable Working/Queue status footer.
+/// - Right obsidian pane hosting either the inline "New thread" composer canvas
+///   ("What should we build in <repo>?") or the active session's thread view.
 @MainActor
 struct WorkQueueTabView: View {
+    private static let lastRepoPathKey = "revue.workQueue.lastRepoPath"
+
+    private enum QueueSelection: Hashable {
+        case newThread
+        case session(String)
+    }
+
     @Binding var serverURL: String
     @Binding var activeBadgeCount: Int
     var tabActivationTick: Int = 0
@@ -15,66 +24,85 @@ struct WorkQueueTabView: View {
 
     @Environment(\.scenePhase) private var scenePhase
 
+    // Server data
     @State private var queuePaused: Bool = false
     @State private var sessions: [WorkSession] = []
     @State private var repos: [RepoInfo] = []
     @State private var availableBackends: [AgentBackendInfo] = []
     @State private var defaultBackend: String = "agy"
 
+    // Layout & sidebar navigation
+    @State private var selection: QueueSelection = .newThread
+    @State private var isSidebarVisible: Bool = true
     @State private var selectedFilter: WorkSessionFilter = .all
+    @State private var selectedRepoPathFilter: String? = nil
+    @State private var selectedBackendFilter: String? = nil
+    @State private var isSearchVisible: Bool = false
     @State private var searchText: String = ""
-    @State private var isLoading = false
-    @State private var isTogglingPause = false
-    @State private var busySessionID: String?
-    @State private var errorMessage: String?
+    @State private var isWorkingDrawerExpanded: Bool = false
+
+    // Loading / mutation status
+    @State private var isLoading: Bool = false
+    @State private var isLoadingRepos: Bool = false
+    @State private var isTogglingPause: Bool = false
+    @State private var busySessionID: String? = nil
+    @State private var errorMessage: String? = nil
     @State private var foregroundTick: Int = 0
+    @State private var sessionsVersion: Int = 0
 
-    @State private var showNewSessionSheet = false
-    @State private var selectedSessionForDetail: WorkSession?
+    // Inline "New thread" draft state (kept at parent level so the sidebar Unsent row stays live)
+    @State private var draftSelectedRepo: RepoInfo? = nil
+    @State private var draftWorkspaceMode: String = "worktree"
+    @State private var draftAvailableRefs: [String] = []
+    @State private var draftSelectedBaseRef: String = ""
+    @State private var isLoadingDraftRefs: Bool = false
+    @State private var draftBranchName: String = ""
+    @State private var draftTitleText: String = ""
+    @State private var draftPromptText: String = ""
+    @State private var draftBackend: String = "agy"
+    @State private var hasInitializedDraftBackend: Bool = false
+    @State private var draftStartMode: String = "queue"
+    @State private var isSubmittingDraft: Bool = false
+    @State private var draftSubmitError: String? = nil
 
-    // Inline editing of a queued session right inside the Up Next card
-    @State private var editingSessionID: String?
-    @State private var editDraftTitle: String = ""
-    @State private var editDraftPrompt: String = ""
-    @State private var editDraftBranch: String = ""
-    @State private var editDraftBackend: String = "agy"
+    // Sheets & confirmations
+    @State private var showRepoPickerSheet: Bool = false
+    @State private var showBranchOptionsSheet: Bool = false
+    @State private var editingQueuedSession: WorkSession? = nil
+    @State private var pendingDeleteSession: WorkSession? = nil
 
-    @State private var pendingDeleteSession: WorkSession?
+    @FocusState private var isSearchFocused: Bool
 
     private var api: RevueAPIClient {
         RevueAPIClient(baseURLString: serverURL)
     }
 
-    private var queuedAmberColor: Color {
-        Color(red: 1.0, green: 0.72, blue: 0.20)
-    }
-
-    private var canvasBackground: Color {
-        Color(red: 0.055, green: 0.062, blue: 0.078)
-    }
-
-    private var cardSurface: Color {
-        Color(red: 0.11, green: 0.12, blue: 0.145)
-    }
-
-    private var wellSurface: Color {
-        Color(red: 0.08, green: 0.088, blue: 0.105)
-    }
-
-    private var neutralBorder: Color {
-        Color.white.opacity(0.12)
+    private var trimmedDraftPrompt: String {
+        draftPromptText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var filteredSessions: [WorkSession] {
-        WorkSessionQueueHelper.filtered(sessions, filter: selectedFilter, searchQuery: searchText)
+        WorkSessionQueueHelper.filtered(
+            sessions,
+            filter: selectedFilter,
+            repoPath: selectedRepoPathFilter,
+            backend: selectedBackendFilter,
+            searchQuery: searchText
+        )
     }
 
     private var runningSessions: [WorkSession] {
-        WorkSessionQueueHelper.runningSessions(from: filteredSessions)
+        WorkSessionQueueHelper.sortedRecentSessions(
+            from: WorkSessionQueueHelper.runningSessions(from: filteredSessions)
+        )
     }
 
     private var orderedQueuedSessions: [WorkSession] {
         WorkSessionQueueHelper.orderedQueuedSessions(from: filteredSessions)
+    }
+
+    private var allOrderedQueuedSessions: [WorkSession] {
+        WorkSessionQueueHelper.orderedQueuedSessions(from: sessions)
     }
 
     private var readySessions: [WorkSession] {
@@ -90,19 +118,19 @@ struct WorkQueueTabView: View {
     }
 
     private var totalQueuedCount: Int {
-        WorkSessionQueueHelper.orderedQueuedSessions(from: sessions).count
+        allOrderedQueuedSessions.count
     }
 
     private var totalReadyCount: Int {
         WorkSessionQueueHelper.readySessions(from: sessions).count
     }
 
-    private var totalSettledCount: Int {
-        WorkSessionQueueHelper.settledSessions(from: sessions).count
+    private var totalWorkingCount: Int {
+        totalRunningCount + totalQueuedCount
     }
 
     private var hasActiveOrQueued: Bool {
-        totalRunningCount > 0 || totalQueuedCount > 0
+        totalWorkingCount > 0
     }
 
     private var preferredInitialBackend: String {
@@ -122,138 +150,71 @@ struct WorkQueueTabView: View {
         ]
     }
 
+    private struct RepoFilterOption: Identifiable, Hashable {
+        let path: String
+        let displayName: String
+        var id: String { path }
+    }
+
+    private var repoFilterOptions: [RepoFilterOption] {
+        var seen = Set<String>()
+        var result: [RepoFilterOption] = []
+        for sess in sessions {
+            if !sess.repoPath.isEmpty && seen.insert(sess.repoPath).inserted {
+                result.append(RepoFilterOption(path: sess.repoPath, displayName: sess.repoDisplayName))
+            }
+        }
+        for repo in repos {
+            if !repo.path.isEmpty && seen.insert(repo.path).inserted {
+                result.append(RepoFilterOption(path: repo.path, displayName: repo.displayName))
+            }
+        }
+        return result.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
+    private var selectedRepoFilterLabel: String {
+        guard let path = selectedRepoPathFilter else { return "All repos" }
+        if let match = repoFilterOptions.first(where: { $0.path == path }) {
+            return match.displayName
+        }
+        return URL(fileURLWithPath: path).lastPathComponent
+    }
+
+    private var selectedBackendFilterLabel: String {
+        guard let backend = selectedBackendFilter else { return "All agents" }
+        return WorkSessionQueueHelper.shortBackendLabel(for: backend)
+    }
+
+    private var selectedSession: WorkSession? {
+        guard case let .session(sid) = selection else { return nil }
+        return sessions.first(where: { $0.id == sid })
+    }
+
+    private var shouldShowUnsentRow: Bool {
+        switch selectedFilter {
+        case .all:
+            return selection == .newThread || !trimmedDraftPrompt.isEmpty
+        case .active:
+            return !trimmedDraftPrompt.isEmpty
+        case .ready, .settled:
+            return false
+        }
+    }
+
+    // MARK: - Body
+
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    quickQueueDock
-                    filterPillBar
-
-                    if queuePaused {
-                        pausedBanner
-                    }
-
-                    if let errorMessage {
-                        errorBanner(errorMessage)
-                    }
-
-                    if isLoading && sessions.isEmpty {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("Loading Work Queue from revued...")
-                                .font(.system(.subheadline, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(cardSurface)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    } else if filteredSessions.isEmpty {
-                        emptyStateCard
-                    } else {
-                        if !runningSessions.isEmpty {
-                            runningSection
-                        }
-                        if !orderedQueuedSessions.isEmpty {
-                            queuedSection
-                        }
-                        if !readySessions.isEmpty {
-                            readySection
-                        }
-                        if !settledSessions.isEmpty {
-                            settledSection
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+        splitShell
+            .tint(T3QueuePalette.accentBlue)
+            .preferredColorScheme(.dark)
+            .sheet(isPresented: $showRepoPickerSheet) {
+                repoPickerSheetContent
             }
-            .background(canvasBackground.ignoresSafeArea())
-            .refreshable {
-                await refreshAll()
+            .sheet(isPresented: $showBranchOptionsSheet) {
+                branchOptionsSheetContent
             }
-            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Filter by repo, branch, or prompt")
-            .navigationTitle("Work Queue")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarLeading) {
-                    Button {
-                        toggleQueuePause()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: queuePaused ? "play.fill" : "pause.fill")
-                                .font(.system(size: 11, weight: .bold))
-                            Text(queuePaused ? "Paused" : "Auto")
-                                .font(.system(.caption, design: .rounded).weight(.bold))
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(queuePaused ? queuedAmberColor.opacity(0.24) : Color.white.opacity(0.09))
-                        .foregroundStyle(queuePaused ? queuedAmberColor : Color.secondary)
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isTogglingPause)
-                    .accessibilityIdentifier("revue.workQueue.pauseButton")
-                }
-
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        Task { await refreshAll() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .accessibilityIdentifier("revue.workQueue.refreshButton")
-
-                    Button {
-                        showNewSessionSheet = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 12, weight: .heavy))
-                            Text("New")
-                                .font(.system(.subheadline, design: .rounded).weight(.bold))
-                        }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .background(Color.cyan)
-                        .foregroundStyle(Color.black.opacity(0.90))
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("revue.workQueue.newButton")
-                }
-            }
-            .navigationDestination(item: $selectedSessionForDetail) { sess in
-                WorkSessionDetailView(
-                    initialSession: sess,
-                    api: api,
-                    availableBackends: availableBackends,
-                    onSessionChanged: { updated in
-                        upsertSession(updated)
-                    },
-                    onSessionDeleted: { deletedID in
-                        sessions.removeAll(where: { $0.id == deletedID })
-                        updateBadgeCount()
-                    },
-                    onOpenReview: { reviewID in
-                        onOpenReviewById(reviewID)
-                    }
-                )
-            }
-            .sheet(isPresented: $showNewSessionSheet) {
-                NewWorkSessionSheetView(
-                    api: api,
-                    initialRepos: repos,
-                    availableBackends: availableBackends,
-                    initialBackend: preferredInitialBackend,
-                    queuePaused: queuePaused,
-                    activeCount: totalRunningCount,
-                    queuedCount: totalQueuedCount
-                ) { created in
-                    upsertSession(created)
-                    Task { await refreshSessions(silent: true) }
-                }
+            .sheet(item: $editingQueuedSession) { sess in
+                queuedEditSheetContent(sess)
             }
             .confirmationDialog(
                 "Delete Session?",
@@ -263,19 +224,7 @@ struct WorkQueueTabView: View {
                 ),
                 titleVisibility: .visible
             ) {
-                if let target = pendingDeleteSession {
-                    if target.isWorktree && (target.worktreePath?.isEmpty == false) {
-                        Button("Delete Session & Remove Worktree", role: .destructive) {
-                            deleteSession(target, removeWorktree: true)
-                        }
-                    }
-                    Button("Delete Session (Keep Git Branch)", role: .destructive) {
-                        deleteSession(target, removeWorktree: false)
-                    }
-                }
-                Button("Cancel", role: .cancel) {
-                    pendingDeleteSession = nil
-                }
+                deleteConfirmationButtons
             } message: {
                 Text("Removing the worktree also unregisters the branch from Reviews. Keeping the git branch preserves its commits in your repository.")
             }
@@ -300,849 +249,1157 @@ struct WorkQueueTabView: View {
                     }
                 }
             }
-        }
-        .preferredColorScheme(.dark)
     }
 
-    // MARK: - Top Quick Queue Dock & Filter Pills
+    private var splitShell: some View {
+        GeometryReader { geo in
+            let isWide = geo.size.width >= 640
+            let sidebarWidth = min(max(geo.size.width * 0.375, 276), 340)
 
-    private var quickQueueDock: some View {
-        Button {
-            showNewSessionSheet = true
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "plus.circle.fill")
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(.cyan)
+            Group {
+                if isWide {
+                    HStack(spacing: 0) {
+                        if isSidebarVisible {
+                            sidebarPane(collapseAfterSelect: false)
+                                .frame(width: sidebarWidth)
+                                .transition(.move(edge: .leading))
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Queue a new feature or task")
-                        .font(.system(.subheadline, design: .rounded).weight(.bold))
-                        .foregroundStyle(.primary)
-                    Text("Pick any repo · auto-creates a worktree + branch · runs in FIFO order or in parallel")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                            Rectangle()
+                                .fill(T3QueuePalette.hairline)
+                                .frame(width: 1)
+                                .ignoresSafeArea()
+                        }
+
+                        rightPane
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    ZStack(alignment: .leading) {
+                        rightPane
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        if isSidebarVisible {
+                            Color.black.opacity(0.55)
+                                .ignoresSafeArea()
+                                .onTapGesture {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        isSidebarVisible = false
+                                    }
+                                }
+
+                            sidebarPane(collapseAfterSelect: true)
+                                .frame(width: min(geo.size.width * 0.84, 312))
+                                .overlay(alignment: .trailing) {
+                                    Rectangle()
+                                        .fill(T3QueuePalette.hairline)
+                                        .frame(width: 1)
+                                        .ignoresSafeArea()
+                                }
+                                .transition(.move(edge: .leading))
+                        }
+                    }
                 }
-
-                Spacer(minLength: 6)
-
-                Image(systemName: "mic.fill")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.cyan)
-                    .frame(width: 30, height: 30)
-                    .background(Color.cyan.opacity(0.16))
-                    .clipShape(Circle())
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                ZStack {
-                    cardSurface
-                    Color.cyan.opacity(0.05)
+            .animation(.easeInOut(duration: 0.2), value: isSidebarVisible)
+        }
+        .background(T3QueuePalette.canvasBackground.ignoresSafeArea())
+    }
+
+    // MARK: - Left Sidebar
+
+    private func sidebarPane(collapseAfterSelect: Bool) -> some View {
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                sidebarHeader(collapseAfterSelect: collapseAfterSelect)
+
+                if isSearchVisible || !searchText.isEmpty {
+                    sidebarSearchBar
                 }
+
+                sidebarFilterPills
+
+                if queuePaused {
+                    sidebarPausedStrip
+                }
+
+                if let errorMessage, !errorMessage.isEmpty {
+                    sidebarErrorStrip(errorMessage)
+                }
+
+                sidebarThreadList(collapseAfterSelect: collapseAfterSelect)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            sidebarBottomDock
+        }
+        .background(T3QueuePalette.sidebarBackground.ignoresSafeArea())
+    }
+
+    private func sidebarHeader(collapseAfterSelect: Bool) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 5) {
+                Text("Revue")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(T3QueuePalette.textPrimary)
+                Text("Queue")
+                    .font(.system(size: 18, weight: .regular))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+
+                if queuePaused {
+                    Button {
+                        toggleQueuePause()
+                    } label: {
+                        Text("PAUSED")
+                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                            .tracking(0.4)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(T3QueuePalette.queuedAmber.opacity(0.22))
+                            .foregroundStyle(T3QueuePalette.queuedAmber)
+                            .clipShape(Capsule())
+                            .overlay(
+                                Capsule()
+                                    .stroke(T3QueuePalette.queuedAmber.opacity(0.45), lineWidth: 0.8)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isTogglingPause)
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.84)
+
+            Spacer(minLength: 4)
+
+            T3CircleIconButton(
+                systemImage: isSearchVisible ? "xmark" : "magnifyingglass",
+                size: 32,
+                isActive: isSearchVisible || !searchText.isEmpty
+            ) {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    if isSearchVisible {
+                        isSearchVisible = false
+                        searchText = ""
+                        isSearchFocused = false
+                    } else {
+                        isSearchVisible = true
+                        isSearchFocused = true
+                    }
+                }
+            }
+            .accessibilityLabel("Search Threads")
+
+            T3CircleIconButton(
+                systemImage: "square.and.pencil",
+                size: 32,
+                isActive: selection == .newThread
+            ) {
+                selection = .newThread
+                if collapseAfterSelect {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isSidebarVisible = false
+                    }
+                }
+            }
+            .accessibilityLabel("New Thread")
+            .accessibilityIdentifier("revue.workQueue.newButton")
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 10)
+    }
+
+    private var sidebarSearchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(T3QueuePalette.textTertiary)
+            TextField("Filter by repo, branch, or prompt", text: $searchText)
+                .focused($isSearchFocused)
+                .font(.system(size: 13.5))
+                .foregroundStyle(T3QueuePalette.textPrimary)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(T3QueuePalette.textTertiary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(T3QueuePalette.secondarySurface)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(T3QueuePalette.border, lineWidth: 1)
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 9)
+    }
+
+    private var sidebarFilterPills: some View {
+        HStack(spacing: 7) {
+            Menu {
+                Button {
+                    selectedBackendFilter = nil
+                } label: {
+                    if selectedBackendFilter == nil {
+                        Label("All agents", systemImage: "checkmark")
+                    } else {
+                        Text("All agents")
+                    }
+                }
+                ForEach(backendChoices) { backend in
+                    Button {
+                        selectedBackendFilter = backend.id
+                    } label: {
+                        if selectedBackendFilter == backend.id {
+                            Label(backend.name, systemImage: "checkmark")
+                        } else {
+                            Text(backend.name)
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    toggleQueuePause()
+                } label: {
+                    Label(
+                        queuePaused ? "Resume Queue Auto-Drain" : "Pause Queue Auto-Drain",
+                        systemImage: queuePaused ? "play.fill" : "pause.fill"
+                    )
+                }
+                Button {
+                    Task { await refreshAll() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+            } label: {
+                T3FilterChipLabel(
+                    title: selectedBackendFilterLabel,
+                    isFiltered: selectedBackendFilter != nil
+                )
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
+            Menu {
+                Button {
+                    selectedRepoPathFilter = nil
+                } label: {
+                    if selectedRepoPathFilter == nil {
+                        Label("All repos", systemImage: "checkmark")
+                    } else {
+                        Text("All repos")
+                    }
+                }
+                if !repoFilterOptions.isEmpty {
+                    Divider()
+                    ForEach(repoFilterOptions) { opt in
+                        Button {
+                            selectedRepoPathFilter = opt.path
+                        } label: {
+                            if selectedRepoPathFilter == opt.path {
+                                Label(opt.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(opt.displayName)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                T3FilterChipLabel(
+                    title: selectedRepoFilterLabel,
+                    isFiltered: selectedRepoPathFilter != nil
+                )
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    private var sidebarPausedStrip: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "pause.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(T3QueuePalette.queuedAmber)
+            Text("Auto-drain paused")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(T3QueuePalette.queuedAmber)
+            Spacer()
+            Button("Resume") {
+                toggleQueuePause()
+            }
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(T3QueuePalette.queuedAmber)
+            .disabled(isTogglingPause)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(T3QueuePalette.queuedAmber.opacity(0.11))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+    }
+
+    private func sidebarErrorStrip(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(T3QueuePalette.errorRed)
+                .padding(.top, 1)
+            Text(message)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(T3QueuePalette.errorRed)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button {
+                errorMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(T3QueuePalette.errorRed.opacity(0.11))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+    }
+
+    private func sidebarThreadList(collapseAfterSelect: Bool) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                if shouldShowUnsentRow {
+                    sidebarSectionLabel("Unsent")
+                    unsentDraftRow(collapseAfterSelect: collapseAfterSelect)
+                }
+
+                if isLoading && sessions.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Loading threads...")
+                            .font(.system(size: 13))
+                            .foregroundStyle(T3QueuePalette.textSecondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 16)
+                } else if filteredSessions.isEmpty {
+                    sidebarEmptyState
+                } else {
+                    sidebarSessionGroups(collapseAfterSelect: collapseAfterSelect)
+                }
+
+                Color.clear
+                    .frame(height: 112)
+            }
+            .padding(.top, 2)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable {
+            await refreshAll()
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarSessionGroups(collapseAfterSelect: Bool) -> some View {
+        let hasWorkingGroups = !runningSessions.isEmpty || !orderedQueuedSessions.isEmpty
+        let hasHistoryGroups = !readySessions.isEmpty || !settledSessions.isEmpty
+
+        if !runningSessions.isEmpty {
+            if selectedFilter == .all && (hasHistoryGroups || !orderedQueuedSessions.isEmpty) {
+                sidebarSectionLabel("Working")
+            }
+            ForEach(runningSessions) { sess in
+                sidebarSessionRow(sess, queueIndex: nil, collapseAfterSelect: collapseAfterSelect)
+            }
+        }
+
+        if !orderedQueuedSessions.isEmpty {
+            sidebarSectionLabel(queuePaused ? "Queued · Paused" : "Up Next")
+            ForEach(Array(orderedQueuedSessions.enumerated()), id: \.element.id) { idx, sess in
+                sidebarSessionRow(sess, queueIndex: idx, collapseAfterSelect: collapseAfterSelect)
+            }
+        }
+
+        if !readySessions.isEmpty {
+            if selectedFilter == .all && hasWorkingGroups {
+                sidebarSectionLabel("Recent")
+            }
+            ForEach(readySessions) { sess in
+                sidebarSessionRow(sess, queueIndex: nil, collapseAfterSelect: collapseAfterSelect)
+            }
+        }
+
+        if !settledSessions.isEmpty {
+            if selectedFilter == .settled {
+                sidebarSectionLabel("Settled")
+            }
+            ForEach(settledSessions) { sess in
+                sidebarSessionRow(sess, queueIndex: nil, collapseAfterSelect: collapseAfterSelect)
+            }
+        }
+    }
+
+    private func sidebarSectionLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(T3QueuePalette.textSecondary)
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
+    }
+
+    private func unsentDraftRow(collapseAfterSelect: Bool) -> some View {
+        let isSelected = (selection == .newThread)
+        let repoName = draftSelectedRepo?.displayName ?? "Revue"
+        let repoKey = draftSelectedRepo?.path ?? "new-thread"
+        let title = trimmedDraftPrompt.isEmpty ? "New thread" : trimmedDraftPrompt
+
+        return Button {
+            selection = .newThread
+            if collapseAfterSelect {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isSidebarVisible = false
+                }
+            }
+        } label: {
+            HStack(alignment: .top, spacing: 9) {
+                T3RepoMonogramBadge(name: repoName, colorKey: repoKey, size: 20)
+                    .padding(.top, 1)
+
+                Text(title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(T3QueuePalette.textPrimary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 4) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Draft")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(T3QueuePalette.textPrimary)
+                .padding(.top, 1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected ? T3QueuePalette.elevatedSurface : Color.clear)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(Color.cyan.opacity(0.32), lineWidth: 1)
-            )
+            .padding(.horizontal, 8)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("revue.workQueue.quickAddCard")
     }
 
-    private var filterPillBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                filterPill(.all, count: totalRunningCount + totalQueuedCount + totalReadyCount)
-                filterPill(.active, count: totalRunningCount + totalQueuedCount)
-                filterPill(.ready, count: totalReadyCount)
-                filterPill(.settled, count: totalSettledCount)
+    private func sidebarSessionRow(
+        _ sess: WorkSession,
+        queueIndex: Int?,
+        collapseAfterSelect: Bool
+    ) -> some View {
+        let isSelected = (selection == .session(sess.id))
+        let timestamp = WorkSessionQueueHelper.compactRelativeTime(
+            from: sess.updatedAt.isEmpty ? sess.createdAt : sess.updatedAt
+        )
+        let displayPos = sess.queuePosition > 0 ? sess.queuePosition : ((queueIndex ?? 0) + 1)
+        let isBusy = (busySessionID == sess.id)
+        let showInlineQueueActions = sess.isQueued && selectedFilter == .active
+        let displayBackend = sess.isQueued ? (sess.nextQueuedTurn?.backend ?? sess.backend) : sess.backend
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                selection = .session(sess.id)
+                if collapseAfterSelect {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isSidebarVisible = false
+                    }
+                }
+            } label: {
+                HStack(alignment: .top, spacing: 9) {
+                    T3RepoMonogramBadge(
+                        name: sess.repoDisplayName,
+                        colorKey: sess.repoPath,
+                        size: 20
+                    )
+                    .padding(.top, 1)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(sess.title)
+                            .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
+                            .foregroundStyle(
+                                sess.settled ? T3QueuePalette.textSecondary : T3QueuePalette.textPrimary
+                            )
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        sidebarRowSubline(sess)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    VStack(alignment: .trailing, spacing: 7) {
+                        if sess.isQueued {
+                            Text("#\(displayPos)")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundStyle(T3QueuePalette.queuedAmber)
+                        } else if !timestamp.isEmpty {
+                            Text(timestamp)
+                                .font(.system(size: 11.5, weight: .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(T3QueuePalette.textSecondary)
+                        }
+
+                        if sess.isActivelyRunning || isBusy {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(T3QueuePalette.accentBlue)
+                                .frame(width: 15, height: 15)
+                        } else {
+                            T3AgentBackendGlyph(backend: displayBackend, size: 15)
+                        }
+                    }
+                    .padding(.top, 1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showInlineQueueActions, let queueIndex {
+                sidebarInlineQueueControls(sess: sess, index: queueIndex)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isSelected ? T3QueuePalette.elevatedSurface : Color.clear)
+        )
+        .padding(.horizontal, 8)
+        .contextMenu {
+            sidebarRowContextMenu(sess: sess)
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarRowSubline(_ sess: WorkSession) -> some View {
+        if sess.status == "failed", let err = sess.error, !err.isEmpty {
+            Text(err)
+                .font(.system(size: 11.5))
+                .foregroundStyle(T3QueuePalette.errorRed)
+                .lineLimit(1)
+        } else if sess.isActivelyRunning {
+            Text(sess.latestProgressLine)
+                .font(.system(size: 11.5))
+                .foregroundStyle(T3QueuePalette.accentBlue)
+                .lineLimit(1)
+        } else if sess.isQueued && sess.queuedFollowUpCount > 0 {
+            Text("+\(sess.queuedFollowUpCount) queued follow-up\(sess.queuedFollowUpCount == 1 ? "" : "s")")
+                .font(.system(size: 11))
+                .foregroundStyle(T3QueuePalette.queuedAmber.opacity(0.85))
+                .lineLimit(1)
+        } else if !sess.settled && sess.commitCount > 0 {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(T3QueuePalette.readyGreen)
+                    .frame(width: 5, height: 5)
+                Text("\(sess.commitCount) commit\(sess.commitCount == 1 ? "" : "s")")
+                    .font(.system(size: 11))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                    .lineLimit(1)
             }
         }
     }
 
-    private func filterPill(_ filter: WorkSessionFilter, count: Int) -> some View {
-        let isSelected = (selectedFilter == filter)
-        let accent: Color
-        switch filter {
-        case .all: accent = .cyan
-        case .active: accent = queuedAmberColor
-        case .ready: accent = .green
-        case .settled: accent = .secondary
+    private func sidebarInlineQueueControls(sess: WorkSession, index: Int) -> some View {
+        let canReorder = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && selectedRepoPathFilter == nil
+            && selectedBackendFilter == nil
+            && orderedQueuedSessions.count > 1
+
+        return HStack(spacing: 6) {
+            if canReorder {
+                Button {
+                    moveQueuedSession(allQueued: orderedQueuedSessions, index: index, delta: -1)
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .frame(width: 24, height: 22)
+                        .background(Color.white.opacity(0.07))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(index == 0 || busySessionID != nil)
+
+                Button {
+                    moveQueuedSession(allQueued: orderedQueuedSessions, index: index, delta: 1)
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .frame(width: 24, height: 22)
+                        .background(Color.white.opacity(0.07))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(index + 1 >= orderedQueuedSessions.count || busySessionID != nil)
+            }
+
+            Button {
+                promoteSessionNow(sess)
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 9))
+                    Text("Run")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(T3QueuePalette.accentBlue)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(T3QueuePalette.accentBlue.opacity(0.14))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(busySessionID != nil)
+
+            Button {
+                editingQueuedSession = sess
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                    .frame(width: 24, height: 22)
+                    .background(Color.white.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(busySessionID != nil)
+
+            Spacer()
+
+            Button {
+                cancelSession(sess)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(T3QueuePalette.errorRed.opacity(0.9))
+                    .frame(width: 24, height: 22)
+                    .background(T3QueuePalette.errorRed.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(busySessionID != nil)
         }
+        .padding(.leading, 39)
+        .padding(.trailing, 10)
+        .padding(.bottom, 8)
+    }
+
+    @ViewBuilder
+    private func sidebarRowContextMenu(sess: WorkSession) -> some View {
+        if sess.canOpenReview, let revID = sess.reviewId {
+            Button {
+                onOpenReviewById(revID)
+            } label: {
+                Label("Open in Reviews", systemImage: "doc.text.magnifyingglass")
+            }
+        }
+
+        if sess.isQueued {
+            Button {
+                promoteSessionNow(sess)
+            } label: {
+                Label("Run Now", systemImage: "play.fill")
+            }
+
+            Button {
+                editingQueuedSession = sess
+            } label: {
+                Label("Edit Queued Prompt...", systemImage: "pencil")
+            }
+
+            if let globalIndex = allOrderedQueuedSessions.firstIndex(where: { $0.id == sess.id }),
+               allOrderedQueuedSessions.count > 1 {
+                if globalIndex > 0 {
+                    Button {
+                        moveQueuedSession(allQueued: allOrderedQueuedSessions, index: globalIndex, delta: -1)
+                    } label: {
+                        Label("Move Up in Queue", systemImage: "arrow.up")
+                    }
+                }
+                if globalIndex + 1 < allOrderedQueuedSessions.count {
+                    Button {
+                        moveQueuedSession(allQueued: allOrderedQueuedSessions, index: globalIndex, delta: 1)
+                    } label: {
+                        Label("Move Down in Queue", systemImage: "arrow.down")
+                    }
+                }
+            }
+        }
+
+        if sess.isActiveOrQueued {
+            Button(role: .destructive) {
+                cancelSession(sess)
+            } label: {
+                Label("Cancel", systemImage: "xmark.circle")
+            }
+        } else {
+            Button {
+                toggleSettled(sess)
+            } label: {
+                Label(
+                    sess.settled ? "Reopen" : "Settle",
+                    systemImage: sess.settled ? "arrow.uturn.left" : "checkmark.circle"
+                )
+            }
+
+            Button(role: .destructive) {
+                pendingDeleteSession = sess
+            } label: {
+                Label("Delete...", systemImage: "trash")
+            }
+        }
+    }
+
+    private var sidebarEmptyState: some View {
+        let hasFilters = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || selectedRepoPathFilter != nil
+            || selectedBackendFilter != nil
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(hasFilters ? "No matching threads" : emptyFilterTitle)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(T3QueuePalette.textSecondary)
+
+            if hasFilters {
+                Button("Clear filters") {
+                    searchText = ""
+                    selectedRepoPathFilter = nil
+                    selectedBackendFilter = nil
+                }
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(T3QueuePalette.accentBlue)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 18)
+    }
+
+    private var emptyFilterTitle: String {
+        switch selectedFilter {
+        case .all: return "No threads yet. Compose one on the right."
+        case .active: return "Queue is idle."
+        case .ready: return "No branches ready for review."
+        case .settled: return "No settled threads."
+        }
+    }
+
+    // MARK: - Sidebar Bottom Floating Capsule & Working Drawer
+
+    private var sidebarBottomDock: some View {
+        VStack(spacing: 6) {
+            if isWorkingDrawerExpanded {
+                workingQuickTray
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            floatingFilterCapsule
+            workingFooterRow
+        }
+        .padding(.top, 14)
+        .background(
+            LinearGradient(
+                colors: [
+                    T3QueuePalette.sidebarBackground.opacity(0.0),
+                    T3QueuePalette.sidebarBackground.opacity(0.92),
+                    T3QueuePalette.sidebarBackground,
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
+        )
+        .animation(.easeInOut(duration: 0.16), value: isWorkingDrawerExpanded)
+    }
+
+    private var floatingFilterCapsule: some View {
+        HStack(spacing: 4) {
+            capsuleFilterButton(
+                filter: .all,
+                systemImage: "bubble.left.fill",
+                badgeCount: 0,
+                badgeColor: T3QueuePalette.accentBlue
+            )
+            capsuleFilterButton(
+                filter: .active,
+                systemImage: "list.number",
+                badgeCount: totalWorkingCount,
+                badgeColor: queuePaused ? T3QueuePalette.queuedAmber : T3QueuePalette.accentBlue
+            )
+            capsuleFilterButton(
+                filter: .ready,
+                systemImage: "arrow.triangle.branch",
+                badgeCount: totalReadyCount,
+                badgeColor: T3QueuePalette.readyGreen
+            )
+            capsuleFilterButton(
+                filter: .settled,
+                systemImage: "archivebox",
+                badgeCount: 0,
+                badgeColor: T3QueuePalette.textSecondary
+            )
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .background(T3QueuePalette.secondarySurface.opacity(0.96))
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(T3QueuePalette.border, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.55), radius: 12, x: 0, y: 4)
+        .padding(.horizontal, 10)
+    }
+
+    private func capsuleFilterButton(
+        filter: WorkSessionFilter,
+        systemImage: String,
+        badgeCount: Int,
+        badgeColor: Color
+    ) -> some View {
+        let isSelected = (selectedFilter == filter)
         return Button {
             withAnimation(.easeInOut(duration: 0.14)) {
                 selectedFilter = filter
             }
         } label: {
-            HStack(spacing: 6) {
-                Text(filter.title)
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                Text("\(count)")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(isSelected ? accent.opacity(0.28) : Color.white.opacity(0.08))
-                    .foregroundStyle(isSelected ? accent : Color.secondary)
-                    .clipShape(Capsule())
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? T3QueuePalette.accentBlue : T3QueuePalette.textPrimary.opacity(0.85))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 38)
+                    .background(
+                        Capsule()
+                            .fill(isSelected ? Color.white.opacity(0.09) : Color.clear)
+                    )
+
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .foregroundStyle(Color.black.opacity(0.9))
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(badgeColor)
+                        .clipShape(Capsule())
+                        .offset(x: -4, y: 2)
+                }
             }
-            .padding(.horizontal, 11)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(filter.title)
+    }
+
+    private var workingFooterRow: some View {
+        Button {
+            isWorkingDrawerExpanded.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                if totalRunningCount > 0 {
+                    Circle()
+                        .fill(T3QueuePalette.accentBlue)
+                        .frame(width: 6, height: 6)
+                } else if queuePaused {
+                    Circle()
+                        .fill(T3QueuePalette.queuedAmber)
+                        .frame(width: 6, height: 6)
+                }
+
+                Text(queuePaused ? "Paused" : "Working")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(queuePaused ? T3QueuePalette.queuedAmber : T3QueuePalette.textSecondary)
+
+                Spacer()
+
+                Text("\(totalWorkingCount)")
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+
+                Image(systemName: isWorkingDrawerExpanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(T3QueuePalette.textTertiary)
+            }
+            .padding(.horizontal, 16)
             .padding(.vertical, 6)
-            .background(isSelected ? accent.opacity(0.16) : cardSurface)
-            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(isSelected ? accent.opacity(0.55) : neutralBorder, lineWidth: 1)
-            )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    private var pausedBanner: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "pause.circle.fill")
-                .foregroundStyle(queuedAmberColor)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Queue Auto-Drain Paused")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(queuedAmberColor)
-                Text("New queued items stay in Up Next until you resume or tap Run Now on an item.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button {
-                toggleQueuePause()
-            } label: {
-                Text("Resume")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Color.black.opacity(0.88))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(queuedAmberColor)
-            .controlSize(.small)
-            .disabled(isTogglingPause)
-        }
-        .padding(12)
-        .background(queuedAmberColor.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(queuedAmberColor.opacity(0.38), lineWidth: 1)
-        )
-    }
-
-    private func errorBanner(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-            Text(message)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.orange)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private var emptyStateCard: some View {
-        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isSearching = !trimmedQuery.isEmpty
-        let title: String
-        let subtitle: String
-        if isSearching {
-            title = "No matching sessions"
-            subtitle = "No sessions matched \"\(trimmedQuery)\" in \(selectedFilter.title)."
-        } else {
-            switch selectedFilter {
-            case .all:
-                title = "No features in your Work Queue yet"
-                subtitle = "Tap + New above to dictate or type a feature for any repo. Revue will create a clean git worktree + branch, run your agent, and send the branch straight to Reviews."
-            case .active:
-                title = "No active or queued items"
-                subtitle = "Queue new features to run automatically in FIFO order, or launch them in parallel worktrees."
-            case .ready:
-                title = "Nothing waiting for review"
-                subtitle = "Finished feature sessions will appear here with a one-tap Review button."
-            case .settled:
-                title = "No settled sessions"
-                subtitle = "Use Settle on finished sessions to archive them cleanly out of your active list."
-            }
-        }
-
-        return VStack(alignment: .leading, spacing: 10) {
-            Text(title)
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(.primary)
-            Text(subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if isSearching {
+    private var workingQuickTray: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("\(totalRunningCount) running · \(totalQueuedCount) queued")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                Spacer()
                 Button {
-                    searchText = ""
+                    Task { await refreshAll() }
                 } label: {
-                    Label("Clear Search", systemImage: "xmark.circle")
-                        .font(.system(.subheadline, design: .rounded).weight(.bold))
-                }
-                .buttonStyle(.bordered)
-                .tint(.cyan)
-                .controlSize(.small)
-            } else if selectedFilter != .settled {
-                Button {
-                    showNewSessionSheet = true
-                } label: {
-                    Label("Queue New Feature", systemImage: "plus")
-                        .font(.system(.subheadline, design: .rounded).weight(.bold))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.cyan)
-                .controlSize(.small)
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(neutralBorder, lineWidth: 1)
-        )
-    }
-
-    // MARK: - Sections
-
-    private var runningSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionHeader(
-                title: "Running Now",
-                icon: "bolt.fill",
-                tint: .cyan,
-                count: runningSessions.count,
-                subtitle: "Detached workers"
-            )
-            VStack(spacing: 12) {
-                ForEach(runningSessions) { sess in
-                    runningSessionCard(sess)
-                }
-            }
-        }
-    }
-
-    private var queuedSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionHeader(
-                title: "Up Next — Queue",
-                icon: "list.number",
-                tint: queuedAmberColor,
-                count: orderedQueuedSessions.count,
-                subtitle: queuePaused ? "Paused" : "Runs in order"
-            )
-            VStack(spacing: 12) {
-                ForEach(Array(orderedQueuedSessions.enumerated()), id: \.element.id) { idx, sess in
-                    queuedSessionCard(sess, index: idx, allQueued: orderedQueuedSessions)
-                }
-            }
-        }
-    }
-
-    private var readySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionHeader(
-                title: "Ready to Review",
-                icon: "checkmark.seal.fill",
-                tint: .green,
-                count: readySessions.count
-            )
-            VStack(spacing: 12) {
-                ForEach(readySessions) { sess in
-                    completedSessionCard(sess)
-                }
-            }
-        }
-    }
-
-    private var settledSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionHeader(
-                title: "Settled",
-                icon: "archivebox",
-                tint: .secondary,
-                count: settledSessions.count
-            )
-            VStack(spacing: 12) {
-                ForEach(settledSessions) { sess in
-                    completedSessionCard(sess)
-                }
-            }
-        }
-    }
-
-    // MARK: - Cards
-
-    private func runningSessionCard(_ sess: WorkSession) -> some View {
-        let isBusy = (busySessionID == sess.id)
-        let followUps = sess.queuedFollowUpCount
-
-        return styledCard(accent: .cyan, emphasized: true) {
-            VStack(alignment: .leading, spacing: 9) {
-                Button {
-                    selectedSessionForDetail = sess
-                } label: {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            statusPill("RUNNING", color: .cyan)
-                            repoPill(sess.repoDisplayName)
-                            backendPill(sess.backend)
-                            if followUps > 0 {
-                                statusPill("+\(followUps) QUEUED", color: queuedAmberColor)
-                            }
-                            Spacer(minLength: 4)
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-
-                        Text(sess.title)
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-
-                        branchRow(sess)
-
-                        Text("› \(sess.latestProgressLine)")
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(.cyan)
-                            .lineLimit(2)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 7)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(wellSurface)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(T3QueuePalette.textSecondary)
                 }
                 .buttonStyle(.plain)
-
-                HStack(spacing: 8) {
-                    Button {
-                        selectedSessionForDetail = sess
-                    } label: {
-                        Label("Open Thread", systemImage: "bubble.left.and.bubble.right")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.cyan)
-                    .controlSize(.small)
-
-                    if sess.canOpenReview, let revID = sess.reviewId {
-                        Button {
-                            onOpenReviewById(revID)
-                        } label: {
-                            Label("Review", systemImage: "doc.text.magnifyingglass")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-
-                    Spacer()
-
-                    Button(role: .destructive) {
-                        cancelSession(sess)
-                    } label: {
-                        Label(isBusy ? "Stopping..." : "Cancel", systemImage: "xmark.circle")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(busySessionID != nil)
-                }
-            }
-        }
-    }
-
-    private func queuedSessionCard(_ sess: WorkSession, index: Int, allQueued: [WorkSession]) -> some View {
-        let displayPos = sess.queuePosition > 0 ? sess.queuePosition : (index + 1)
-        let isNext = (displayPos == 1)
-        let isEditing = (editingSessionID == sess.id)
-        let isBusy = (busySessionID == sess.id)
-        let isSearching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let posLabel = isNext ? "#1 NEXT" : "#\(displayPos)"
-        let followUps = sess.queuedFollowUpCount
-        let previewPrompt = sess.queuedDisplayPrompt
-
-        return styledCard(accent: queuedAmberColor, emphasized: isNext) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(spacing: 6) {
-                    Text(posLabel)
-                        .font(.system(size: 10.5, weight: .heavy, design: .monospaced))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(isNext ? queuedAmberColor : queuedAmberColor.opacity(0.22))
-                        .foregroundStyle(isNext ? Color.black.opacity(0.88) : queuedAmberColor)
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-
-                    repoPill(sess.repoDisplayName)
-                    backendPill(sess.nextQueuedTurn?.backend ?? sess.backend)
-
-                    if followUps > 0 {
-                        statusPill("+\(followUps) TURNS", color: .indigo)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if isBusy {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-                }
-
-                if isEditing {
-                    queuedSessionInlineEditor(sess)
-                } else {
-                    Button {
-                        selectedSessionForDetail = sess
-                    } label: {
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text(sess.title)
-                                .font(.subheadline.weight(.bold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-
-                            branchRow(sess)
-
-                            if previewPrompt != sess.title {
-                                Text(previewPrompt)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(3)
-                                    .multilineTextAlignment(.leading)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    Divider().opacity(0.42)
-
-                    HStack(spacing: 7) {
-                        if !isSearching && allQueued.count > 1 {
-                            Button {
-                                moveQueuedSession(allQueued: allQueued, index: index, delta: -1)
-                            } label: {
-                                Image(systemName: "arrow.up")
-                                    .font(.caption.weight(.bold))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(index == 0 || busySessionID != nil)
-                            .accessibilityLabel("Move Up")
-
-                            Button {
-                                moveQueuedSession(allQueued: allQueued, index: index, delta: 1)
-                            } label: {
-                                Image(systemName: "arrow.down")
-                                    .font(.caption.weight(.bold))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(index + 1 >= allQueued.count || busySessionID != nil)
-                            .accessibilityLabel("Move Down")
-                        }
-
-                        Button {
-                            promoteSessionNow(sess)
-                        } label: {
-                            Label("Run Now", systemImage: "play.fill")
-                                .font(.caption.weight(.bold))
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.cyan)
-                        .controlSize(.small)
-                        .disabled(busySessionID != nil)
-
-                        Button {
-                            beginEditingQueuedSession(sess)
-                        } label: {
-                            Label("Edit", systemImage: "pencil")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(busySessionID != nil)
-
-                        Spacer()
-
-                        Button(role: .destructive) {
-                            cancelSession(sess)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption.weight(.bold))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(busySessionID != nil)
-                        .accessibilityLabel("Cancel Queued Session")
-                    }
-                }
-            }
-        }
-    }
-
-    private func queuedSessionInlineEditor(_ sess: WorkSession) -> some View {
-        let trimmedPrompt = editDraftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        return VStack(alignment: .leading, spacing: 8) {
-            TextField("Title (optional)", text: $editDraftTitle)
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(wellSurface)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(neutralBorder, lineWidth: 1)
-                )
-
-            TextField("Prompt...", text: $editDraftPrompt, axis: .vertical)
-                .lineLimit(2...6)
-                .textFieldStyle(.plain)
-                .font(.subheadline)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
-                .background(wellSurface)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(queuedAmberColor.opacity(0.6), lineWidth: 1)
-                )
-
-            if sess.isWorktree && !sess.hasStartedWorkspace {
-                TextField("Branch (blank = auto)", text: $editDraftBranch)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(.caption, design: .monospaced))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(wellSurface)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .stroke(neutralBorder, lineWidth: 1)
-                    )
+                .accessibilityIdentifier("revue.workQueue.refreshButton")
             }
 
             HStack(spacing: 8) {
-                Menu {
-                    ForEach(backendChoices) { backend in
-                        Button {
-                            editDraftBackend = backend.id
-                        } label: {
-                            let label = backend.available ? backend.name : "\(backend.name) (missing)"
-                            if backend.id == editDraftBackend {
-                                Label(label, systemImage: "checkmark")
-                            } else {
-                                Text(label)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(editDraftBackend)
-                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(wellSurface)
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(neutralBorder, lineWidth: 1))
-                }
-
-                Spacer()
-
-                Button("Cancel") {
-                    editingSessionID = nil
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button("Save") {
-                    saveEditedQueuedSession(sess)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.cyan)
-                .controlSize(.small)
-                .disabled(trimmedPrompt.isEmpty || busySessionID != nil)
-            }
-        }
-    }
-
-    private func completedSessionCard(_ sess: WorkSession) -> some View {
-        let accent: Color
-        let badgeLabel: String
-        if sess.settled {
-            accent = .secondary
-            badgeLabel = "SETTLED"
-        } else if sess.status == "completed" {
-            accent = .green
-            badgeLabel = sess.commitCount > 0 ? "READY" : "COMPLETED"
-        } else if sess.status == "failed" {
-            accent = .red
-            badgeLabel = "FAILED"
-        } else {
-            accent = .secondary
-            badgeLabel = sess.status.uppercased()
-        }
-
-        return styledCard(accent: accent, emphasized: sess.status == "failed" && !sess.settled) {
-            VStack(alignment: .leading, spacing: 9) {
                 Button {
-                    selectedSessionForDetail = sess
+                    toggleQueuePause()
                 } label: {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            statusPill(badgeLabel, color: accent)
-                            repoPill(sess.repoDisplayName)
-                            backendPill(sess.backend)
-                            Spacer(minLength: 4)
-                            if sess.commitCount > 0 {
-                                Text("\(sess.commitCount) commit\(sess.commitCount == 1 ? "" : "s")")
-                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(.green)
-                            }
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-
-                        Text(sess.title)
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-
-                        branchRow(sess)
-
-                        if let err = sess.error, !err.isEmpty, sess.status == "failed" {
-                            Text(err)
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.red)
-                                .lineLimit(2)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.red.opacity(0.12))
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        } else if let summary = sess.latestSummaryText, !summary.isEmpty {
-                            inlineMarkdownPreview(AgentQueueHelper.compactPreviewText(summary))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(wellSurface)
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        }
+                    HStack(spacing: 5) {
+                        Image(systemName: queuePaused ? "play.fill" : "pause.fill")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text(queuePaused ? "Resume" : "Pause Queue")
+                            .font(.system(size: 12, weight: .semibold))
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+                    .foregroundStyle(queuePaused ? T3QueuePalette.queuedAmber : T3QueuePalette.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        queuePaused
+                            ? T3QueuePalette.queuedAmber.opacity(0.16)
+                            : Color.white.opacity(0.08)
+                    )
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isTogglingPause)
+                .accessibilityIdentifier("revue.workQueue.pauseButton")
+
+                Button {
+                    selectedFilter = .active
+                    isWorkingDrawerExpanded = false
+                } label: {
+                    Text("Show Queue")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(T3QueuePalette.accentBlue)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(T3QueuePalette.accentBlue.opacity(0.14))
+                        .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
 
-                HStack(spacing: 8) {
-                    if sess.canOpenReview, let revID = sess.reviewId {
-                        Button {
-                            onOpenReviewById(revID)
-                        } label: {
-                            Label(
-                                sess.commitCount > 0 ? "Review (\(sess.commitCount))" : "Review",
-                                systemImage: "doc.text.magnifyingglass"
-                            )
-                            .font(.caption.weight(.bold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.cyan)
-                        .controlSize(.small)
-                    }
-
-                    Button {
-                        selectedSessionForDetail = sess
-                    } label: {
-                        Label("Thread", systemImage: "bubble.left.and.bubble.right")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button {
-                        toggleSettled(sess)
-                    } label: {
-                        Label(
-                            sess.settled ? "Reopen" : "Settle",
-                            systemImage: sess.settled ? "arrow.uturn.left" : "checkmark"
-                        )
-                        .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(busySessionID != nil)
-
-                    Spacer()
-
-                    Button(role: .destructive) {
-                        pendingDeleteSession = sess
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(busySessionID != nil)
-                }
+                Spacer()
             }
+        }
+        .padding(12)
+        .background(T3QueuePalette.elevatedSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(T3QueuePalette.border, lineWidth: 1)
+        )
+        .padding(.horizontal, 10)
+    }
+
+    // MARK: - Right Main Pane
+
+    @ViewBuilder
+    private var rightPane: some View {
+        if let activeSession = selectedSession {
+            detailPane(for: activeSession)
+        } else {
+            newThreadPane
         }
     }
 
-    // MARK: - Card Primitives
-
-    private func sectionHeader(
-        title: String,
-        icon: String,
-        tint: Color,
-        count: Int,
-        subtitle: String? = nil
-    ) -> some View {
-        HStack(spacing: 7) {
-            Image(systemName: icon)
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(tint)
-            Text(title)
-                .font(.system(.subheadline, design: .rounded).weight(.bold))
-                .foregroundStyle(.primary)
-            Text("\(count)")
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(tint.opacity(0.20))
-                .foregroundStyle(tint)
-                .clipShape(Capsule())
-            Spacer()
-            if let subtitle, !subtitle.isEmpty {
-                Text(subtitle)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.horizontal, 2)
-    }
-
-    private func styledCard<Content: View>(
-        accent: Color,
-        emphasized: Bool,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        content()
-            .padding(.leading, 15)
-            .padding(.trailing, 12)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                ZStack {
-                    cardSurface
-                    if emphasized {
-                        accent.opacity(0.06)
-                    }
+    private var newThreadPane: some View {
+        T3NewThreadPane(
+            api: api,
+            serverURL: serverURL,
+            repos: repos,
+            isLoadingRepos: isLoadingRepos,
+            availableBackends: availableBackends,
+            queuePaused: queuePaused,
+            activeCount: totalRunningCount,
+            queuedCount: totalQueuedCount,
+            isSidebarVisible: isSidebarVisible,
+            selectedRepo: $draftSelectedRepo,
+            workspaceMode: $draftWorkspaceMode,
+            availableRefs: $draftAvailableRefs,
+            selectedBaseRef: $draftSelectedBaseRef,
+            isLoadingRefs: $isLoadingDraftRefs,
+            branchName: $draftBranchName,
+            titleText: $draftTitleText,
+            promptText: $draftPromptText,
+            selectedBackend: $draftBackend,
+            startMode: $draftStartMode,
+            isSubmitting: isSubmittingDraft,
+            submitError: draftSubmitError,
+            onToggleSidebar: {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isSidebarVisible.toggle()
                 }
+            },
+            onOpenRepoPicker: {
+                showRepoPickerSheet = true
+            },
+            onOpenBranchOptions: {
+                showBranchOptionsSheet = true
+            },
+            onRefreshRepos: {
+                Task { await refreshAll() }
+            },
+            onSubmit: {
+                submitNewThread()
+            }
+        )
+    }
+
+    private func detailPane(for sess: WorkSession) -> some View {
+        let queueIdx = allOrderedQueuedSessions.firstIndex(where: { $0.id == sess.id })
+        let canUp = (queueIdx ?? 0) > 0
+        let canDown: Bool = {
+            guard let queueIdx else { return false }
+            return queueIdx + 1 < allOrderedQueuedSessions.count
+        }()
+
+        let moveUpHandler: (@MainActor () -> Void)?
+        if let queueIdx, canUp {
+            let snapshot = allOrderedQueuedSessions
+            moveUpHandler = {
+                moveQueuedSession(allQueued: snapshot, index: queueIdx, delta: -1)
+            }
+        } else {
+            moveUpHandler = nil
+        }
+
+        let moveDownHandler: (@MainActor () -> Void)?
+        if let queueIdx, canDown {
+            let snapshot = allOrderedQueuedSessions
+            moveDownHandler = {
+                moveQueuedSession(allQueued: snapshot, index: queueIdx, delta: 1)
+            }
+        } else {
+            moveDownHandler = nil
+        }
+
+        return WorkSessionDetailView(
+            initialSession: sess,
+            syncedSession: sess,
+            api: api,
+            availableBackends: availableBackends,
+            embeddedInSplitView: true,
+            isSidebarVisible: isSidebarVisible,
+            isQueueActionBusy: busySessionID != nil,
+            canMoveQueueUp: canUp,
+            canMoveQueueDown: canDown,
+            onToggleSidebar: {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isSidebarVisible.toggle()
+                }
+            },
+            onMoveQueueUp: moveUpHandler,
+            onMoveQueueDown: moveDownHandler,
+            onEditQueuedSession: { target in
+                editingQueuedSession = target
+            },
+            onSessionChanged: { updated in
+                upsertSession(updated)
+            },
+            onSessionDeleted: { deletedID in
+                sessionsVersion += 1
+                sessions.removeAll(where: { $0.id == deletedID })
+                if selection == .session(deletedID) {
+                    selection = .newThread
+                }
+                updateBadgeCount()
+            },
+            onOpenReview: { reviewID in
+                onOpenReviewById(reviewID)
+            }
+        )
+        .id(sess.id)
+    }
+
+    // MARK: - Sheets & Dialogs
+
+    private var repoPickerSheetContent: some View {
+        T3RepoPickerSheet(
+            repos: repos,
+            isLoading: isLoadingRepos,
+            selectedRepoPath: draftSelectedRepo?.path,
+            onSelect: { repo in
+                draftSelectedRepo = repo
+                UserDefaults.standard.set(repo.path, forKey: Self.lastRepoPathKey)
+                draftSelectedBaseRef = repo.defaultBaseRef
+                Task { await loadDraftRefs(for: repo) }
+            },
+            onRefresh: {
+                Task { await loadReposOnly() }
+            }
+        )
+    }
+
+    private var branchOptionsSheetContent: some View {
+        T3BranchOptionsSheet(
+            repo: draftSelectedRepo,
+            availableRefs: draftAvailableRefs,
+            isLoadingRefs: isLoadingDraftRefs,
+            promptSeed: draftPromptText,
+            workspaceMode: $draftWorkspaceMode,
+            selectedBaseRef: $draftSelectedBaseRef,
+            branchName: $draftBranchName,
+            titleText: $draftTitleText
+        )
+    }
+
+    private func queuedEditSheetContent(_ sess: WorkSession) -> some View {
+        T3QueuedSessionEditSheet(
+            session: sess,
+            availableBackends: availableBackends
+        ) { title, prompt, branch, backend in
+            await saveEditedQueuedSession(
+                sess,
+                title: title,
+                prompt: prompt,
+                branch: branch,
+                backend: backend
             )
-            .overlay(alignment: .leading) {
-                Rectangle()
-                    .fill(accent.opacity(emphasized ? 0.95 : 0.72))
-                    .frame(width: 4)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(emphasized ? accent.opacity(0.48) : neutralBorder, lineWidth: emphasized ? 1.25 : 1)
-            )
-    }
-
-    private func statusPill(_ title: String, color: Color) -> some View {
-        Text(title)
-            .font(.system(size: 10, weight: .heavy, design: .monospaced))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.20))
-            .foregroundStyle(color)
-            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-    }
-
-    private func repoPill(_ displayName: String) -> some View {
-        Text(displayName)
-            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Color.cyan.opacity(0.15))
-            .foregroundStyle(.cyan)
-            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-            .lineLimit(1)
-    }
-
-    private func backendPill(_ backend: String) -> some View {
-        Text(backend)
-            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-            .padding(.horizontal, 5.5)
-            .padding(.vertical, 2)
-            .background(Color.white.opacity(0.08))
-            .foregroundStyle(.secondary)
-            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-    }
-
-    private func branchRow(_ sess: WorkSession) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: sess.isWorktree ? "arrow.triangle.branch" : "terminal")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.secondary)
-            Text(sess.branchDisplayLabel)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            if !sess.baseRef.isEmpty {
-                Text("← \(sess.baseRef)")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-            }
-            Spacer()
-            if let stat = sess.diffStat, !stat.isEmpty {
-                Text(stat)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
         }
     }
 
     @ViewBuilder
-    private func inlineMarkdownPreview(_ text: String) -> some View {
-        if let attr = try? AttributedString(
-            markdown: text,
-            options: AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace
-            )
-        ) {
-            Text(attr)
-        } else {
-            Text(text)
+    private var deleteConfirmationButtons: some View {
+        if let target = pendingDeleteSession {
+            if target.isWorktree && (target.worktreePath?.isEmpty == false) {
+                Button("Delete Session & Remove Worktree", role: .destructive) {
+                    deleteSession(target, removeWorktree: true)
+                }
+            }
+            Button("Delete Session (Keep Git Branch)", role: .destructive) {
+                deleteSession(target, removeWorktree: false)
+            }
+        }
+        Button("Cancel", role: .cancel) {
+            pendingDeleteSession = nil
         }
     }
 
@@ -1153,6 +1410,7 @@ struct WorkQueueTabView: View {
     }
 
     private func upsertSession(_ updated: WorkSession) {
+        sessionsVersion += 1
         if let idx = sessions.firstIndex(where: { $0.id == updated.id }) {
             sessions[idx] = updated
         } else {
@@ -1164,9 +1422,14 @@ struct WorkQueueTabView: View {
     private func refreshAll(silent: Bool = false) async {
         if !silent {
             isLoading = true
+            isLoadingRepos = true
         }
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            isLoadingRepos = false
+        }
 
+        let startVersion = sessionsVersion
         let client = api
         async let fetchedSessions = client.listWorkSessions()
         async let fetchedRepos = try? client.listRepos()
@@ -1177,23 +1440,32 @@ struct WorkQueueTabView: View {
             let repoList = await fetchedRepos
             let backendRes = await fetchedBackends
 
-            queuePaused = sessRes.queuePaused
-            sessions = sessRes.sessions
             if let repoList {
                 repos = repoList
+                await syncDraftSelectedRepoIfNeeded(from: repoList)
             }
+
             if let backendRes {
                 availableBackends = backendRes.backends
                 defaultBackend = backendRes.defaultBackend
+                if !hasInitializedDraftBackend {
+                    draftBackend = preferredInitialBackend
+                    hasInitializedDraftBackend = true
+                }
             }
-            if let editID = editingSessionID,
-               !sessions.contains(where: { $0.id == editID && $0.isQueued }) {
-                editingSessionID = nil
+
+            // Do not overwrite newer local mutations (e.g. a just-created session) with an older snapshot.
+            if sessionsVersion == startVersion {
+                queuePaused = sessRes.queuePaused
+                sessions = sessRes.sessions
+                if case let .session(sid) = selection,
+                   !sessions.contains(where: { $0.id == sid }) {
+                    selection = .newThread
+                }
+                updateBadgeCount()
             }
-            updateBadgeCount()
-            if !silent {
-                errorMessage = nil
-            }
+
+            errorMessage = nil
         } catch {
             if !silent {
                 errorMessage = "Offline or unreachable: \(error.localizedDescription)"
@@ -1201,22 +1473,126 @@ struct WorkQueueTabView: View {
         }
     }
 
+    private func loadReposOnly() async {
+        isLoadingRepos = true
+        defer { isLoadingRepos = false }
+        do {
+            let fetched = try await api.listRepos()
+            repos = fetched
+            await syncDraftSelectedRepoIfNeeded(from: fetched)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func syncDraftSelectedRepoIfNeeded(from fetchedRepos: [RepoInfo]) async {
+        guard !fetchedRepos.isEmpty else { return }
+        if let current = draftSelectedRepo,
+           let refreshed = fetchedRepos.first(where: { $0.path == current.path }) {
+            draftSelectedRepo = refreshed
+            if draftAvailableRefs.isEmpty {
+                await loadDraftRefs(for: refreshed)
+            }
+            return
+        }
+        let lastPath = UserDefaults.standard.string(forKey: Self.lastRepoPathKey)
+        let preferred = fetchedRepos.first(where: { $0.path == lastPath }) ?? fetchedRepos.first
+        draftSelectedRepo = preferred
+        if let preferred {
+            draftSelectedBaseRef = preferred.defaultBaseRef
+            await loadDraftRefs(for: preferred)
+        }
+    }
+
+    private func loadDraftRefs(for repo: RepoInfo) async {
+        let requestedPath = repo.path
+        isLoadingDraftRefs = true
+        defer {
+            if draftSelectedRepo?.path == requestedPath {
+                isLoadingDraftRefs = false
+            }
+        }
+        do {
+            let res = try await api.listRepoRefs(repoPath: requestedPath)
+            guard draftSelectedRepo?.path == requestedPath else { return }
+            draftAvailableRefs = res.refs
+            if draftSelectedBaseRef.isEmpty || !res.refs.contains(draftSelectedBaseRef) {
+                draftSelectedBaseRef = res.defaultBaseRef
+            }
+        } catch {
+            guard draftSelectedRepo?.path == requestedPath else { return }
+            draftAvailableRefs = [repo.defaultBaseRef]
+            if draftSelectedBaseRef.isEmpty {
+                draftSelectedBaseRef = repo.defaultBaseRef
+            }
+        }
+    }
+
     private func refreshSessions(silent: Bool = true) async {
+        let startVersion = sessionsVersion
         do {
             let res = try await api.listWorkSessions()
+            guard sessionsVersion == startVersion else { return }
             queuePaused = res.queuePaused
             sessions = res.sessions
-            if let editID = editingSessionID,
-               !sessions.contains(where: { $0.id == editID && $0.isQueued }) {
-                editingSessionID = nil
+            if case let .session(sid) = selection,
+               !sessions.contains(where: { $0.id == sid }) {
+                selection = .newThread
             }
             updateBadgeCount()
-            if !silent {
-                errorMessage = nil
-            }
+            errorMessage = nil
         } catch {
             if !silent {
                 errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func submitNewThread() {
+        guard let repo = draftSelectedRepo, !trimmedDraftPrompt.isEmpty, !isSubmittingDraft else {
+            return
+        }
+        isSubmittingDraft = true
+        draftSubmitError = nil
+
+        let client = api
+        let repoPath = repo.path
+        let cleanTitle = draftTitleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleArg = cleanTitle.isEmpty ? nil : cleanTitle
+        let promptArg = trimmedDraftPrompt
+        let baseArg = draftSelectedBaseRef.isEmpty ? nil : draftSelectedBaseRef
+        let cleanBranch = draftBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let branchArg = (draftWorkspaceMode == "worktree" && !cleanBranch.isEmpty) ? cleanBranch : nil
+        let modeArg = draftWorkspaceMode
+        let backendArg = draftBackend
+        let startModeArg = draftStartMode
+
+        UserDefaults.standard.set(repoPath, forKey: Self.lastRepoPathKey)
+
+        Task {
+            defer { isSubmittingDraft = false }
+            do {
+                let created = try await RevueBackgroundTask.run(name: "RevueCreateWorkSession") {
+                    try await client.createWorkSession(
+                        repoPath: repoPath,
+                        title: titleArg,
+                        prompt: promptArg,
+                        baseRef: baseArg,
+                        branch: branchArg,
+                        workspaceMode: modeArg,
+                        backend: backendArg,
+                        startMode: startModeArg
+                    )
+                }
+                draftPromptText = ""
+                draftTitleText = ""
+                draftBranchName = ""
+                draftSubmitError = nil
+                upsertSession(created)
+                selection = .session(created.id)
+                Task { await refreshSessions(silent: true) }
+            } catch {
+                draftSubmitError = error.localizedDescription
             }
         }
     }
@@ -1229,6 +1605,7 @@ struct WorkQueueTabView: View {
             defer { isTogglingPause = false }
             do {
                 let res = try await api.setWorkQueuePaused(nextPaused)
+                sessionsVersion += 1
                 queuePaused = res.queuePaused
                 sessions = res.sessions
                 updateBadgeCount()
@@ -1238,40 +1615,28 @@ struct WorkQueueTabView: View {
         }
     }
 
-    private func beginEditingQueuedSession(_ sess: WorkSession) {
-        editingSessionID = sess.id
-        editDraftTitle = sess.title
-        editDraftPrompt = sess.queuedDisplayPrompt
-        editDraftBranch = sess.branch ?? ""
-        let targetBackend = sess.nextQueuedTurn?.backend ?? sess.backend
-        editDraftBackend = targetBackend.isEmpty ? preferredInitialBackend : targetBackend
-        errorMessage = nil
-    }
-
-    private func saveEditedQueuedSession(_ sess: WorkSession) {
-        let prompt = editDraftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
-        let title = editDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let branch = editDraftBranch.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canEditBranch = sess.isWorktree && !sess.hasStartedWorkspace
-        let backend = editDraftBackend
+    private func saveEditedQueuedSession(
+        _ sess: WorkSession,
+        title: String,
+        prompt: String,
+        branch: String?,
+        backend: String
+    ) async -> String? {
         busySessionID = sess.id
         errorMessage = nil
-        Task {
-            defer { busySessionID = nil }
-            do {
-                let updated = try await api.updateQueuedWorkSession(
-                    sessionId: sess.id,
-                    title: title,
-                    prompt: prompt,
-                    branch: canEditBranch ? branch : nil,
-                    backend: backend
-                )
-                editingSessionID = nil
-                upsertSession(updated)
-            } catch {
-                errorMessage = error.localizedDescription
-            }
+        defer { busySessionID = nil }
+        do {
+            let updated = try await api.updateQueuedWorkSession(
+                sessionId: sess.id,
+                title: title,
+                prompt: prompt,
+                branch: branch,
+                backend: backend
+            )
+            upsertSession(updated)
+            return nil
+        } catch {
+            return error.localizedDescription
         }
     }
 
@@ -1291,6 +1656,7 @@ struct WorkQueueTabView: View {
             defer { busySessionID = nil }
             do {
                 let res = try await api.reorderWorkSessions(sessionId: moving.id, beforeSessionId: beforeID)
+                sessionsVersion += 1
                 queuePaused = res.queuePaused
                 sessions = res.sessions
                 updateBadgeCount()
@@ -1352,7 +1718,11 @@ struct WorkQueueTabView: View {
             defer { busySessionID = nil }
             do {
                 try await api.deleteWorkSession(sessionId: sess.id, removeWorktree: removeWorktree)
+                sessionsVersion += 1
                 sessions.removeAll(where: { $0.id == sess.id })
+                if selection == .session(sess.id) {
+                    selection = .newThread
+                }
                 updateBadgeCount()
             } catch {
                 errorMessage = error.localizedDescription

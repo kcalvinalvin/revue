@@ -3995,6 +3995,67 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(reorderedSess.nonQueuedTurns.map(\.id), ["t1", "t3", "t2"])
         XCTAssertEqual(reorderedSess.nextQueuedTurn?.id, "t4")
         XCTAssertEqual(reorderedSess.queuedDisplayPrompt, "Waiting follow-up")
+
+        // Repo/backend scoped filtering & T3 sidebar presentation helpers.
+        let repoFiltered = WorkSessionQueueHelper.filtered(
+            decoded.sessions,
+            filter: .all,
+            repoPath: "/repos/revue",
+            backend: nil,
+            searchQuery: ""
+        )
+        XCTAssertEqual(repoFiltered.map(\.id), ["sess_run", "sess_done"])
+
+        let backendFiltered = WorkSessionQueueHelper.filtered(
+            decoded.sessions,
+            filter: .all,
+            repoPath: nil,
+            backend: "claude",
+            searchQuery: ""
+        )
+        XCTAssertEqual(backendFiltered.map(\.id), ["sess_q2"])
+
+        XCTAssertEqual(WorkSessionQueueHelper.repoMonogram(from: "bitcoin-projects"), "BP")
+        XCTAssertEqual(WorkSessionQueueHelper.repoMonogram(from: "utreexo/utreexod"), "UT")
+        XCTAssertEqual(WorkSessionQueueHelper.repoMonogram(from: "mapo-review"), "MR")
+        XCTAssertEqual(WorkSessionQueueHelper.repoMonogram(from: "revue"), "RE")
+        XCTAssertEqual(WorkSessionQueueHelper.repoMonogram(from: "   "), "RQ")
+
+        let idxA = WorkSessionQueueHelper.repoAccentIndex(for: "/repos/btcd", paletteCount: 6)
+        let idxB = WorkSessionQueueHelper.repoAccentIndex(for: "/repos/btcd", paletteCount: 6)
+        XCTAssertEqual(idxA, idxB)
+        XCTAssertTrue((0..<6).contains(idxA))
+
+        let refNow = WorkSessionQueueHelper.parseISO8601("2026-12-10T17:21:00Z")!
+        XCTAssertEqual(WorkSessionQueueHelper.compactRelativeTime(from: "2026-12-10T17:20:30Z", now: refNow), "now")
+        XCTAssertEqual(WorkSessionQueueHelper.compactRelativeTime(from: "2026-12-10T16:52:00Z", now: refNow), "29m")
+        XCTAssertEqual(WorkSessionQueueHelper.compactRelativeTime(from: "2026-12-10T16:20:59.123Z", now: refNow), "1h")
+        XCTAssertEqual(WorkSessionQueueHelper.compactRelativeTime(from: "2026-12-11T01:21:00+09:00", now: refNow), "1h")
+        XCTAssertEqual(WorkSessionQueueHelper.compactRelativeTime(from: "2026-12-07T17:21:00Z", now: refNow), "3d")
+        XCTAssertEqual(WorkSessionQueueHelper.compactRelativeTime(from: "invalid", now: refNow), "")
+
+        XCTAssertEqual(WorkSessionQueueHelper.hostLabel(from: "https://nixos.capybara-banana.ts.net:9443"), "nixos")
+        XCTAssertEqual(WorkSessionQueueHelper.hostLabel(from: "http://127.0.0.1:9443"), "localhost")
+        XCTAssertEqual(WorkSessionQueueHelper.shortBackendLabel(for: "agy"), "Antigravity")
+        XCTAssertEqual(WorkSessionQueueHelper.shortBackendLabel(for: "claude"), "Claude")
+        XCTAssertEqual(WorkSessionQueueHelper.shortBackendLabel(for: "codex"), "Codex")
+
+        // Recent session sorting must use chronological Date comparison (not raw string order)
+        // so fractional seconds and timezone offsets sort accurately.
+        let sWhole = WorkSession(
+            id: "s_whole", title: "Whole", repoPath: "/r", repoName: "r", status: "completed",
+            createdAt: "2026-12-10T17:21:00Z", updatedAt: "2026-12-10T17:21:00Z"
+        )
+        let sFracNewer = WorkSession(
+            id: "s_frac", title: "Fractional newer", repoPath: "/r", repoName: "r", status: "completed",
+            createdAt: "2026-12-10T17:21:00.500Z", updatedAt: "2026-12-10T17:21:00.500Z"
+        )
+        let sOffsetOlder = WorkSession(
+            id: "s_offset", title: "Offset older", repoPath: "/r", repoName: "r", status: "completed",
+            createdAt: "2026-12-11T02:20:00+09:00", updatedAt: "2026-12-11T02:20:00+09:00"
+        )
+        let sortedMixed = WorkSessionQueueHelper.sortedRecentSessions(from: [sOffsetOlder, sWhole, sFracNewer])
+        XCTAssertEqual(sortedMixed.map(\.id), ["s_frac", "s_whole", "s_offset"])
     }
 
     func testPushModelsDecodeValidationAndBlockingRules() throws {

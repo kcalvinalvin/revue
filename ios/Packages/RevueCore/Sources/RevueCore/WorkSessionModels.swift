@@ -450,11 +450,27 @@ public enum WorkSessionQueueHelper {
     }
 
     public static func readySessions(from sessions: [WorkSession]) -> [WorkSession] {
-        sessions.filter { !$0.isActivelyRunning && !$0.isQueued && !$0.settled }
+        sortedRecentSessions(from: sessions.filter { !$0.isActivelyRunning && !$0.isQueued && !$0.settled })
     }
 
     public static func settledSessions(from sessions: [WorkSession]) -> [WorkSession] {
-        sessions.filter { !$0.isActivelyRunning && !$0.isQueued && $0.settled }
+        sortedRecentSessions(from: sessions.filter { !$0.isActivelyRunning && !$0.isQueued && $0.settled })
+    }
+
+    public static func sortedRecentSessions(from sessions: [WorkSession]) -> [WorkSession] {
+        sessions.sorted { lhs, rhs in
+            let lt = lhs.updatedAt.isEmpty ? lhs.createdAt : lhs.updatedAt
+            let rt = rhs.updatedAt.isEmpty ? rhs.createdAt : rhs.updatedAt
+            if let ld = parseISO8601(lt), let rd = parseISO8601(rt), ld != rd {
+                return ld > rd
+            }
+            if lt != rt { return lt > rt }
+            if let lc = parseISO8601(lhs.createdAt), let rc = parseISO8601(rhs.createdAt), lc != rc {
+                return lc > rc
+            }
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+            return lhs.id < rhs.id
+        }
     }
 
     public static func activeBadgeCount(from sessions: [WorkSession]) -> Int {
@@ -482,6 +498,22 @@ public enum WorkSessionQueueHelper {
         filter: WorkSessionFilter,
         searchQuery: String = ""
     ) -> [WorkSession] {
+        filtered(
+            sessions,
+            filter: filter,
+            repoPath: nil,
+            backend: nil,
+            searchQuery: searchQuery
+        )
+    }
+
+    public static func filtered(
+        _ sessions: [WorkSession],
+        filter: WorkSessionFilter,
+        repoPath: String?,
+        backend: String?,
+        searchQuery: String = ""
+    ) -> [WorkSession] {
         let base: [WorkSession]
         switch filter {
         case .all:
@@ -493,7 +525,188 @@ public enum WorkSessionQueueHelper {
         case .settled:
             base = settledSessions(from: sessions)
         }
-        return base.filter { matchesSearch($0, query: searchQuery) }
+
+        let trimmedRepo = repoPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedBackend = backend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+
+        return base.filter { sess in
+            if !trimmedRepo.isEmpty && sess.repoPath != trimmedRepo {
+                return false
+            }
+            if !trimmedBackend.isEmpty && sess.backend.lowercased() != trimmedBackend {
+                return false
+            }
+            return matchesSearch(sess, query: searchQuery)
+        }
+    }
+
+    /// Generates a crisp 2-letter uppercase monogram for a repository (e.g. `bitcoin-projects` -> `BP`, `utreexod` -> `UT`).
+    public static func repoMonogram(from name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "RQ" }
+        let leaf = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+        let separators = CharacterSet(charactersIn: "-_. ")
+        let parts = leaf
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        if parts.count >= 2,
+           let first = parts[0].first,
+           let second = parts[1].first {
+            return String([first, second]).uppercased()
+        }
+
+        let alnum = leaf.filter { $0.isLetter || $0.isNumber }
+        if alnum.count >= 2 {
+            return String(alnum.prefix(2)).uppercased()
+        }
+        if let single = alnum.first {
+            return String(single).uppercased()
+        }
+        return "RQ"
+    }
+
+    /// Stable FNV-1a bucket index for assigning a consistent accent tint to each repository across launches.
+    public static func repoAccentIndex(for key: String, paletteCount: Int) -> Int {
+        guard paletteCount > 0 else { return 0 }
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in key.lowercased().utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1_099_511_628_211
+        }
+        return Int(hash % UInt64(paletteCount))
+    }
+
+    /// Parses an RFC-3339 / ISO-8601 timestamp string (with or without fractional seconds or timezone offset) into a `Date`.
+    public static func parseISO8601(_ timestamp: String) -> Date? {
+        let s = timestamp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bytes = Array(s.utf8)
+        // Minimum length: "YYYY-MM-DDTHH:MM:SSZ" = 20 bytes
+        guard bytes.count >= 19 else { return nil }
+        guard bytes[4] == 45, bytes[7] == 45, // '-'
+              (bytes[10] == 84 || bytes[10] == 116 || bytes[10] == 32), // 'T', 't', ' '
+              bytes[13] == 58, bytes[16] == 58 else { // ':'
+            return nil
+        }
+
+        func parseDigits(_ start: Int, _ count: Int) -> Int? {
+            guard start + count <= bytes.count else { return nil }
+            var acc = 0
+            for i in start..<(start + count) {
+                let b = bytes[i]
+                guard b >= 48 && b <= 57 else { return nil }
+                acc = acc * 10 + Int(b - 48)
+            }
+            return acc
+        }
+
+        guard let year = parseDigits(0, 4),
+              let month = parseDigits(5, 2), (1...12).contains(month),
+              let day = parseDigits(8, 2), (1...31).contains(day),
+              let hour = parseDigits(11, 2), (0...23).contains(hour),
+              let minute = parseDigits(14, 2), (0...59).contains(minute),
+              let second = parseDigits(17, 2), (0...60).contains(second) else {
+            return nil
+        }
+
+        var idx = 19
+        var fractionalSeconds: Double = 0
+        if idx < bytes.count && bytes[idx] == 46 { // '.'
+            idx += 1
+            var scale = 0.1
+            var digitCount = 0
+            while idx < bytes.count, bytes[idx] >= 48 && bytes[idx] <= 57 {
+                fractionalSeconds += Double(bytes[idx] - 48) * scale
+                scale *= 0.1
+                idx += 1
+                digitCount += 1
+            }
+            guard digitCount > 0 else { return nil }
+        }
+
+        var tzOffsetSeconds = 0
+        if idx < bytes.count {
+            let tz = bytes[idx]
+            if tz == 90 || tz == 122 { // 'Z' or 'z'
+                idx += 1
+            } else if tz == 43 || tz == 45 { // '+' or '-'
+                let sign = (tz == 43) ? 1 : -1
+                idx += 1
+                guard let tzH = parseDigits(idx, 2), tzH <= 23 else { return nil }
+                idx += 2
+                if idx < bytes.count && bytes[idx] == 58 { // optional ':'
+                    idx += 1
+                }
+                guard let tzM = parseDigits(idx, 2), tzM <= 59 else { return nil }
+                idx += 2
+                tzOffsetSeconds = sign * (tzH * 3600 + tzM * 60)
+            } else {
+                return nil
+            }
+        }
+        guard idx == bytes.count else { return nil }
+
+        // Howard Hinnant's civil-from-days / days-from-civil algorithm (days since 1970-01-01 UTC).
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let mPrime = month + (month > 2 ? -3 : 9)
+        let doy = (153 * mPrime + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let daysSinceEpoch = era * 146_097 + doe - 719_468
+
+        let secsSinceEpoch = Double(daysSinceEpoch) * 86_400.0
+            + Double(hour * 3600 + minute * 60 + second - tzOffsetSeconds)
+            + fractionalSeconds
+        return Date(timeIntervalSince1970: secsSinceEpoch)
+    }
+
+    /// Formats a T3-Code-style ultra-compact relative timestamp (`now`, `29m`, `1h`, `3d`, `2mo`, `1y`).
+    public static func compactRelativeTime(from isoTimestamp: String, now: Date = Date()) -> String {
+        guard let date = parseISO8601(isoTimestamp) else { return "" }
+        let delta = max(0, Int(now.timeIntervalSince(date)))
+        if delta < 60 { return "now" }
+        let minutes = delta / 60
+        if minutes < 60 { return "\(minutes)m" }
+        let hours = minutes / 60
+        if hours < 24 { return "\(hours)h" }
+        let days = hours / 24
+        if days < 30 { return "\(days)d" }
+        let months = days / 30
+        if months < 12 { return "\(months)mo" }
+        let years = max(1, days / 365)
+        return "\(years)y"
+    }
+
+    /// Extracts a short friendly host label from a revued server URL (e.g. `https://nixos.tailnet.ts.net:9443` -> `nixos`).
+    public static func hostLabel(from serverURL: String) -> String {
+        let trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let host = URL(string: trimmed)?.host, !host.isEmpty else {
+            return "revued"
+        }
+        if host == "127.0.0.1" || host == "::1" || host.lowercased() == "localhost" {
+            return "localhost"
+        }
+        if host.allSatisfy({ $0.isNumber || $0 == "." }) {
+            return host
+        }
+        if let first = host.split(separator: ".").first, !first.isEmpty {
+            return String(first)
+        }
+        return host
+    }
+
+    /// Short display label for an agent backend ID inside compact T3 composer controls.
+    public static func shortBackendLabel(for backendId: String) -> String {
+        switch backendId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "agy": return "Antigravity"
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "opencode": return "OpenCode"
+        case "": return "Agent"
+        default: return backendId
+        }
     }
 
     /// Generates a friendly preview of the auto-created git branch slug matching revued's `sanitizeBranchSlug`.

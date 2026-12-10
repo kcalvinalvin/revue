@@ -2,15 +2,24 @@ import RevueCore
 import SwiftUI
 import UIKit
 
-/// T3-Code-style thread detail screen for a WorkSession:
-/// shows live turn progress, Markdown responses, commit/diff summaries,
-/// a one-tap Review Branch action, a collapsible Queued follow-up tray,
-/// and an always-unlocked bottom prompt composer with Whisper dictation.
+/// T3-Code-style thread detail pane for a `WorkSession`:
+/// matches `T3NewThreadPane`'s top bar, obsidian canvas, open Markdown output,
+/// sleek queued follow-up tray, and rounded bottom prompt composer with Whisper dictation.
 @MainActor
 struct WorkSessionDetailView: View {
     let initialSession: WorkSession
+    let syncedSession: WorkSession
     let api: RevueAPIClient
     let availableBackends: [AgentBackendInfo]
+    var embeddedInSplitView: Bool = true
+    var isSidebarVisible: Bool = true
+    var isQueueActionBusy: Bool = false
+    var canMoveQueueUp: Bool = false
+    var canMoveQueueDown: Bool = false
+    var onToggleSidebar: (@MainActor () -> Void)? = nil
+    var onMoveQueueUp: (@MainActor () -> Void)? = nil
+    var onMoveQueueDown: (@MainActor () -> Void)? = nil
+    var onEditQueuedSession: (@MainActor (WorkSession) -> Void)? = nil
     let onSessionChanged: @MainActor (WorkSession) -> Void
     let onSessionDeleted: @MainActor (String) -> Void
     let onOpenReview: @MainActor (String) -> Void
@@ -40,36 +49,40 @@ struct WorkSessionDetailView: View {
 
     init(
         initialSession: WorkSession,
+        syncedSession: WorkSession? = nil,
         api: RevueAPIClient,
         availableBackends: [AgentBackendInfo],
+        embeddedInSplitView: Bool = true,
+        isSidebarVisible: Bool = true,
+        isQueueActionBusy: Bool = false,
+        canMoveQueueUp: Bool = false,
+        canMoveQueueDown: Bool = false,
+        onToggleSidebar: (@MainActor () -> Void)? = nil,
+        onMoveQueueUp: (@MainActor () -> Void)? = nil,
+        onMoveQueueDown: (@MainActor () -> Void)? = nil,
+        onEditQueuedSession: (@MainActor (WorkSession) -> Void)? = nil,
         onSessionChanged: @escaping @MainActor (WorkSession) -> Void,
         onSessionDeleted: @escaping @MainActor (String) -> Void,
         onOpenReview: @escaping @MainActor (String) -> Void
     ) {
         self.initialSession = initialSession
+        self.syncedSession = syncedSession ?? initialSession
         self.api = api
         self.availableBackends = availableBackends
+        self.embeddedInSplitView = embeddedInSplitView
+        self.isSidebarVisible = isSidebarVisible
+        self.isQueueActionBusy = isQueueActionBusy
+        self.canMoveQueueUp = canMoveQueueUp
+        self.canMoveQueueDown = canMoveQueueDown
+        self.onToggleSidebar = onToggleSidebar
+        self.onMoveQueueUp = onMoveQueueUp
+        self.onMoveQueueDown = onMoveQueueDown
+        self.onEditQueuedSession = onEditQueuedSession
         self.onSessionChanged = onSessionChanged
         self.onSessionDeleted = onSessionDeleted
         self.onOpenReview = onOpenReview
         _session = State(initialValue: initialSession)
         _selectedBackend = State(initialValue: initialSession.backend.isEmpty ? "agy" : initialSession.backend)
-    }
-
-    private var queuedAmberColor: Color {
-        Color(red: 1.0, green: 0.72, blue: 0.20)
-    }
-
-    private var canvasBackground: Color {
-        Color(red: 0.055, green: 0.062, blue: 0.078)
-    }
-
-    private var cardSurface: Color {
-        Color(red: 0.11, green: 0.12, blue: 0.145)
-    }
-
-    private var wellSurface: Color {
-        Color(red: 0.08, green: 0.088, blue: 0.105)
     }
 
     private var trimmedFollowUp: String {
@@ -86,60 +99,250 @@ struct WorkSessionDetailView: View {
         ]
     }
 
+    private var subtitleLine: String {
+        var parts = [session.repoDisplayName, session.branchDisplayLabel]
+        if let short = session.shortHead, !short.isEmpty {
+            parts.append(short)
+        }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         let nonQueued = session.nonQueuedTurns
-        let queued = session.queuedTurns
+        let allQueued = session.queuedTurns
+        // When a queued session hasn't started yet, Turn 1 is displayed in the timeline above,
+        // so only subsequent follow-up turns belong in the bottom Queued tray.
+        let trayQueued: [WorkSessionTurn] = (nonQueued.isEmpty && session.isQueued)
+            ? Array(allQueued.dropFirst())
+            : allQueued
         let lastNonQueuedID = nonQueued.last?.id
 
-        return timelineScrollView(nonQueued: nonQueued, lastNonQueuedID: lastNonQueuedID)
-            .safeAreaInset(edge: .bottom) {
-                bottomInsetArea(queued: queued)
+        return VStack(spacing: 0) {
+            topHeaderBar
+            timelineScrollView(nonQueued: nonQueued, lastNonQueuedID: lastNonQueuedID)
+            bottomDock(queued: trayQueued)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(T3QueuePalette.canvasBackground.ignoresSafeArea())
+        .sheet(isPresented: $showPushSheet) {
+            pushSheetContent
+        }
+        .confirmationDialog("Delete Session?", isPresented: $showDeleteDialog, titleVisibility: .visible) {
+            deleteDialogButtons
+        } message: {
+            Text("Removing the worktree also unregisters this branch from Reviews, while keeping the git branch preserves commits in your repo.")
+        }
+        .onChange(of: syncedSession) { _, incoming in
+            let becameActive = !session.isActiveOrQueued && incoming.isActiveOrQueued
+            if incoming != session {
+                session = incoming
             }
-            .navigationTitle(session.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    toolbarTrailingItems
-                }
+            if becameActive {
+                pollGeneration += 1
             }
-            .sheet(isPresented: $showPushSheet) {
-                pushSheetContent
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                foregroundTick += 1
             }
-            .confirmationDialog("Delete Session?", isPresented: $showDeleteDialog, titleVisibility: .visible) {
-                deleteDialogButtons
-            } message: {
-                Text("Removing the worktree also unregisters this branch from Reviews, while keeping the git branch preserves commits in your repo.")
-            }
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
-                    foregroundTick += 1
-                }
-            }
-            .onDisappear {
-                speech.stopRecording()
-            }
-            .task(id: "\(session.id):\(foregroundTick):\(pollGeneration)") {
-                await syncAndPollSession()
-            }
-            .preferredColorScheme(.dark)
+        }
+        .onDisappear {
+            speech.stopRecording()
+        }
+        .task(id: "\(session.id):\(foregroundTick):\(pollGeneration)") {
+            await syncAndPollSession()
+        }
+        .preferredColorScheme(.dark)
     }
+
+    // MARK: - Top Header Bar
+
+    private var topHeaderBar: some View {
+        HStack(spacing: 10) {
+            if let onToggleSidebar {
+                T3CircleIconButton(
+                    systemImage: "sidebar.left",
+                    size: 36,
+                    isActive: false
+                ) {
+                    onToggleSidebar()
+                }
+                .accessibilityLabel(isSidebarVisible ? "Hide Sidebar" : "Show Sidebar")
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(session.title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(T3QueuePalette.textPrimary)
+                    .lineLimit(1)
+
+                Text(subtitleLine)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            headerActionCapsule
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(T3QueuePalette.hairline)
+                .frame(height: 0.5)
+        }
+    }
+
+    private var headerActionCapsule: some View {
+        HStack(spacing: 0) {
+            if session.canOpenReview, let revID = session.reviewId {
+                Button {
+                    onOpenReview(revID)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.system(size: 14, weight: .medium))
+                        if session.commitCount > 0 {
+                            Text("\(session.commitCount)")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        }
+                    }
+                    .foregroundStyle(T3QueuePalette.accentBlue)
+                    .padding(.horizontal, 11)
+                    .frame(height: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("revue.session.toolbarReviewButton")
+
+                if session.commitCount > 0 {
+                    Rectangle()
+                        .fill(T3QueuePalette.hairline)
+                        .frame(width: 1, height: 18)
+
+                    Button {
+                        showPushSheet = true
+                    } label: {
+                        Image(systemName: "arrow.up.circle")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(
+                                session.isActiveOrQueued
+                                    ? T3QueuePalette.textTertiary
+                                    : T3QueuePalette.readyGreen
+                            )
+                            .frame(width: 38, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(session.isActiveOrQueued)
+                    .accessibilityIdentifier("revue.session.toolbarPushButton")
+                }
+
+                Rectangle()
+                    .fill(T3QueuePalette.hairline)
+                    .frame(width: 1, height: 18)
+            }
+
+            Menu {
+                sessionOverflowMenuItems
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(T3QueuePalette.textPrimary)
+                    .frame(width: 38, height: 36)
+                    .contentShape(Rectangle())
+            }
+        }
+        .background(T3QueuePalette.elevatedSurface)
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(T3QueuePalette.border, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var sessionOverflowMenuItems: some View {
+        if session.isQueued {
+            Button {
+                promoteSessionNow()
+            } label: {
+                Label("Run Now", systemImage: "play.fill")
+            }
+
+            if let onEditQueuedSession {
+                Button {
+                    onEditQueuedSession(session)
+                } label: {
+                    Label("Edit Queued Prompt...", systemImage: "pencil")
+                }
+            }
+
+            if canMoveQueueUp, let onMoveQueueUp {
+                Button {
+                    onMoveQueueUp()
+                } label: {
+                    Label("Move Up in Queue", systemImage: "arrow.up")
+                }
+            }
+
+            if canMoveQueueDown, let onMoveQueueDown {
+                Button {
+                    onMoveQueueDown()
+                } label: {
+                    Label("Move Down in Queue", systemImage: "arrow.down")
+                }
+            }
+        }
+
+        if session.isActiveOrQueued {
+            Button(role: .destructive) {
+                cancelSession()
+            } label: {
+                Label("Cancel Session", systemImage: "xmark.circle")
+            }
+        } else {
+            Button {
+                toggleSettled()
+            } label: {
+                Label(
+                    session.settled ? "Reopen Session" : "Settle Session",
+                    systemImage: session.settled ? "arrow.uturn.left.circle" : "checkmark.circle"
+                )
+            }
+            Button(role: .destructive) {
+                showDeleteDialog = true
+            } label: {
+                Label("Delete Session", systemImage: "trash")
+            }
+        }
+    }
+
+    // MARK: - Timeline ScrollView
 
     private func timelineScrollView(nonQueued: [WorkSessionTurn], lastNonQueuedID: String?) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    sessionHeaderCard
+                VStack(alignment: .leading, spacing: 18) {
+                    inlineStatusStrips
 
-                    if let errorMessage {
+                    if let errorMessage, !errorMessage.isEmpty {
                         sessionErrorBanner(errorMessage)
+                    } else if session.status == "failed",
+                              let sessErr = session.error,
+                              !sessErr.isEmpty,
+                              nonQueued.allSatisfy({ ($0.error?.isEmpty ?? true) }) {
+                        sessionErrorBanner(sessErr)
                     }
 
                     if nonQueued.isEmpty && session.isQueued {
-                        queuedPendingCard
+                        queuedPendingEmptyCard
                     }
 
-                    ForEach(Array(nonQueued.enumerated()), id: \.element.id) { idx, turn in
-                        turnCard(turn: turn, index: idx, isLast: turn.id == lastNonQueuedID)
+                    ForEach(Array(nonQueued.enumerated()), id: \.element.id) { _, turn in
+                        turnThreadBlock(turn: turn, isLast: turn.id == lastNonQueuedID)
                             .id(turn.id)
                     }
 
@@ -147,9 +350,10 @@ struct WorkSessionDetailView: View {
                         .frame(height: 1)
                         .id("revue.session.timelineBottom")
                 }
-                .padding(16)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
             }
-            .background(canvasBackground.ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
             .onChange(of: nonQueued.count) { _, _ in
                 if let lastID = nonQueued.last?.id {
                     withAnimation {
@@ -160,90 +364,841 @@ struct WorkSessionDetailView: View {
         }
     }
 
+    @ViewBuilder
+    private var inlineStatusStrips: some View {
+        if session.isQueued {
+            queuedStatusStrip
+        }
+
+        if session.canOpenReview, let revID = session.reviewId, session.commitCount > 0 {
+            commitReadyStrip(reviewId: revID)
+        }
+
+        if session.settled {
+            HStack(spacing: 8) {
+                Image(systemName: "archivebox")
+                    .font(.caption)
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                Text("This thread is settled.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                Spacer()
+                Button("Reopen") {
+                    toggleSettled()
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(T3QueuePalette.accentBlue)
+                .disabled(isMutating)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(T3QueuePalette.secondarySurface)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(T3QueuePalette.border, lineWidth: 1)
+            )
+        }
+    }
+
+    private var queuedStatusStrip: some View {
+        let posText = session.queuePosition > 0 ? "#\(session.queuePosition) in queue" : "Queued"
+        return HStack(spacing: 8) {
+            Image(systemName: "clock.arrow.2.circlepath")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(T3QueuePalette.queuedAmber)
+
+            Text(posText)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(T3QueuePalette.queuedAmber)
+
+            Spacer(minLength: 4)
+
+            if canMoveQueueUp, let onMoveQueueUp {
+                Button {
+                    onMoveQueueUp()
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(
+                            (isMutating || isQueueActionBusy) ? T3QueuePalette.textTertiary : T3QueuePalette.textPrimary
+                        )
+                        .frame(width: 26, height: 26)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isMutating || isQueueActionBusy)
+            }
+
+            if canMoveQueueDown, let onMoveQueueDown {
+                Button {
+                    onMoveQueueDown()
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(
+                            (isMutating || isQueueActionBusy) ? T3QueuePalette.textTertiary : T3QueuePalette.textPrimary
+                        )
+                        .frame(width: 26, height: 26)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isMutating || isQueueActionBusy)
+            }
+
+            if let onEditQueuedSession {
+                Button {
+                    onEditQueuedSession(session)
+                } label: {
+                    Text("Edit")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(T3QueuePalette.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isMutating || isQueueActionBusy)
+            }
+
+            Button {
+                promoteSessionNow()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 10))
+                    Text("Run Now")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(T3QueuePalette.accentBlue)
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isMutating || isQueueActionBusy)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(T3QueuePalette.queuedAmber.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(T3QueuePalette.queuedAmber.opacity(0.32), lineWidth: 1)
+        )
+    }
+
+    private func commitReadyStrip(reviewId: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(T3QueuePalette.readyGreen)
+
+            Text("\(session.commitCount) commit\(session.commitCount == 1 ? "" : "s")")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(T3QueuePalette.textPrimary)
+
+            if let stat = session.diffStat, !stat.isEmpty {
+                Text(stat)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                onOpenReview(reviewId)
+            } label: {
+                HStack(spacing: 4) {
+                    Text("Review")
+                        .font(.system(size: 12, weight: .semibold))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .bold))
+                }
+                .foregroundStyle(T3QueuePalette.accentBlue)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(T3QueuePalette.accentBlue.opacity(0.14))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("revue.session.openReviewButton")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(T3QueuePalette.secondarySurface)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(T3QueuePalette.border, lineWidth: 1)
+        )
+    }
+
+    private var queuedPendingEmptyCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(session.primaryPrompt)
+                .font(.system(size: 15))
+                .foregroundStyle(T3QueuePalette.textPrimary)
+                .textSelection(.enabled)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(T3QueuePalette.userBubbleSurface)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(T3QueuePalette.border, lineWidth: 1)
+                )
+
+            Text("Waiting in FIFO queue — will auto-create its workspace and start in order, or tap Run Now above.")
+                .font(.system(size: 12.5))
+                .foregroundStyle(T3QueuePalette.textSecondary)
+                .padding(.horizontal, 4)
+        }
+    }
+
     private func sessionErrorBanner(_ message: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .font(.caption)
+                .foregroundStyle(T3QueuePalette.errorRed)
             Text(message)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.orange)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(T3QueuePalette.errorRed)
+            Spacer(minLength: 4)
+            Button {
+                errorMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+            }
+            .buttonStyle(.plain)
         }
-        .padding(10)
+        .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.14))
+        .background(T3QueuePalette.errorRed.opacity(0.12))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private func bottomInsetArea(queued: [WorkSessionTurn]) -> some View {
-        VStack(spacing: 0) {
+    // MARK: - Turn Thread Block (Clean Chat Style)
+
+    private func turnThreadBlock(turn: WorkSessionTurn, isLast: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // User prompt bubble
+            HStack {
+                Spacer(minLength: 28)
+                Text(turn.prompt)
+                    .font(.system(size: 15))
+                    .foregroundStyle(T3QueuePalette.textPrimary)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .background(T3QueuePalette.userBubbleSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(T3QueuePalette.border, lineWidth: 1)
+                    )
+            }
+
+            // Live progress while running
+            if turn.isActivelyRunning {
+                runningTurnBlock(turn)
+            }
+
+            // Assistant open-canvas Markdown response
+            if let resp = turn.response, !resp.isEmpty {
+                assistantResponseBlock(turn: turn, response: resp)
+            }
+
+            // Error / cancelled block
+            if (turn.error?.isEmpty == false) || turn.status == "cancelled" || turn.status == "failed" {
+                turnErrorBlock(turn: turn, isLast: isLast)
+            }
+        }
+    }
+
+    private func runningTurnBlock(_ turn: WorkSessionTurn) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(T3QueuePalette.accentBlue)
+                Text(turn.latestProgressLine)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(T3QueuePalette.textPrimary)
+                    .lineLimit(2)
+                Spacer()
+                Button {
+                    cancelTurn(turn)
+                } label: {
+                    Text("Stop")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(T3QueuePalette.errorRed)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(T3QueuePalette.errorRed.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(busyTurnID != nil)
+            }
+
+            if turn.progress.count > 1 {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(turn.progress.suffix(5).enumerated()), id: \.offset) { _, line in
+                        Text("› \(line)")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(T3QueuePalette.textSecondary)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.leading, 22)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func assistantResponseBlock(turn: WorkSessionTurn, response: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            MarkdownAnswerView(markdown: response)
+
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
+                    T3AgentBackendGlyph(backend: turn.backend, size: 12)
+                    Text(WorkSessionQueueHelper.shortBackendLabel(for: turn.backend))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(T3QueuePalette.textSecondary)
+                }
+
+                if turn.commitCount > 0 || (turn.diffStat?.isEmpty == false) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(T3QueuePalette.readyGreen)
+                        if let short = turn.shortHead, !short.isEmpty {
+                            Text(short)
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(T3QueuePalette.readyGreen)
+                        }
+                        if let stat = turn.diffStat, !stat.isEmpty {
+                            Text(stat)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(T3QueuePalette.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+
+                Spacer()
+
+                Button {
+                    UIPasteboard.general.string = response
+                    copiedTurnID = turn.id
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        if copiedTurnID == turn.id {
+                            copiedTurnID = nil
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copiedTurnID == turn.id ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11))
+                        Text(copiedTurnID == turn.id ? "Copied" : "Copy")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    private func turnErrorBlock(turn: WorkSessionTurn, isLast: Bool) -> some View {
+        let isCancelled = (turn.status == "cancelled")
+        let tint = isCancelled ? T3QueuePalette.queuedAmber : T3QueuePalette.errorRed
+        let errText = (turn.error?.isEmpty == false)
+            ? (turn.error ?? "")
+            : (isCancelled ? "Cancelled by user" : "Turn failed")
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(errText)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(tint)
+
+            if isLast && !turn.isRunning {
+                Button {
+                    followUpText = turn.prompt
+                    isComposerFocused = true
+                } label: {
+                    Label("Retry Prompt", systemImage: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(T3QueuePalette.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.11))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    // MARK: - Bottom Dock: Queued Follow-Up Tray + Rounded Composer
+
+    private func bottomDock(queued: [WorkSessionTurn]) -> some View {
+        VStack(spacing: 8) {
             if !queued.isEmpty {
                 queuedTurnsTray(queued)
             }
-            bottomComposerBar(queuedCount: queued.count)
+            bottomComposerSection(queuedCount: queued.count)
+        }
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+        .background(T3QueuePalette.canvasBackground)
+    }
+
+    private func queuedTurnsTray(_ items: [WorkSessionTurn]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isQueueTrayExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock.arrow.2.circlepath")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(T3QueuePalette.queuedAmber)
+                    Text("Queued")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(T3QueuePalette.textPrimary)
+                    Text("\(items.count)")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(T3QueuePalette.queuedAmber)
+                    Spacer()
+                    Image(systemName: isQueueTrayExpanded ? "chevron.down" : "chevron.up")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(T3QueuePalette.textSecondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isQueueTrayExpanded {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { idx, turn in
+                            queuedTurnRow(turn: turn, index: idx, allItems: items)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 10)
+                }
+                .frame(maxHeight: 200)
+            }
+        }
+        .background(T3QueuePalette.secondarySurface)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(T3QueuePalette.border, lineWidth: 1)
+        )
+        .padding(.horizontal, 14)
+    }
+
+    private func queuedTurnRow(turn: WorkSessionTurn, index: Int, allItems: [WorkSessionTurn]) -> some View {
+        let isEditing = (editingTurnID == turn.id)
+        let isBusy = (busyTurnID == turn.id)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("#\(index + 1)")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(T3QueuePalette.queuedAmber)
+
+                T3AgentBackendGlyph(backend: turn.backend, size: 12)
+
+                if !isEditing {
+                    Text(turn.prompt)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(T3QueuePalette.textPrimary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Spacer()
+                }
+
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if !isEditing {
+                    queuedTurnRowControls(turn: turn, index: index, allItems: allItems)
+                }
+            }
+
+            if isEditing {
+                queuedTurnInlineEditor(turn)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(T3QueuePalette.elevatedSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func queuedTurnRowControls(
+        turn: WorkSessionTurn,
+        index: Int,
+        allItems: [WorkSessionTurn]
+    ) -> some View {
+        HStack(spacing: 4) {
+            if allItems.count > 1 {
+                Button {
+                    moveQueuedTurn(allItems: allItems, index: index, delta: -1)
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(T3QueuePalette.textSecondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .disabled(index == 0 || busyTurnID != nil)
+
+                Button {
+                    moveQueuedTurn(allItems: allItems, index: index, delta: 1)
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(T3QueuePalette.textSecondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .disabled(index + 1 >= allItems.count || busyTurnID != nil)
+            }
+
+            Button {
+                editingTurnID = turn.id
+                editingTurnDraftText = turn.prompt
+                editingTurnDraftBackend = turn.backend.isEmpty ? selectedBackend : turn.backend
+                errorMessage = nil
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .disabled(busyTurnID != nil)
+
+            Button {
+                cancelTurn(turn)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(T3QueuePalette.errorRed.opacity(0.9))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .disabled(busyTurnID != nil)
+        }
+    }
+
+    private func queuedTurnInlineEditor(_ turn: WorkSessionTurn) -> some View {
+        let trimmedDraft = editingTurnDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 6) {
+            TextField("Edit queued prompt...", text: $editingTurnDraftText, axis: .vertical)
+                .lineLimit(1...4)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .background(T3QueuePalette.secondarySurface)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(T3QueuePalette.queuedAmber.opacity(0.55), lineWidth: 1)
+                )
+
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(backendChoices) { backend in
+                        Button {
+                            editingTurnDraftBackend = backend.id
+                        } label: {
+                            let label = backend.available ? backend.name : "\(backend.name) (missing)"
+                            if backend.id == editingTurnDraftBackend {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        T3AgentBackendGlyph(backend: editingTurnDraftBackend, size: 12)
+                        Text(WorkSessionQueueHelper.shortBackendLabel(for: editingTurnDraftBackend))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(T3QueuePalette.textSecondary)
+                    }
+                }
+
+                Spacer()
+
+                Button("Cancel") {
+                    editingTurnID = nil
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(T3QueuePalette.textSecondary)
+
+                Button("Save") {
+                    saveEditedTurn(turn)
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(T3QueuePalette.accentBlue)
+                .disabled(trimmedDraft.isEmpty || busyTurnID != nil)
+            }
+        }
+    }
+
+    private func bottomComposerSection(queuedCount: Int) -> some View {
+        let willQueue = session.isActiveOrQueued
+        let canSend = !trimmedFollowUp.isEmpty && !isSubmitting
+
+        return VStack(spacing: 8) {
+            composerDictationFeedback
+            composerContextLine(willQueue: willQueue, queuedCount: queuedCount)
+            composerRoundedCard(willQueue: willQueue, canSend: canSend)
         }
     }
 
     @ViewBuilder
-    private var toolbarTrailingItems: some View {
-        if session.canOpenReview, let revID = session.reviewId {
-            if session.commitCount > 0 {
-                Button {
-                    showPushSheet = true
-                } label: {
-                    Label("Push", systemImage: "arrow.up.circle.fill")
-                        .font(.caption.weight(.bold))
+    private var composerDictationFeedback: some View {
+        if let status = speech.statusMessage, !status.isEmpty {
+            HStack(spacing: 8) {
+                if speech.isRecording {
+                    composerRecordingMeter
                 }
-                .tint(.green)
-                .disabled(session.isActiveOrQueued)
-                .accessibilityIdentifier("revue.session.toolbarPushButton")
+                Text(status)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(speech.isRecording ? T3QueuePalette.errorRed : T3QueuePalette.textSecondary)
+                    .lineLimit(1)
+                Spacer()
             }
-
-            Button {
-                onOpenReview(revID)
-            } label: {
-                Label(
-                    session.commitCount > 0 ? "Review (\(session.commitCount))" : "Review",
-                    systemImage: "doc.text.magnifyingglass"
-                )
-                .font(.caption.weight(.bold))
-            }
-            .tint(.cyan)
-            .accessibilityIdentifier("revue.session.toolbarReviewButton")
+            .padding(.horizontal, 18)
         }
 
-        Menu {
-            if session.isQueued {
-                Button {
-                    promoteSessionNow()
-                } label: {
-                    Label("Run Now", systemImage: "play.fill")
-                }
+        WhisperDownloadProgressStrip(horizontalPadding: 18)
+
+        if let err = speech.errorMessage, !err.isEmpty {
+            Text(err)
+                .font(.system(size: 11.5))
+                .foregroundStyle(T3QueuePalette.queuedAmber)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 18)
+        }
+    }
+
+    private var composerRecordingMeter: some View {
+        HStack(spacing: 2.5) {
+            ForEach(0..<4, id: \.self) { idx in
+                let threshold = Float(idx) * 0.22
+                let active = speech.audioLevel > threshold
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(T3QueuePalette.errorRed.opacity(active ? 1.0 : 0.3))
+                    .frame(width: 3, height: CGFloat(6 + idx * 3))
             }
-            if session.isActiveOrQueued {
-                Button(role: .destructive) {
-                    cancelSession()
-                } label: {
-                    Label("Cancel Session", systemImage: "xmark.circle")
+        }
+    }
+
+    private func composerContextLine(willQueue: Bool, queuedCount: Int) -> some View {
+        HStack(spacing: 8) {
+            if willQueue {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.arrow.2.circlepath")
+                        .font(.system(size: 11))
+                    Text("Follow-ups queue in order")
+                        .font(.system(size: 12))
                 }
+                .foregroundStyle(T3QueuePalette.queuedAmber)
             } else {
-                Button {
-                    toggleSettled()
-                } label: {
-                    Label(
-                        session.settled ? "Reopen Session" : "Settle Session",
-                        systemImage: session.settled ? "arrow.uturn.left.circle" : "checkmark.circle"
-                    )
+                HStack(spacing: 5) {
+                    Image(systemName: session.isWorktree ? "arrow.triangle.branch" : "folder")
+                        .font(.system(size: 11))
+                    Text(session.branchDisplayLabel)
+                        .font(.system(size: 12))
+                        .lineLimit(1)
                 }
-                Button(role: .destructive) {
-                    showDeleteDialog = true
+                .foregroundStyle(T3QueuePalette.textSecondary)
+            }
+
+            if queuedCount > 0 {
+                Text("+\(queuedCount) queued")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(T3QueuePalette.queuedAmber)
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 18)
+    }
+
+    private func composerRoundedCard(willQueue: Bool, canSend: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField(
+                willQueue ? "Queue a follow-up..." : "Ask a follow-up or request changes...",
+                text: $followUpText,
+                axis: .vertical
+            )
+            .focused($isComposerFocused)
+            .lineLimit(1...5)
+            .textFieldStyle(.plain)
+            .font(.system(size: 15))
+            .foregroundStyle(T3QueuePalette.textPrimary)
+            .disabled(isSubmitting)
+            .accessibilityIdentifier("revue.session.followUpField")
+
+            HStack(spacing: 10) {
+                Spacer(minLength: 4)
+                composerBackendMenu
+                composerMicButton
+                composerSendButton(willQueue: willQueue, canSend: canSend)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 13)
+        .padding(.bottom, 10)
+        .background(T3QueuePalette.elevatedSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(
+                    isComposerFocused ? T3QueuePalette.focusedBorder : T3QueuePalette.border,
+                    lineWidth: 1
+                )
+        )
+        .padding(.horizontal, 14)
+    }
+
+    private var composerBackendMenu: some View {
+        Menu {
+            ForEach(backendChoices) { backend in
+                Button {
+                    selectedBackend = backend.id
                 } label: {
-                    Label("Delete Session", systemImage: "trash")
+                    let label = backend.available ? backend.name : "\(backend.name) (missing)"
+                    if backend.id == selectedBackend {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Text(label)
+                    }
                 }
             }
         } label: {
-            Image(systemName: "ellipsis.circle")
+            HStack(spacing: 6) {
+                T3AgentBackendGlyph(backend: selectedBackend, size: 15)
+                Text(WorkSessionQueueHelper.shortBackendLabel(for: selectedBackend))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(T3QueuePalette.textPrimary)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(T3QueuePalette.textTertiary)
+            }
         }
     }
+
+    private var composerMicButton: some View {
+        Button {
+            isComposerFocused = false
+            speech.toggleRecording(
+                api: api,
+                contextualStrings: [session.repoName, session.branchDisplayLabel]
+            ) { transcript in
+                let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { return }
+                let current = trimmedFollowUp
+                if current.isEmpty {
+                    followUpText = cleaned
+                } else {
+                    followUpText = current + " " + cleaned
+                }
+            }
+        } label: {
+            Group {
+                if speech.isTranscribing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(T3QueuePalette.textPrimary)
+                } else {
+                    Image(systemName: (speech.isRecording || speech.isStarting) ? "stop.fill" : "mic")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(
+                            (speech.isRecording || speech.isStarting)
+                                ? Color.white
+                                : T3QueuePalette.textPrimary
+                        )
+                }
+            }
+            .frame(width: 34, height: 34)
+            .background(
+                (speech.isRecording || speech.isStarting)
+                    ? T3QueuePalette.errorRed
+                    : Color.clear
+            )
+            .clipShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isSubmitting)
+    }
+
+    private func composerSendButton(willQueue: Bool, canSend: Bool) -> some View {
+        Button {
+            submitFollowUp()
+        } label: {
+            Group {
+                if isSubmitting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                } else {
+                    Image(systemName: willQueue ? "clock.arrow.2.circlepath" : "arrow.up")
+                        .font(.system(size: willQueue ? 13.5 : 15, weight: .bold))
+                        .foregroundStyle(
+                            canSend
+                                ? (willQueue ? Color.black.opacity(0.9) : Color.white)
+                                : T3QueuePalette.textTertiary
+                        )
+                }
+            }
+            .frame(width: 34, height: 34)
+            .background(
+                canSend
+                    ? (willQueue ? T3QueuePalette.queuedAmber : T3QueuePalette.accentBlue)
+                    : Color.white.opacity(0.08)
+            )
+            .clipShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canSend)
+        .accessibilityIdentifier(
+            willQueue ? "revue.session.queueTurnButton" : "revue.session.sendTurnButton"
+        )
+    }
+
+    // MARK: - Sheets & Dialogs
 
     @ViewBuilder
     private var pushSheetContent: some View {
@@ -277,784 +1232,7 @@ struct WorkSessionDetailView: View {
         Button("Cancel", role: .cancel) {}
     }
 
-    // MARK: - Header & Status
-
-    private var sessionHeaderCard: some View {
-        let accent = statusColor(for: session.status)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                statusBadge(for: session.status, position: session.queuePosition)
-
-                Text(session.repoDisplayName)
-                    .font(.system(.caption2, design: .monospaced).weight(.bold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2.5)
-                    .background(Color.cyan.opacity(0.18))
-                    .foregroundStyle(.cyan)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    .lineLimit(1)
-
-                Text(session.backend)
-                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2.5)
-                    .background(Color.white.opacity(0.08))
-                    .foregroundStyle(.secondary)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-
-                if session.settled {
-                    Text("SETTLED")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.22))
-                        .foregroundStyle(.secondary)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                }
-
-                Spacer()
-
-                if session.isActivelyRunning || isMutating {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-            }
-
-            HStack(spacing: 6) {
-                Image(systemName: session.isWorktree ? "arrow.triangle.branch" : "terminal")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Text(session.branchDisplayLabel)
-                    .font(.system(.caption, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                if !session.baseRef.isEmpty {
-                    Text("from \(session.baseRef)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                if let short = session.shortHead, !short.isEmpty {
-                    Text(short)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if session.commitCount > 0 || (session.diffStat?.isEmpty == false) {
-                HStack(spacing: 8) {
-                    if session.commitCount > 0 {
-                        Label(
-                            "\(session.commitCount) commit\(session.commitCount == 1 ? "" : "s")",
-                            systemImage: "checkmark.seal.fill"
-                        )
-                        .font(.system(.caption2, design: .monospaced).weight(.bold))
-                        .foregroundStyle(.green)
-                    }
-                    if let stat = session.diffStat, !stat.isEmpty {
-                        Text(stat)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                }
-            }
-
-            HStack(spacing: 8) {
-                if session.canOpenReview, let revID = session.reviewId {
-                    Button {
-                        onOpenReview(revID)
-                    } label: {
-                        Label(
-                            session.commitCount > 0 ? "Review Branch (\(session.commitCount))" : "Open Branch in Review",
-                            systemImage: "doc.text.magnifyingglass"
-                        )
-                        .font(.system(.caption, design: .rounded).weight(.bold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.cyan)
-                    .controlSize(.small)
-                    .accessibilityIdentifier("revue.session.openReviewButton")
-                }
-
-                if session.isQueued {
-                    Button {
-                        promoteSessionNow()
-                    } label: {
-                        Label("Run Now", systemImage: "play.fill")
-                            .font(.system(.caption, design: .rounded).weight(.bold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.cyan)
-                    .controlSize(.small)
-                    .disabled(isMutating)
-                }
-
-                if session.isActiveOrQueued {
-                    Button(role: .destructive) {
-                        cancelSession()
-                    } label: {
-                        Label("Cancel", systemImage: "xmark.circle")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isMutating)
-                } else {
-                    Button {
-                        toggleSettled()
-                    } label: {
-                        Label(
-                            session.settled ? "Reopen" : "Settle",
-                            systemImage: session.settled ? "arrow.uturn.left" : "checkmark"
-                        )
-                        .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isMutating)
-                }
-
-                Spacer()
-            }
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 12)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardSurface)
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(accent.opacity(0.9))
-                .frame(width: 4)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(accent.opacity(0.32), lineWidth: 1)
-        )
-    }
-
-    private var queuedPendingCard: some View {
-        let posText = session.queuePosition > 0 ? "#\(session.queuePosition) in Work Queue" : "Queued"
-        return HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "clock.arrow.2.circlepath")
-                .font(.title3)
-                .foregroundStyle(queuedAmberColor)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(posText)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.primary)
-                Text("This session will automatically create its branch/worktree and start when it reaches the front of the queue — or tap Run Now above. You can also edit or queue follow-up prompts below right now.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(queuedAmberColor.opacity(0.10))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(queuedAmberColor.opacity(0.35), lineWidth: 1)
-        )
-    }
-
-    // MARK: - Turn Timeline Cards
-
-    private func turnCard(turn: WorkSessionTurn, index: Int, isLast: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // User prompt bubble
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text("TURN \(index + 1)")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.cyan.opacity(0.22))
-                        .foregroundStyle(.cyan)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                    Text(turn.backend)
-                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if turn.status != "succeeded" {
-                        statusBadge(for: turn.status, position: 0)
-                    }
-                }
-                Text(turn.prompt)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.cyan.opacity(0.10))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color.cyan.opacity(0.24), lineWidth: 1)
-            )
-
-            // Live progress while running
-            if turn.isActivelyRunning {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text(turn.latestProgressLine)
-                            .font(.system(.footnote, design: .monospaced).weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                        Spacer()
-                        Button(role: .destructive) {
-                            cancelTurn(turn)
-                        } label: {
-                            Label("Cancel", systemImage: "xmark.circle")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(busyTurnID != nil)
-                    }
-
-                    if turn.progress.count > 1 {
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(turn.progress.suffix(6).enumerated()), id: \.offset) { _, line in
-                                Text("› \(line)")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                        }
-                    }
-
-                    Text("Running in a detached worker on revued — you can queue follow-ups below or switch apps safely.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(cardSurface)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-
-            // Assistant response block
-            if let resp = turn.response, !resp.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Label("Agent Output", systemImage: "sparkles")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button {
-                            UIPasteboard.general.string = resp
-                            copiedTurnID = turn.id
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                                if copiedTurnID == turn.id {
-                                    copiedTurnID = nil
-                                }
-                            }
-                        } label: {
-                            Label(
-                                copiedTurnID == turn.id ? "Copied" : "Copy",
-                                systemImage: copiedTurnID == turn.id ? "checkmark" : "doc.on.doc"
-                            )
-                            .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-
-                    MarkdownAnswerView(markdown: resp)
-
-                    if turn.commitCount > 0 || (turn.diffStat?.isEmpty == false) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                                .font(.caption)
-                            if let short = turn.shortHead, !short.isEmpty {
-                                Text(short)
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(.green)
-                            }
-                            if let stat = turn.diffStat, !stat.isEmpty {
-                                Text(stat)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                        }
-                        .padding(8)
-                        .background(Color.green.opacity(0.10))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(cardSurface)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-
-            // Error / cancelled block
-            if (turn.error?.isEmpty == false) || turn.status == "cancelled" || turn.status == "failed" {
-                let errText = (turn.error?.isEmpty == false)
-                    ? (turn.error ?? "")
-                    : (turn.status == "cancelled" ? "Cancelled by user" : "Turn failed")
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(errText)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(turn.status == "cancelled" ? .orange : .red)
-                    if isLast && !turn.isRunning {
-                        Button {
-                            followUpText = turn.prompt
-                            isComposerFocused = true
-                        } label: {
-                            Label("Retry Prompt", systemImage: "arrow.clockwise")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background((turn.status == "cancelled" ? Color.orange : Color.red).opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-        }
-    }
-
-    // MARK: - T3-Code-Style Queued Turns Tray
-
-    private func queuedTurnsTray(_ items: [WorkSessionTurn]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    isQueueTrayExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "clock.arrow.2.circlepath")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(queuedAmberColor)
-                    Text("Queued")
-                        .font(.system(.caption, design: .rounded).weight(.bold))
-                        .foregroundStyle(.primary)
-                    Text("\(items.count)")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(queuedAmberColor.opacity(0.22))
-                        .foregroundStyle(queuedAmberColor)
-                        .clipShape(Capsule(style: .continuous))
-                    Text("Runs automatically in order")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Image(systemName: isQueueTrayExpanded ? "chevron.down" : "chevron.up")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if isQueueTrayExpanded {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { idx, turn in
-                            queuedTurnRow(turn: turn, index: idx, allItems: items)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 10)
-                }
-                .frame(maxHeight: 224)
-            }
-        }
-        .background(Color(red: 0.095, green: 0.105, blue: 0.128))
-        .overlay(alignment: .top) {
-            Divider()
-        }
-    }
-
-    private func queuedTurnRow(turn: WorkSessionTurn, index: Int, allItems: [WorkSessionTurn]) -> some View {
-        let isEditing = (editingTurnID == turn.id)
-        let isBusy = (busyTurnID == turn.id)
-        let isNext = (index == 0)
-
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                Text(isNext ? "#1 NEXT" : "#\(index + 1)")
-                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(isNext ? queuedAmberColor : queuedAmberColor.opacity(0.20))
-                    .foregroundStyle(isNext ? Color.black.opacity(0.88) : queuedAmberColor)
-                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-
-                Text(turn.backend)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-
-                Spacer()
-
-                if isBusy {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else if !isEditing {
-                    if allItems.count > 1 {
-                        Button {
-                            moveQueuedTurn(allItems: allItems, index: index, delta: -1)
-                        } label: {
-                            Image(systemName: "chevron.up")
-                                .font(.caption2.weight(.bold))
-                                .frame(width: 24, height: 24)
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(index == 0 || busyTurnID != nil)
-
-                        Button {
-                            moveQueuedTurn(allItems: allItems, index: index, delta: 1)
-                        } label: {
-                            Image(systemName: "chevron.down")
-                                .font(.caption2.weight(.bold))
-                                .frame(width: 24, height: 24)
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(index + 1 >= allItems.count || busyTurnID != nil)
-                    }
-
-                    Button {
-                        editingTurnID = turn.id
-                        editingTurnDraftText = turn.prompt
-                        editingTurnDraftBackend = turn.backend.isEmpty ? selectedBackend : turn.backend
-                        errorMessage = nil
-                    } label: {
-                        Image(systemName: "pencil")
-                            .font(.caption.weight(.semibold))
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(busyTurnID != nil)
-
-                    Button(role: .destructive) {
-                        cancelTurn(turn)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.bold))
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(busyTurnID != nil)
-                }
-            }
-
-            Divider().opacity(0.4)
-
-            if isEditing {
-                queuedTurnInlineEditor(turn)
-            } else {
-                Text(turn.prompt)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(3)
-                    .multilineTextAlignment(.leading)
-            }
-        }
-        .padding(.leading, 12)
-        .padding(.trailing, 9)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(wellSurface)
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(queuedAmberColor.opacity(isNext ? 0.95 : 0.72))
-                .frame(width: 3.5)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .stroke(queuedAmberColor.opacity(isNext ? 0.50 : 0.28), lineWidth: isNext ? 1.25 : 1)
-        )
-    }
-
-    private func queuedTurnInlineEditor(_ turn: WorkSessionTurn) -> some View {
-        let trimmedDraft = editingTurnDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return VStack(alignment: .leading, spacing: 6) {
-            TextField("Edit queued prompt...", text: $editingTurnDraftText, axis: .vertical)
-                .lineLimit(1...4)
-                .textFieldStyle(.plain)
-                .font(.caption)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(cardSurface)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(queuedAmberColor.opacity(0.6), lineWidth: 1)
-                )
-
-            HStack(spacing: 8) {
-                Menu {
-                    ForEach(backendChoices) { backend in
-                        Button {
-                            editingTurnDraftBackend = backend.id
-                        } label: {
-                            let label = backend.available ? backend.name : "\(backend.name) (missing)"
-                            if backend.id == editingTurnDraftBackend {
-                                Label(label, systemImage: "checkmark")
-                            } else {
-                                Text(label)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(editingTurnDraftBackend)
-                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(cardSurface)
-                    .foregroundStyle(.secondary)
-                    .clipShape(Capsule())
-                }
-
-                Spacer()
-
-                Button("Cancel") {
-                    editingTurnID = nil
-                }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button("Save") {
-                    saveEditedTurn(turn)
-                }
-                .font(.caption.weight(.bold))
-                .buttonStyle(.borderedProminent)
-                .tint(.cyan)
-                .controlSize(.small)
-                .disabled(trimmedDraft.isEmpty || busyTurnID != nil)
-            }
-        }
-    }
-
-    // MARK: - Bottom Composer Bar
-
-    private func bottomComposerBar(queuedCount: Int) -> some View {
-        let willQueue = session.isActiveOrQueued
-        let canSend = !trimmedFollowUp.isEmpty && !isSubmitting
-
-        return VStack(spacing: 8) {
-            if let status = speech.statusMessage, !status.isEmpty {
-                Text(status)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-            }
-            WhisperDownloadProgressStrip(horizontalPadding: 16)
-            if let err = speech.errorMessage, !err.isEmpty {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-            }
-
-            HStack(spacing: 8) {
-                if willQueue {
-                    Label("Follow-ups queue in order", systemImage: "clock.arrow.2.circlepath")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(queuedAmberColor)
-                } else {
-                    Label("Continues on \(session.branchDisplayLabel)", systemImage: "arrow.triangle.branch")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                if queuedCount > 0 {
-                    Text("+\(queuedCount) queued")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(queuedAmberColor.opacity(0.20))
-                        .foregroundStyle(queuedAmberColor)
-                        .clipShape(Capsule())
-                }
-
-                Spacer()
-
-                Menu {
-                    ForEach(backendChoices) { backend in
-                        Button {
-                            selectedBackend = backend.id
-                        } label: {
-                            let label = backend.available ? backend.name : "\(backend.name) (missing)"
-                            if backend.id == selectedBackend {
-                                Label(label, systemImage: "checkmark")
-                            } else {
-                                Text(label)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(selectedBackend)
-                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(cardSurface)
-                    .foregroundStyle(.secondary)
-                    .clipShape(Capsule())
-                }
-            }
-            .padding(.horizontal, 16)
-
-            HStack(alignment: .bottom, spacing: 8) {
-                Button {
-                    isComposerFocused = false
-                    speech.toggleRecording(api: api, contextualStrings: [session.repoName, session.branchDisplayLabel]) { transcript in
-                        let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !cleaned.isEmpty else { return }
-                        let current = trimmedFollowUp
-                        if current.isEmpty {
-                            followUpText = cleaned
-                        } else {
-                            followUpText = current + " " + cleaned
-                        }
-                    }
-                } label: {
-                    Group {
-                        if speech.isTranscribing {
-                            ProgressView()
-                                .tint(.cyan)
-                        } else {
-                            Image(systemName: (speech.isRecording || speech.isStarting) ? "stop.circle.fill" : "mic.fill")
-                                .font(.system(size: 18, weight: .semibold))
-                        }
-                    }
-                    .frame(width: 36, height: 36)
-                    .background(speech.isRecording ? Color.red.opacity(0.88) : Color.cyan.opacity(0.18))
-                    .foregroundStyle(speech.isRecording ? Color.white : Color.cyan)
-                    .clipShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isSubmitting)
-
-                TextField(
-                    willQueue ? "Queue a follow-up prompt..." : "Send a follow-up prompt on this branch...",
-                    text: $followUpText,
-                    axis: .vertical
-                )
-                .focused($isComposerFocused)
-                .lineLimit(1...4)
-                .textFieldStyle(.plain)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(cardSurface)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(isComposerFocused ? Color.cyan : Color.white.opacity(0.14), lineWidth: 1)
-                )
-                .disabled(isSubmitting)
-                .accessibilityIdentifier("revue.session.followUpField")
-
-                if willQueue {
-                    Button {
-                        submitFollowUp()
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isSubmitting {
-                                ProgressView()
-                                    .tint(.black)
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "clock.arrow.2.circlepath")
-                                    .font(.system(size: 12.5, weight: .bold))
-                            }
-                            Text(isSubmitting ? "..." : "Queue")
-                                .font(.system(.subheadline, design: .rounded).weight(.bold))
-                        }
-                        .foregroundStyle(Color.black.opacity(0.88))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(queuedAmberColor)
-                    .disabled(!canSend)
-                    .accessibilityIdentifier("revue.session.queueTurnButton")
-                } else {
-                    Button {
-                        submitFollowUp()
-                    } label: {
-                        if isSubmitting {
-                            ProgressView()
-                                .frame(width: 36, height: 36)
-                        } else {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 32))
-                                .foregroundStyle(canSend ? Color.cyan : Color.secondary)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .accessibilityIdentifier("revue.session.sendTurnButton")
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 10)
-        }
-        .padding(.top, 8)
-        .background(.bar)
-    }
-
-    // MARK: - Helpers & Actions
-
-    private func statusColor(for status: String) -> Color {
-        switch status {
-        case "running": return .cyan
-        case "queued": return queuedAmberColor
-        case "completed", "succeeded": return .green
-        case "failed": return .red
-        case "cancelled": return .secondary
-        default: return .secondary
-        }
-    }
-
-    private func statusBadge(for status: String, position: Int) -> some View {
-        let color = statusColor(for: status)
-        let label: String
-        if status == "queued" && position > 0 {
-            label = position == 1 ? "#1 NEXT" : "QUEUED #\(position)"
-        } else {
-            label = status.uppercased()
-        }
-        return Text(label)
-            .font(.system(size: 10, weight: .heavy, design: .monospaced))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2.5)
-            .background(color.opacity(0.22))
-            .foregroundStyle(color)
-            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-    }
+    // MARK: - Actions & Polling
 
     private func applyUpdated(_ updated: WorkSession) {
         session = updated
@@ -1215,7 +1393,9 @@ struct WorkSessionDetailView: View {
             do {
                 try await api.deleteWorkSession(sessionId: sid, removeWorktree: removeWorktree)
                 onSessionDeleted(sid)
-                dismiss()
+                if !embeddedInSplitView {
+                    dismiss()
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }
