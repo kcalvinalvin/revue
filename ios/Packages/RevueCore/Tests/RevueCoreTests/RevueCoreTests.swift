@@ -3997,6 +3997,104 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(reorderedSess.queuedDisplayPrompt, "Waiting follow-up")
     }
 
+    func testPushModelsDecodeValidationAndBlockingRules() throws {
+        let statusJSON = """
+        {
+          "reviewId": "rev_e836f62ad13b15ad",
+          "repoName": "utreexod-flatutreexo-pruned-fixes",
+          "branch": "2026-12-08-fix-flatutreexo-pruned-bugs",
+          "baseRef": "origin/main",
+          "baseSha": "6b7da567",
+          "headSha": "e9ae0226e949fdedcf65896a41049e19918428ec",
+          "shortHead": "e9ae0226e9",
+          "registered": true,
+          "commitCount": 3,
+          "approved": 0,
+          "rejected": 0,
+          "pending": 3,
+          "allApproved": false,
+          "commits": [
+            {"sha": "ad95a4b8", "shortSha": "ad95a4b8", "subject": "fix 1", "decision": "undecided"}
+          ],
+          "githubUser": "kcalvinalvin",
+          "ghAvailable": true,
+          "upstreamRepo": "utreexo/utreexod",
+          "upstreamBaseBranch": "main",
+          "defaultRemote": "calvin",
+          "remotes": [
+            {
+              "name": "calvin",
+              "url": "git@github.com:kcalvinalvin/utreexod.git",
+              "host": "github.com",
+              "githubRepo": "kcalvinalvin/utreexod",
+              "allowed": true,
+              "isForkMatch": true,
+              "isDefault": true,
+              "remoteBranch": "2026-12-08-fix-flatutreexo-pruned-bugs",
+              "branchExists": false,
+              "pushKind": "new_branch",
+              "compareUrl": "https://github.com/utreexo/utreexod/compare/main...kcalvinalvin:utreexod:2026-12-08-fix-flatutreexo-pruned-bugs?expand=1"
+            }
+          ],
+          "suggestedPrTitle": "Fix flatutreexo pruned bugs"
+        }
+        """
+        let status = try JSONDecoder().decode(PushStatus.self, from: Data(statusJSON.utf8))
+        XCTAssertEqual(status.defaultRemote, "calvin")
+        XCTAssertEqual(status.remotes.first?.displayRepoLabel, "kcalvinalvin/utreexod")
+        XCTAssertEqual(PushWorkflowHelper.pushKindLabel(status.remotes[0]), "New Remote Branch")
+        XCTAssertNil(PushWorkflowHelper.blockingReason(
+            status: status,
+            selectedRemote: status.remotes.first,
+            remoteBranch: status.branch,
+            allowRejected: false
+        ))
+
+        // Flag-injection & invalid branch names rejected client-side.
+        XCTAssertNotNil(PushWorkflowHelper.validateRemoteBranchName("--delete"))
+        XCTAssertNotNil(PushWorkflowHelper.validateRemoteBranchName("a..b"))
+        XCTAssertNotNil(PushWorkflowHelper.validateRemoteBranchName("HEAD"))
+        XCTAssertNil(PushWorkflowHelper.validateRemoteBranchName("fix/pruned-bugs"))
+        XCTAssertTrue(PushWorkflowHelper.isDefaultBranch("main"))
+        XCTAssertFalse(PushWorkflowHelper.isDefaultBranch("2026-12-08-fix-flatutreexo-pruned-bugs"))
+
+        // Active agent edits or rejected commits block pushing unless overridden.
+        let busyStatus = PushStatus(
+            reviewId: "rev_1", repoName: "r", branch: "feat", baseRef: "origin/main",
+            baseSha: "aaa", headSha: "bbb", shortHead: "bbb", activeAgentEdits: 1, remotes: status.remotes
+        )
+        XCTAssertNotNil(PushWorkflowHelper.blockingReason(
+            status: busyStatus, selectedRemote: status.remotes.first, remoteBranch: "feat", allowRejected: true
+        ))
+
+        let rejStatus = PushStatus(
+            reviewId: "rev_1", repoName: "r", branch: "feat", baseRef: "origin/main",
+            baseSha: "aaa", headSha: "bbb", shortHead: "bbb", rejected: 1, remotes: status.remotes
+        )
+        XCTAssertNotNil(PushWorkflowHelper.blockingReason(
+            status: rejStatus, selectedRemote: status.remotes.first, remoteBranch: "feat", allowRejected: false
+        ))
+        XCTAssertNil(PushWorkflowHelper.blockingReason(
+            status: rejStatus, selectedRemote: status.remotes.first, remoteBranch: "feat", allowRejected: true
+        ))
+
+        // Summary pushed / needsRepush helpers.
+        let pushedSummary = ReviewSummary(
+            id: "rev_1", repoName: "r", repoPath: "/tmp/r", branch: "feat", baseRef: "origin/main",
+            headSha: "abc123", shortHead: "abc123", commitCount: 1, approved: 1, rejected: 0, pending: 0,
+            registered: true, updatedAt: "", lastPushedSha: "abc123", prNumber: 470, prUrl: "https://github.com/utreexo/utreexod/pull/470", prState: "OPEN"
+        )
+        XCTAssertTrue(pushedSummary.isPushedUpToDate)
+        XCTAssertFalse(pushedSummary.needsRepush)
+
+        let staleSummary = ReviewSummary(
+            id: "rev_1", repoName: "r", repoPath: "/tmp/r", branch: "feat", baseRef: "origin/main",
+            headSha: "def456", shortHead: "def456", commitCount: 1, approved: 0, rejected: 0, pending: 1,
+            registered: true, updatedAt: "", lastPushedSha: "abc123"
+        )
+        XCTAssertFalse(staleSummary.isPushedUpToDate)
+        XCTAssertTrue(staleSummary.needsRepush)
+    }
 
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
@@ -4038,5 +4136,6 @@ final class RevueCoreTests: XCTestCase {
         ("testQueuePartitioningCompactLocationsAndPreviewFormatting", testQueuePartitioningCompactLocationsAndPreviewFormatting),
         ("testDictationPreferencesDefaultsAndWhisperPromptCleanup", testDictationPreferencesDefaultsAndWhisperPromptCleanup),
         ("testWorkSessionModelsDecodePartitionOrderAndBranchPreview", testWorkSessionModelsDecodePartitionOrderAndBranchPreview),
+        ("testPushModelsDecodeValidationAndBlockingRules", testPushModelsDecodeValidationAndBlockingRules),
     ]
 }

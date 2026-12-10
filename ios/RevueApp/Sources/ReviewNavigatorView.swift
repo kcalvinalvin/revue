@@ -73,6 +73,8 @@ struct ReviewNavigatorView: View {
     let hasExpandedContext: Bool
     let showDecisionBadges: Bool
     let canPush: Bool
+    let pushButtonTitle: String
+    let pushButtonAccentGreen: Bool
     let isLightTheme: Bool
 
     let onSelectCommit: @MainActor (Int) -> Void
@@ -106,6 +108,8 @@ struct ReviewNavigatorView: View {
         hasExpandedContext: Bool,
         showDecisionBadges: Bool,
         canPush: Bool,
+        pushButtonTitle: String = "Push to GitHub...",
+        pushButtonAccentGreen: Bool = true,
         isLightTheme: Bool,
         onSelectCommit: @escaping @MainActor (Int) -> Void,
         onSelectFile: @escaping @MainActor (Int) -> Void,
@@ -134,6 +138,8 @@ struct ReviewNavigatorView: View {
         self.hasExpandedContext = hasExpandedContext
         self.showDecisionBadges = showDecisionBadges
         self.canPush = canPush
+        self.pushButtonTitle = pushButtonTitle
+        self.pushButtonAccentGreen = pushButtonAccentGreen
         self.isLightTheme = isLightTheme
         self.onSelectCommit = onSelectCommit
         self.onSelectFile = onSelectFile
@@ -285,13 +291,13 @@ struct ReviewNavigatorView: View {
                     onClose()
                     onOpenPush()
                 } label: {
-                    Label("All Commits Approved — Push Branch", systemImage: "arrow.up.circle.fill")
+                    Label(pushButtonTitle, systemImage: "arrow.up.circle.fill")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.green)
+                .tint(pushButtonAccentGreen ? .green : accentColor)
                 .padding(12)
                 .accessibilityIdentifier("revue.navigator.pushButton")
             }

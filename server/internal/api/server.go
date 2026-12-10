@@ -89,12 +89,15 @@ func NewServer(cfg Config) *Server {
 	s.mux.HandleFunc("GET /v1/reviews", s.handleListReviews)
 	s.mux.HandleFunc("POST /v1/reviews/register", s.handleRegisterReview)
 	s.mux.HandleFunc("GET /v1/reviews/{id}", s.handleGetReview)
+	s.mux.HandleFunc("DELETE /v1/reviews/{id}", s.handleUnregisterReview)
 	s.mux.HandleFunc("GET /v1/reviews/{id}/compare-targets", s.handleListCompareTargets)
 	s.mux.HandleFunc("GET /v1/reviews/{id}/compare", s.handleCompareReview)
 	s.mux.HandleFunc("GET /v1/reviews/{id}/file", s.handleGetFile)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/ask", s.handleAsk)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/decide", s.handleDecide)
+	s.mux.HandleFunc("GET /v1/reviews/{id}/push-status", s.handleGetPushStatus)
 	s.mux.HandleFunc("POST /v1/reviews/{id}/push", s.handlePush)
+	s.mux.HandleFunc("POST /v1/reviews/{id}/pull-request", s.handleCreatePullRequest)
 
 	// Stage 3 line comments & live agent commit editing endpoints
 	s.mux.HandleFunc("GET /v1/agent/backends", s.handleListAgentBackends)
@@ -462,26 +465,104 @@ func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rec)
 }
 
+func (s *Server) handleUnregisterReview(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.cfg.Reviews.Unregister(id); err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	s.Publish("review_unregistered", id)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "unregistered", "id": id})
+}
+
+func (s *Server) handleGetPushStatus(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	q := r.URL.Query()
+	refresh := true
+	if raw := strings.TrimSpace(q.Get("refresh")); raw != "" {
+		refresh = raw != "false" && raw != "0"
+	}
+	status, err := s.cfg.Reviews.GetPushStatus(r.Context(), id, review.PushStatusOptions{
+		Remote:       strings.TrimSpace(q.Get("remote")),
+		RemoteBranch: strings.TrimSpace(q.Get("remoteBranch")),
+		Refresh:      refresh,
+	})
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	if s.cfg.AgentEdits != nil {
+		if reg, err := s.cfg.Reviews.ResolveReview(r.Context(), id); err == nil {
+			if s.cfg.AgentEdits.IsCheckoutBusy(reg.RepoPath) {
+				status.ActiveAgentEdits = 1
+				status.Warnings = append([]string{"An agent edit or work session is currently active on this checkout. Wait for it to finish before pushing."}, status.Warnings...)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
 func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Reviews == nil {
 		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
 		return
 	}
 	id := r.PathValue("id")
-	var req struct {
-		ExpectedHeadSHA string `json:"expectedHeadSha"`
-	}
+	var req review.PushOptions
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	out, err := s.cfg.Reviews.Push(r.Context(), id, req.ExpectedHeadSHA)
+	if s.cfg.AgentEdits != nil {
+		if reg, err := s.cfg.Reviews.ResolveReview(r.Context(), id); err == nil {
+			if s.cfg.AgentEdits.IsCheckoutBusy(reg.RepoPath) {
+				writeReviewError(w, agentedit.ErrEditInProgress)
+				return
+			}
+		}
+	}
+	// Preserve strict legacy contract for minimal {"expectedHeadSha":"..."} callers;
+	// modern Push sheet callers pass remote / allowUnapproved explicitly.
+	isLegacyMinimal := req.Remote == "" && req.RemoteBranch == "" && !req.AllowUnapproved && !req.ApproveAll && !req.ForceWithLease && req.SetUpstream == nil
+	if isLegacyMinimal {
+		req.RequireAllApproved = true
+		req.ForceWithLease = true
+	}
+	res, err := s.cfg.Reviews.PushWithOptions(r.Context(), id, req)
 	if err != nil {
 		writeReviewError(w, err)
 		return
 	}
 	s.Publish("branch_pushed", id)
-	writeJSON(w, http.StatusOK, map[string]any{"status": "pushed", "output": out})
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleCreatePullRequest(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	var req review.CreatePRRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	pr, err := s.cfg.Reviews.CreatePullRequest(r.Context(), id, req)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	s.Publish("pull_request_created", id)
+	writeJSON(w, http.StatusOK, pr)
 }
 
 func (s *Server) handleListAgentBackends(w http.ResponseWriter, r *http.Request) {
@@ -1153,11 +1234,11 @@ func (s *Server) handleReorderSessionTurns(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, sess)
 }
 
-
 func writeReviewError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, review.ErrReviewNotFound),
 		errors.Is(err, review.ErrCommentNotFound),
+		errors.Is(err, review.ErrRemoteNotFound),
 		errors.Is(err, agentedit.ErrJobNotFound),
 		errors.Is(err, agentedit.ErrQuestionNotFound),
 		errors.Is(err, agentedit.ErrSessionNotFound),
@@ -1167,9 +1248,14 @@ func writeReviewError(w http.ResponseWriter, err error) {
 		errors.Is(err, review.ErrRepoNotAllowed),
 		errors.Is(err, outbound.ErrPushHostDenied):
 		http.Error(w, err.Error(), http.StatusForbidden)
+	case errors.Is(err, review.ErrGHUnavailable):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 	case errors.Is(err, review.ErrHeadMoved),
 		errors.Is(err, review.ErrCommitNotInBranch),
 		errors.Is(err, review.ErrNotAllApproved),
+		errors.Is(err, review.ErrForcePushRequired),
+		errors.Is(err, review.ErrRejectedCommits),
+		errors.Is(err, review.ErrPRBranchNotPushed),
 		errors.Is(err, review.ErrCommentRunning),
 		errors.Is(err, agentedit.ErrEditInProgress),
 		errors.Is(err, agentedit.ErrWorktreeDirty),

@@ -50,6 +50,14 @@ type ReviewSummary struct {
 	RunningQuestions int    `json:"runningQuestions,omitempty"`
 	QueuedEdits      int    `json:"queuedEdits,omitempty"`
 	QueuedQuestions  int    `json:"queuedQuestions,omitempty"`
+	LastPushedAt     string `json:"lastPushedAt,omitempty"`
+	LastPushedSHA    string `json:"lastPushedSha,omitempty"`
+	LastPushedRemote string `json:"lastPushedRemote,omitempty"`
+	LastPushedBranch string `json:"lastPushedBranch,omitempty"`
+	LastPushedURL    string `json:"lastPushedUrl,omitempty"`
+	PRNumber         int    `json:"prNumber,omitempty"`
+	PRURL            string `json:"prUrl,omitempty"`
+	PRState          string `json:"prState,omitempty"`
 }
 
 // CommitWithState extends diff.Commit with its content-addressed key and current decision.
@@ -59,16 +67,24 @@ type CommitWithState struct {
 	Decision  string `json:"decision"` // undecided, yes, no
 }
 
-// PushInfo describes the remote target for the Push Card.
+// PushInfo describes the remote target for the Push Card and quick status bar.
 type PushInfo struct {
-	Remote    string `json:"remote"`
-	RemoteURL string `json:"remoteUrl"`
-	Host      string `json:"host"`
-	Branch    string `json:"branch"`
-	HeadSHA   string `json:"headSha"`
-	Rewrites  bool   `json:"rewrites"`
-	Allowed   bool   `json:"allowed"`
-	Ready     bool   `json:"ready"`
+	Remote           string `json:"remote"`
+	RemoteURL        string `json:"remoteUrl"`
+	Host             string `json:"host"`
+	GitHubRepo       string `json:"githubRepo,omitempty"`
+	Branch           string `json:"branch"`
+	HeadSHA          string `json:"headSha"`
+	Rewrites         bool   `json:"rewrites"`
+	Allowed          bool   `json:"allowed"`
+	Ready            bool   `json:"ready"`
+	LastPushedAt     string `json:"lastPushedAt,omitempty"`
+	LastPushedSHA    string `json:"lastPushedSha,omitempty"`
+	LastPushedRemote string `json:"lastPushedRemote,omitempty"`
+	LastPushedBranch string `json:"lastPushedBranch,omitempty"`
+	PRNumber         int    `json:"prNumber,omitempty"`
+	PRURL            string `json:"prUrl,omitempty"`
+	PRState          string `json:"prState,omitempty"`
 }
 
 // ReviewDetail is returned by GET /v1/reviews/{id}.
@@ -130,7 +146,13 @@ type Manager struct {
 	SensitivePaths map[string]bool
 	Guard          *outbound.Guard
 
-	mu sync.Mutex
+	mu                sync.Mutex
+	ghRunner          func(ctx context.Context, repoDir string, args ...string) ([]byte, error)
+	gitNetworkRunner  func(ctx context.Context, repoDir string, args ...string) (string, error)
+	ghUserCache       string
+	ghAvailCache      bool
+	ghUserCheckedAt   time.Time
+	allowLocalRemotes bool
 }
 
 // NewManager initializes a Manager and ensures StateDir exists.
@@ -371,11 +393,27 @@ func (m *Manager) ListReviews(ctx context.Context) ([]ReviewSummary, error) {
 		}
 	}
 
+	m.mu.Lock()
+	pushRecords, _ := m.loadPushRecordsLocked()
+	m.mu.Unlock()
+
 	var out []ReviewSummary
 	for _, e := range entries {
 		sum, err := m.summarize(ctx, e.reg, e.isReg)
 		if err != nil {
 			continue
+		}
+		if pr, ok := pushRecords[sum.ID]; ok {
+			sum.LastPushedAt = pr.PushedAt
+			sum.LastPushedSHA = pr.HeadSHA
+			sum.LastPushedRemote = pr.Remote
+			sum.LastPushedBranch = pr.RemoteBranch
+			sum.LastPushedURL = pr.BranchURL
+			if pr.PullRequest != nil {
+				sum.PRNumber = pr.PullRequest.Number
+				sum.PRURL = pr.PullRequest.URL
+				sum.PRState = pr.PullRequest.State
+			}
 		}
 		out = append(out, sum)
 	}
@@ -395,15 +433,20 @@ func (m *Manager) ListReviews(ctx context.Context) ([]ReviewSummary, error) {
 
 // ResolveReview locates the RegisteredReview metadata for id.
 func (m *Manager) ResolveReview(ctx context.Context, id string) (RegisteredReview, error) {
+	reg, _, err := m.resolveReviewWithFlag(ctx, id)
+	return reg, err
+}
+
+func (m *Manager) resolveReviewWithFlag(ctx context.Context, id string) (RegisteredReview, bool, error) {
 	m.mu.Lock()
 	registered, _ := m.loadInboxLocked()
 	m.mu.Unlock()
 	for _, r := range registered {
 		if r.ID == id {
 			if m.isSensitive(r.RepoPath) {
-				return RegisteredReview{}, ErrSensitiveRefused
+				return RegisteredReview{}, false, ErrSensitiveRefused
 			}
-			return r, nil
+			return r, true, nil
 		}
 	}
 
@@ -427,7 +470,7 @@ func (m *Manager) ResolveReview(ctx context.Context, id string) (RegisteredRevie
 			}
 			if StableReviewID(repoPath, branch) == id {
 				if m.isSensitive(repoPath) {
-					return RegisteredReview{}, ErrSensitiveRefused
+					return RegisteredReview{}, false, ErrSensitiveRefused
 				}
 				return RegisteredReview{
 					ID:       id,
@@ -435,11 +478,11 @@ func (m *Manager) ResolveReview(ctx context.Context, id string) (RegisteredRevie
 					RepoPath: repoPath,
 					Branch:   branch,
 					BaseRef:  detectBaseRef(ctx, repoPath, branch),
-				}, nil
+				}, false, nil
 			}
 		}
 	}
-	return RegisteredReview{}, ErrReviewNotFound
+	return RegisteredReview{}, false, ErrReviewNotFound
 }
 
 // LoadReview returns the full Stage 2 diff, commit keys, decisions, and push readiness for id.
@@ -589,48 +632,17 @@ func (m *Manager) Decide(ctx context.Context, id, opID, sha, decision string, se
 	return &rec, nil
 }
 
-// Push executes a safe `git push --force-with-lease` after checking approvals, HEAD, and push-host allowlist.
+// Push executes a safe push using the legacy contract (all commits approved, smart default remote).
 func (m *Manager) Push(ctx context.Context, id, expectedHeadSHA string) (string, error) {
-	detail, err := m.LoadReview(ctx, id)
+	res, err := m.PushWithOptions(ctx, id, PushOptions{
+		ExpectedHeadSHA:    expectedHeadSHA,
+		ForceWithLease:     true,
+		RequireAllApproved: true,
+	})
 	if err != nil {
 		return "", err
 	}
-	if detail.HeadSHA != expectedHeadSHA {
-		return "", fmt.Errorf("%w: expected %s, current %s", ErrHeadMoved, expectedHeadSHA, detail.HeadSHA)
-	}
-	if detail.Push == nil || !detail.Push.Ready {
-		return "", ErrNotAllApproved
-	}
-	if !detail.Push.Allowed {
-		return "", fmt.Errorf("%w: %s", outbound.ErrPushHostDenied, detail.Push.Host)
-	}
-
-	out, err := gitOut(ctx, detail.RepoPath, "push", "--force-with-lease", detail.Push.Remote, detail.Branch)
-	if err != nil {
-		return "", err
-	}
-
-	m.mu.Lock()
-	_ = m.appendDecisionLocked(detail.RepoPath, DecisionRecord{
-		OpID:      fmt.Sprintf("push_%d", time.Now().UnixNano()),
-		At:        time.Now().UTC().Format(time.RFC3339),
-		ReviewID:  id,
-		RepoPath:  detail.RepoPath,
-		Branch:    detail.Branch,
-		CommitKey: detail.HeadSHA,
-		SHA:       detail.HeadSHA,
-		Decision:  "push",
-	})
-	_ = m.recordHeadLocked(detail.RepoPath, HeadHistoryRecord{
-		At:       time.Now().UTC().Format(time.RFC3339),
-		ReviewID: id,
-		Branch:   detail.Branch,
-		HeadSHA:  detail.HeadSHA,
-		BaseSHA:  detail.BaseSHA,
-		Event:    "push",
-	})
-	m.mu.Unlock()
-	return out, nil
+	return res.Output, nil
 }
 
 // ReadFileAtCommit returns the full syntax-highlighted file at sha:relPath.
@@ -845,35 +857,86 @@ func (m *Manager) summarize(ctx context.Context, reg RegisteredReview, isReg boo
 }
 
 func (m *Manager) buildPushInfo(ctx context.Context, reg RegisteredReview, headSHA string, allApproved bool) *PushInfo {
-	remote := "origin"
-	if r, err := gitOut(ctx, reg.RepoPath, "config", "--get", "branch."+reg.Branch+".remote"); err == nil && r != "" {
-		remote = r
+	m.mu.Lock()
+	savedPush, hasSaved := m.getPushRecordLocked(reg.ID)
+	m.mu.Unlock()
+
+	ghUser, _ := m.detectGitHubUser(ctx, reg.RepoPath)
+	remoteNames := listGitRemotes(ctx, reg.RepoPath)
+	trackedRemote, _ := gitOut(ctx, reg.RepoPath, "config", "--get", "branch."+reg.Branch+".remote")
+	trackedMergeRaw, _ := gitOut(ctx, reg.RepoPath, "config", "--get", "branch."+reg.Branch+".merge")
+	trackedMerge := strings.TrimPrefix(trackedMergeRaw, "refs/heads/")
+	originURL, _ := gitOut(ctx, reg.RepoPath, "remote", "get-url", "origin")
+	_, originRepoName, _ := ParseGitHubRepo(originURL)
+
+	targets := make([]PushRemoteTarget, 0, len(remoteNames))
+	for _, name := range remoteNames {
+		u, err := gitOut(ctx, reg.RepoPath, "remote", "get-url", name)
+		if err != nil || u == "" {
+			continue
+		}
+		host, _ := outbound.ExtractRemoteHost(u)
+		owner, repoName, isGH := ParseGitHubRepo(u)
+		ghSlug := ""
+		if isGH {
+			ghSlug = owner + "/" + repoName
+		}
+		allowed := m.isRemoteURLAllowed(reg.RepoPath, u, host)
+		isTrackedFeature := trackedRemote == name && trackedMerge != "" &&
+			(trackedMerge == reg.Branch || (!isDefaultBranchName(trackedMerge) && !isDefaultBranchName(reg.Branch)))
+		isForkMatch := ghUser != "" && isGH && strings.EqualFold(owner, ghUser) &&
+			(originRepoName == "" || strings.EqualFold(repoName, originRepoName))
+		targets = append(targets, PushRemoteTarget{
+			Name:              name,
+			URL:               u,
+			Host:              host,
+			GitHubRepo:        ghSlug,
+			Allowed:           allowed,
+			IsTrackedUpstream: isTrackedFeature,
+			IsForkMatch:       isForkMatch,
+		})
 	}
-	remoteURL, err := gitOut(ctx, reg.RepoPath, "remote", "get-url", remote)
-	if err != nil || remoteURL == "" {
+	chosenName := pickDefaultPushRemote(targets, savedPush, hasSaved, ghUser)
+	var chosen *PushRemoteTarget
+	for i := range targets {
+		if targets[i].Name == chosenName {
+			cp := targets[i]
+			chosen = &cp
+			break
+		}
+	}
+	if chosen == nil {
 		return nil
 	}
-	host, _ := outbound.ExtractRemoteHost(remoteURL)
-	allowed := strings.EqualFold(host, "github.com")
-	if m.Guard != nil {
-		allowed = (m.Guard.CheckPushRemote(reg.RepoPath, remoteURL) == nil)
-	}
 	rewrites := false
-	if remoteSHA, err := gitOut(ctx, reg.RepoPath, "rev-parse", "--verify", "refs/remotes/"+remote+"/"+reg.Branch); err == nil && remoteSHA != "" {
+	if remoteSHA, err := gitOut(ctx, reg.RepoPath, "rev-parse", "--verify", "refs/remotes/"+chosen.Name+"/"+reg.Branch); err == nil && remoteSHA != "" {
 		if _, err := gitOut(ctx, reg.RepoPath, "merge-base", "--is-ancestor", remoteSHA, headSHA); err != nil {
 			rewrites = true
 		}
 	}
-	return &PushInfo{
-		Remote:    remote,
-		RemoteURL: remoteURL,
-		Host:      host,
-		Branch:    reg.Branch,
-		HeadSHA:   headSHA,
-		Rewrites:  rewrites,
-		Allowed:   allowed,
-		Ready:     allApproved && allowed,
+	info := &PushInfo{
+		Remote:     chosen.Name,
+		RemoteURL:  chosen.URL,
+		Host:       chosen.Host,
+		GitHubRepo: chosen.GitHubRepo,
+		Branch:     reg.Branch,
+		HeadSHA:    headSHA,
+		Rewrites:   rewrites,
+		Allowed:    chosen.Allowed,
+		Ready:      allApproved && chosen.Allowed,
 	}
+	if hasSaved {
+		info.LastPushedAt = savedPush.PushedAt
+		info.LastPushedSHA = savedPush.HeadSHA
+		info.LastPushedRemote = savedPush.Remote
+		info.LastPushedBranch = savedPush.RemoteBranch
+		if savedPush.PullRequest != nil {
+			info.PRNumber = savedPush.PullRequest.Number
+			info.PRURL = savedPush.PullRequest.URL
+			info.PRState = savedPush.PullRequest.State
+		}
+	}
+	return info
 }
 
 type effectiveDecisions struct {

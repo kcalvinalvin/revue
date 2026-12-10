@@ -161,6 +161,112 @@ final class RevueAPIClient: Sendable {
         return resp.output ?? resp.status
     }
 
+    func getPushStatus(
+        reviewId: String,
+        remote: String? = nil,
+        remoteBranch: String? = nil,
+        refresh: Bool = true
+    ) async throws -> PushStatus {
+        var query: [URLQueryItem] = [
+            URLQueryItem(name: "refresh", value: refresh ? "true" : "false"),
+        ]
+        if let remote, !remote.isEmpty {
+            query.append(URLQueryItem(name: "remote", value: remote))
+        }
+        if let remoteBranch, !remoteBranch.isEmpty {
+            query.append(URLQueryItem(name: "remoteBranch", value: remoteBranch))
+        }
+        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/push-status", query: query), timeoutInterval: 20)
+        return try await decode(PushStatus.self, from: req)
+    }
+
+    func pushBranch(
+        reviewId: String,
+        expectedHeadSha: String,
+        remote: String,
+        remoteBranch: String,
+        forceWithLease: Bool,
+        expectedRemoteSha: String? = nil,
+        setUpstream: Bool? = nil,
+        approveAll: Bool = false,
+        allowUnapproved: Bool = true,
+        allowRejected: Bool = false
+    ) async throws -> PushResult {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/push"), timeoutInterval: 60)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct PushBranchBody: Encodable {
+            let expectedHeadSha: String
+            let remote: String
+            let remoteBranch: String
+            let forceWithLease: Bool
+            let expectedRemoteSha: String?
+            let setUpstream: Bool?
+            let approveAll: Bool
+            let allowUnapproved: Bool
+            let allowRejected: Bool
+        }
+        req.httpBody = try JSONEncoder().encode(PushBranchBody(
+            expectedHeadSha: expectedHeadSha,
+            remote: remote,
+            remoteBranch: remoteBranch,
+            forceWithLease: forceWithLease,
+            expectedRemoteSha: expectedRemoteSha,
+            setUpstream: setUpstream,
+            approveAll: approveAll,
+            allowUnapproved: allowUnapproved,
+            allowRejected: allowRejected
+        ))
+        return try await decode(PushResult.self, from: req)
+    }
+
+    func createPullRequest(
+        reviewId: String,
+        remote: String,
+        remoteBranch: String,
+        baseRepo: String,
+        baseBranch: String,
+        title: String,
+        body: String,
+        draft: Bool
+    ) async throws -> PullRequestInfo {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/pull-request"), timeoutInterval: 45)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct CreatePRBody: Encodable {
+            let remote: String
+            let remoteBranch: String
+            let baseRepo: String
+            let baseBranch: String
+            let title: String
+            let body: String
+            let draft: Bool
+        }
+        req.httpBody = try JSONEncoder().encode(CreatePRBody(
+            remote: remote,
+            remoteBranch: remoteBranch,
+            baseRepo: baseRepo,
+            baseBranch: baseBranch,
+            title: title,
+            body: body,
+            draft: draft
+        ))
+        return try await decode(PullRequestInfo.self, from: req)
+    }
+
+    func unregisterReview(reviewId: String) async throws {
+        var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)"), timeoutInterval: 15)
+        req.httpMethod = "DELETE"
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw RevueAPIError(message: "Invalid HTTP response")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw RevueAPIError(message: "Remove from Sent failed (HTTP \(http.statusCode)): \(msg)")
+        }
+    }
+
     // MARK: - Line Comments & Live Agent Commit Editing
 
     func listAgentBackends() async throws -> AgentBackendsResponse {

@@ -158,6 +158,24 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
     public let runningQuestions: Int
     public let queuedEdits: Int
     public let queuedQuestions: Int
+    public let lastPushedAt: String?
+    public let lastPushedSha: String?
+    public let lastPushedRemote: String?
+    public let lastPushedBranch: String?
+    public let lastPushedUrl: String?
+    public let prNumber: Int?
+    public let prUrl: String?
+    public let prState: String?
+
+    public var isPushedUpToDate: Bool {
+        guard let pushed = lastPushedSha, !pushed.isEmpty else { return false }
+        return pushed == headSha
+    }
+
+    public var needsRepush: Bool {
+        guard let pushed = lastPushedSha, !pushed.isEmpty else { return false }
+        return pushed != headSha
+    }
 
     public var hasRunningAgents: Bool {
         runningEdits > 0 || runningQuestions > 0
@@ -190,7 +208,15 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
         runningEdits: Int = 0,
         runningQuestions: Int = 0,
         queuedEdits: Int = 0,
-        queuedQuestions: Int = 0
+        queuedQuestions: Int = 0,
+        lastPushedAt: String? = nil,
+        lastPushedSha: String? = nil,
+        lastPushedRemote: String? = nil,
+        lastPushedBranch: String? = nil,
+        lastPushedUrl: String? = nil,
+        prNumber: Int? = nil,
+        prUrl: String? = nil,
+        prState: String? = nil
     ) {
         self.id = id
         self.repoName = repoName
@@ -211,6 +237,14 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
         self.runningQuestions = runningQuestions
         self.queuedEdits = queuedEdits
         self.queuedQuestions = queuedQuestions
+        self.lastPushedAt = lastPushedAt
+        self.lastPushedSha = lastPushedSha
+        self.lastPushedRemote = lastPushedRemote
+        self.lastPushedBranch = lastPushedBranch
+        self.lastPushedUrl = lastPushedUrl
+        self.prNumber = prNumber
+        self.prUrl = prUrl
+        self.prState = prState
     }
 
     public init(from decoder: Decoder) throws {
@@ -234,6 +268,14 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
         self.runningQuestions = try c.decodeIfPresent(Int.self, forKey: .runningQuestions) ?? 0
         self.queuedEdits = try c.decodeIfPresent(Int.self, forKey: .queuedEdits) ?? 0
         self.queuedQuestions = try c.decodeIfPresent(Int.self, forKey: .queuedQuestions) ?? 0
+        self.lastPushedAt = try c.decodeIfPresent(String.self, forKey: .lastPushedAt)
+        self.lastPushedSha = try c.decodeIfPresent(String.self, forKey: .lastPushedSha)
+        self.lastPushedRemote = try c.decodeIfPresent(String.self, forKey: .lastPushedRemote)
+        self.lastPushedBranch = try c.decodeIfPresent(String.self, forKey: .lastPushedBranch)
+        self.lastPushedUrl = try c.decodeIfPresent(String.self, forKey: .lastPushedUrl)
+        self.prNumber = try c.decodeIfPresent(Int.self, forKey: .prNumber)
+        self.prUrl = try c.decodeIfPresent(String.self, forKey: .prUrl)
+        self.prState = try c.decodeIfPresent(String.self, forKey: .prState)
     }
 }
 
@@ -261,11 +303,80 @@ public struct PushInfo: Codable, Equatable, Sendable {
     public let remote: String
     public let remoteUrl: String
     public let host: String
+    public let githubRepo: String?
     public let branch: String
     public let headSha: String
     public let rewrites: Bool
     public let allowed: Bool
     public let ready: Bool
+    public let lastPushedAt: String?
+    public let lastPushedSha: String?
+    public let lastPushedRemote: String?
+    public let lastPushedBranch: String?
+    public let prNumber: Int?
+    public let prUrl: String?
+    public let prState: String?
+
+    public var isPushedUpToDate: Bool {
+        guard let pushed = lastPushedSha, !pushed.isEmpty else { return false }
+        return pushed == headSha
+    }
+
+    public init(
+        remote: String,
+        remoteUrl: String,
+        host: String,
+        githubRepo: String? = nil,
+        branch: String,
+        headSha: String,
+        rewrites: Bool,
+        allowed: Bool,
+        ready: Bool,
+        lastPushedAt: String? = nil,
+        lastPushedSha: String? = nil,
+        lastPushedRemote: String? = nil,
+        lastPushedBranch: String? = nil,
+        prNumber: Int? = nil,
+        prUrl: String? = nil,
+        prState: String? = nil
+    ) {
+        self.remote = remote
+        self.remoteUrl = remoteUrl
+        self.host = host
+        self.githubRepo = githubRepo
+        self.branch = branch
+        self.headSha = headSha
+        self.rewrites = rewrites
+        self.allowed = allowed
+        self.ready = ready
+        self.lastPushedAt = lastPushedAt
+        self.lastPushedSha = lastPushedSha
+        self.lastPushedRemote = lastPushedRemote
+        self.lastPushedBranch = lastPushedBranch
+        self.prNumber = prNumber
+        self.prUrl = prUrl
+        self.prState = prState
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.remote = try c.decode(String.self, forKey: .remote)
+        self.remoteUrl = try c.decode(String.self, forKey: .remoteUrl)
+        self.host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        self.githubRepo = try c.decodeIfPresent(String.self, forKey: .githubRepo)
+        self.branch = try c.decode(String.self, forKey: .branch)
+        self.headSha = try c.decode(String.self, forKey: .headSha)
+        self.rewrites = try c.decodeIfPresent(Bool.self, forKey: .rewrites) ?? false
+        self.allowed = try c.decodeIfPresent(Bool.self, forKey: .allowed) ?? false
+        self.ready = try c.decodeIfPresent(Bool.self, forKey: .ready) ?? false
+        self.lastPushedAt = try c.decodeIfPresent(String.self, forKey: .lastPushedAt)
+        self.lastPushedSha = try c.decodeIfPresent(String.self, forKey: .lastPushedSha)
+        self.lastPushedRemote = try c.decodeIfPresent(String.self, forKey: .lastPushedRemote)
+        self.lastPushedBranch = try c.decodeIfPresent(String.self, forKey: .lastPushedBranch)
+        self.prNumber = try c.decodeIfPresent(Int.self, forKey: .prNumber)
+        self.prUrl = try c.decodeIfPresent(String.self, forKey: .prUrl)
+        self.prState = try c.decodeIfPresent(String.self, forKey: .prState)
+    }
 }
 
 public struct ReviewDetail: Codable, Equatable, Sendable {

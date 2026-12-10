@@ -34,6 +34,8 @@ func main() {
 		runComments(os.Args[2:])
 	case "questions":
 		runQuestions(os.Args[2:])
+	case "push":
+		runPush(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -44,6 +46,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  revue send    [--server URL] [--repo .] [--branch <name>] [--base <ref>] [--against <commit-or-ref>]")
 	fmt.Fprintln(os.Stderr, "  revue status  [--server URL] [--id <review-id>]")
+	fmt.Fprintln(os.Stderr, "  revue push    [--server URL] [--id <review-id> | --repo . --branch <name>] [--remote <name>] [--remote-branch <name>] [--force-with-lease] [--approve-all] [--create-pr] [--draft] [--dry-run]")
 	fmt.Fprintln(os.Stderr, "  revue compare [--server URL] [--id <review-id> | --repo . --branch <name>] [--against <ref>] [--list] [--direct] [--range-diff]")
 	fmt.Fprintln(os.Stderr, "  revue comments  [--server URL] [--id <review-id> | --repo . --branch <name>] [--commit <sha>]")
 	fmt.Fprintln(os.Stderr, "  revue questions [--server URL] [--id <review-id> | --repo . --branch <name>] [--commit <sha>]")
@@ -127,8 +130,19 @@ func runStatus(args []string) {
 			if r.RunningEdits > 0 || r.QueuedEdits > 0 || r.RunningQuestions > 0 || r.QueuedQuestions > 0 {
 				agentSuffix = fmt.Sprintf("  agents(edit=%d/%dq ask=%d/%dq)", r.RunningEdits, r.QueuedEdits, r.RunningQuestions, r.QueuedQuestions)
 			}
-			fmt.Printf("%s %-14s %-28s %-24s commits=%d (yes=%d no=%d pending=%d)%s%s\n",
-				mark, r.ID, r.RepoName, r.Branch, r.CommitCount, r.Approved, r.Rejected, r.Pending, cmpSuffix, agentSuffix)
+			pushSuffix := ""
+			if r.LastPushedSHA != "" {
+				if r.LastPushedSHA == r.HeadSHA {
+					pushSuffix = fmt.Sprintf("  [pushed:%s]", r.LastPushedRemote)
+				} else {
+					pushSuffix = fmt.Sprintf("  [re-push:%s]", r.LastPushedRemote)
+				}
+			}
+			if r.PRNumber > 0 {
+				pushSuffix += fmt.Sprintf("  PR#%d", r.PRNumber)
+			}
+			fmt.Printf("%s %-14s %-28s %-24s commits=%d (yes=%d no=%d pending=%d)%s%s%s\n",
+				mark, r.ID, r.RepoName, r.Branch, r.CommitCount, r.Approved, r.Rejected, r.Pending, cmpSuffix, agentSuffix, pushSuffix)
 		}
 		return
 	}
@@ -409,6 +423,173 @@ func runQuestions(args []string) {
 				fmt.Printf("   Err: %s\n", t.Error)
 			}
 		}
+	}
+}
+
+func runPush(args []string) {
+	fs := flag.NewFlagSet("push", flag.ExitOnError)
+	serverURL := fs.String("server", defaultServerURL(), "revued base URL")
+	reviewID := fs.String("id", "", "review id (defaults to current repo + branch)")
+	repo := fs.String("repo", ".", "git repository path (used when --id is omitted)")
+	branch := fs.String("branch", "", "branch name (defaults to HEAD when --id is omitted)")
+	remote := fs.String("remote", "", "target git remote (defaults to server recommendation)")
+	remoteBranch := fs.String("remote-branch", "", "target remote branch name (defaults to local branch)")
+	forceWithLease := fs.Bool("force-with-lease", false, "allow --force-with-lease when remote branch diverged")
+	approveAll := fs.Bool("approve-all", false, "mark pending commits approved before pushing")
+	allowRejected := fs.Bool("allow-rejected", false, "push even if commits are marked rejected")
+	createPR := fs.Bool("create-pr", false, "create a GitHub Pull Request after pushing")
+	draft := fs.Bool("draft", false, "create the Pull Request as a draft (with --create-pr)")
+	prTitle := fs.String("pr-title", "", "override Pull Request title (with --create-pr)")
+	prBody := fs.String("pr-body", "", "override Pull Request body (with --create-pr)")
+	dryRun := fs.Bool("dry-run", false, "inspect remotes, push kind, and PR status without pushing")
+	_ = fs.Parse(args)
+
+	id := strings.TrimSpace(*reviewID)
+	if id == "" {
+		absRepo, err := resolveRepoRoot(*repo)
+		if err != nil {
+			fatal(err)
+		}
+		br := strings.TrimSpace(*branch)
+		if br == "" {
+			out, err := exec.Command("git", "-C", absRepo, "rev-parse", "--abbrev-ref", "HEAD").Output()
+			if err != nil {
+				fatal(fmt.Errorf("detect branch in %s: %w", absRepo, err))
+			}
+			br = strings.TrimSpace(string(out))
+		}
+		id = review.StableReviewID(absRepo, br)
+	}
+
+	base := strings.TrimRight(*serverURL, "/")
+	q := url.Values{}
+	q.Set("refresh", "true")
+	if r := strings.TrimSpace(*remote); r != "" {
+		q.Set("remote", r)
+	}
+	if rb := strings.TrimSpace(*remoteBranch); rb != "" {
+		q.Set("remoteBranch", rb)
+	}
+	stResp, err := http.Get(base + "/v1/reviews/" + url.PathEscape(id) + "/push-status?" + q.Encode())
+	if err != nil {
+		fatal(err)
+	}
+	defer stResp.Body.Close()
+	stBody, _ := io.ReadAll(stResp.Body)
+	if stResp.StatusCode >= 300 {
+		fatal(fmt.Errorf("server returned %d: %s", stResp.StatusCode, strings.TrimSpace(string(stBody))))
+	}
+	var st review.PushStatus
+	if err := json.Unmarshal(stBody, &st); err != nil {
+		fatal(err)
+	}
+
+	chosenRemote := strings.TrimSpace(*remote)
+	if chosenRemote == "" {
+		chosenRemote = st.DefaultRemote
+	}
+	var target *review.PushRemoteTarget
+	for i := range st.Remotes {
+		if st.Remotes[i].Name == chosenRemote {
+			cp := st.Remotes[i]
+			target = &cp
+			break
+		}
+	}
+
+	if *dryRun {
+		fmt.Printf("%s @ %s (%s, %d commit(s) ahead of %s)\n", st.RepoName, st.Branch, st.ShortHead, st.CommitCount, st.BaseRef)
+		fmt.Printf("default remote: %s  upstream PR target: %s:%s\n", st.DefaultRemote, st.UpstreamRepo, st.UpstreamBaseBranch)
+		for _, r := range st.Remotes {
+			mark := " "
+			if r.Name == chosenRemote {
+				mark = "*"
+			}
+			fmt.Printf("  %s %-14s %-34s allowed=%v kind=%-16s remoteHead=%s\n",
+				mark, r.Name, r.GitHubRepo, r.Allowed, r.PushKind, r.RemoteShortSHA)
+		}
+		if st.PullRequest != nil {
+			fmt.Printf("existing PR: #%d [%s] %s\n", st.PullRequest.Number, st.PullRequest.State, st.PullRequest.URL)
+		} else if target != nil && target.CompareURL != "" {
+			fmt.Printf("compare URL: %s\n", target.CompareURL)
+		}
+		for _, w := range st.Warnings {
+			fmt.Printf("warning: %s\n", w)
+		}
+		return
+	}
+
+	if target == nil {
+		fatal(fmt.Errorf("remote %q not found on %s", chosenRemote, st.RepoName))
+	}
+	targetBranch := strings.TrimSpace(*remoteBranch)
+	if targetBranch == "" {
+		targetBranch = target.RemoteBranch
+	}
+
+	pushReq := review.PushOptions{
+		ExpectedHeadSHA:   st.HeadSHA,
+		Remote:            target.Name,
+		RemoteBranch:      targetBranch,
+		ForceWithLease:    *forceWithLease,
+		ExpectedRemoteSHA: target.RemoteHeadSHA,
+		ApproveAll:        *approveAll,
+		AllowUnapproved:   true,
+		AllowRejected:     *allowRejected,
+	}
+	payload, _ := json.Marshal(pushReq)
+	resp, err := http.Post(base+"/v1/reviews/"+url.PathEscape(id)+"/push", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		fatal(fmt.Errorf("push failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body))))
+	}
+	var res review.PushResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		fatal(err)
+	}
+	fmt.Printf("%s %s/%s @ %s\n", res.Status, res.Remote, res.RemoteBranch, res.ShortHead)
+	if res.BranchURL != "" {
+		fmt.Printf("branch:  %s\n", res.BranchURL)
+	}
+	if res.PullRequest != nil {
+		fmt.Printf("pr:      #%d %s\n", res.PullRequest.Number, res.PullRequest.URL)
+	} else if *createPR {
+		prReq := review.CreatePRRequest{
+			Remote:       res.Remote,
+			RemoteBranch: res.RemoteBranch,
+			BaseRepo:     st.UpstreamRepo,
+			BaseBranch:   st.UpstreamBaseBranch,
+			Title:        strings.TrimSpace(*prTitle),
+			Body:         strings.TrimSpace(*prBody),
+			Draft:        *draft,
+		}
+		if prReq.Title == "" {
+			prReq.Title = st.SuggestedPRTitle
+		}
+		if prReq.Body == "" {
+			prReq.Body = st.SuggestedPRBody
+		}
+		prPayload, _ := json.Marshal(prReq)
+		prResp, err := http.Post(base+"/v1/reviews/"+url.PathEscape(id)+"/pull-request", "application/json", bytes.NewReader(prPayload))
+		if err != nil {
+			fatal(err)
+		}
+		defer prResp.Body.Close()
+		prOut, _ := io.ReadAll(prResp.Body)
+		if prResp.StatusCode >= 300 {
+			fatal(fmt.Errorf("pr create failed (%d): %s", prResp.StatusCode, strings.TrimSpace(string(prOut))))
+		}
+		var pr review.PullRequestInfo
+		if err := json.Unmarshal(prOut, &pr); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("pr:      #%d %s\n", pr.Number, pr.URL)
+	} else if res.CompareURL != "" {
+		fmt.Printf("compare: %s\n", res.CompareURL)
 	}
 }
 

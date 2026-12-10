@@ -4,6 +4,7 @@ After=network-online.target
 
 [Service]
 Type=simple
+Environment=SSH_AUTH_SOCK=%t/ssh-agent
 ExecStart=%h/go/bin/revued -listen 127.0.0.1:8790 -fixture %h/bitcoin-projects/revue/fixtures/btcd-12-commits.json
 KillMode=process
 TimeoutStopSec=20s

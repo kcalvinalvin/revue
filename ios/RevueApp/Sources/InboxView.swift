@@ -25,6 +25,7 @@ struct InboxView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var activeTarget: SelectedReviewTarget?
+    @State private var pushSheetReview: ReviewSummary?
     @State private var pendingRestoreCommitSha: String?
     @State private var pendingRestoreQuestionId: String?
     @State private var hasAttemptedSessionRestore = false
@@ -111,6 +112,32 @@ struct InboxView: View {
                                                     .foregroundStyle(.cyan)
                                                     .clipShape(RoundedRectangle(cornerRadius: 4))
                                             }
+                                            if rev.isPushedUpToDate {
+                                                Text("PUSHED")
+                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.green.opacity(0.22))
+                                                    .foregroundStyle(.green)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                            } else if rev.needsRepush {
+                                                Text("RE-PUSH")
+                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.orange.opacity(0.24))
+                                                    .foregroundStyle(.orange)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                            }
+                                            if let prNum = rev.prNumber, prNum > 0 {
+                                                Text("PR #\(prNum)")
+                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.purple.opacity(0.24))
+                                                    .foregroundStyle(.purple)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                            }
                                             if rev.runningQuestions > 0 || rev.queuedQuestions > 0 {
                                                 Text(Self.askBadgeLabel(running: rev.runningQuestions, queued: rev.queuedQuestions))
                                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -164,6 +191,43 @@ struct InboxView: View {
                                     }
                                 }
                                 .padding(.vertical, 4)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button {
+                                    pushSheetReview = rev
+                                } label: {
+                                    Label("Push", systemImage: "arrow.up.circle.fill")
+                                }
+                                .tint(rev.isPushedUpToDate ? .green : .cyan)
+
+                                if rev.registered {
+                                    Button(role: .destructive) {
+                                        Task { await unregisterReview(rev.id) }
+                                    } label: {
+                                        Label("Remove", systemImage: "tray.and.arrow.up")
+                                    }
+                                }
+                            }
+                            .contextMenu {
+                                Button {
+                                    pushSheetReview = rev
+                                } label: {
+                                    Label("Push to GitHub...", systemImage: "arrow.up.circle.fill")
+                                }
+                                if let prURLStr = rev.prUrl, let prURL = URL(string: prURLStr) {
+                                    Button {
+                                        UIApplication.shared.open(prURL)
+                                    } label: {
+                                        Label("Open PR #\(rev.prNumber ?? 0) on GitHub", systemImage: "arrow.up.right.square")
+                                    }
+                                }
+                                if rev.registered {
+                                    Button(role: .destructive) {
+                                        Task { await unregisterReview(rev.id) }
+                                    } label: {
+                                        Label("Remove from Sent", systemImage: "minus.circle")
+                                    }
+                                }
                             }
                         }
                     }
@@ -395,6 +459,23 @@ struct InboxView: View {
                         }
                     }
                 }
+            }
+            .sheet(item: $pushSheetReview) { rev in
+                PushBranchSheetView(
+                    reviewId: rev.id,
+                    repoName: rev.repoName,
+                    branchName: rev.branch,
+                    api: RevueAPIClient(baseURLString: serverURL),
+                    onPushed: { _ in
+                        Task { await refreshInbox(silent: true) }
+                    },
+                    onPullRequestCreated: { _ in
+                        Task { await refreshInbox(silent: true) }
+                    },
+                    onUnregistered: {
+                        Task { await refreshInbox(silent: true) }
+                    }
+                )
             }
             .fullScreenCover(item: $activeTarget) { target in
                 ReviewReaderCover(
@@ -682,6 +763,16 @@ struct InboxView: View {
             if !silent {
                 errorMessage = "Offline or unreachable: \(error.localizedDescription)"
             }
+        }
+    }
+
+    private func unregisterReview(_ id: String) async {
+        let client = RevueAPIClient(baseURLString: serverURL)
+        do {
+            try await client.unregisterReview(reviewId: id)
+            await refreshInbox(silent: true)
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 

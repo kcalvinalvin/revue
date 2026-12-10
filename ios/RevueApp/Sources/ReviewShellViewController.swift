@@ -101,6 +101,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private let commitStatusDot = UIView()
     private let scopeLabel = UILabel()
     private let commitTitleChevron = UIImageView()
+    private let topPushButton = UIButton(type: .system)
     private let textSizeButton = UIButton(type: .system)
 
     // Contextual sub-bar (visible only in Dive / Whole-File or Compare Mode)
@@ -569,6 +570,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         commitTitleChevron.contentMode = .scaleAspectFit
         commitTitleChevron.isUserInteractionEnabled = false
         commitTitleControl.addSubview(commitTitleChevron)
+
+        topPushButton.accessibilityIdentifier = "revue.topBar.pushButton"
+        topPushButton.accessibilityLabel = "Push to GitHub"
+        topPushButton.addTarget(self, action: #selector(tapTopBarPush), for: .touchUpInside)
+        topPushButton.isHidden = (liveReviewID == nil)
+        topBar.addSubview(topPushButton)
 
         textSizeButton.setTitle("Aa", for: .normal)
         textSizeButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
@@ -1184,8 +1191,22 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let rightEdge = topBar.bounds.width - padX - displayW
         textSizeButton.frame = CGRect(x: rightEdge, y: btnY, width: displayW, height: btnH)
 
+        var pillRightEdge = rightEdge - 8
+        if liveReviewID != nil {
+            topPushButton.isHidden = false
+            updateTopPushButtonAppearance()
+            let compactPush = topBar.bounds.width < 430
+            let fittedPushW = ceil(topPushButton.sizeThatFits(CGSize(width: 140, height: btnH)).width)
+            let pushW = compactPush ? 36 : min(116, max(68, fittedPushW))
+            let pushX = rightEdge - 6 - pushW
+            topPushButton.frame = CGRect(x: pushX, y: btnY, width: pushW, height: btnH)
+            pillRightEdge = pushX - 8
+        } else {
+            topPushButton.isHidden = true
+        }
+
         let pillX = leftX
-        let pillW = max(90, rightEdge - 8 - pillX)
+        let pillW = max(90, pillRightEdge - pillX)
         commitTitleControl.frame = CGRect(x: pillX, y: btnY, width: pillW, height: btnH)
 
         let dotSize: CGFloat = 7
@@ -1743,6 +1764,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
 
         updateTextSizeButtonAppearance()
+        updateTopPushButtonAppearance()
         updateContextSubBar()
 
         // Optional thumb rail Next button label
@@ -3511,7 +3533,63 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     @objc private func tapToolbarPush() {
-        dispatch(.openPushCard)
+        if liveReviewID != nil {
+            presentPushSheet()
+        } else {
+            dispatch(.openPushCard)
+        }
+    }
+
+    @objc private func tapTopBarPush() {
+        presentPushSheet()
+    }
+
+    private func presentPushSheet() {
+        guard let reviewID = liveReviewID else {
+            dispatch(.openPushCard)
+            return
+        }
+        if state.pane != .closed {
+            state.pane = .closed
+            refreshAllUI()
+        }
+        let repo = liveDetail?.repoName ?? fixture?.repoName ?? "Repository"
+        let branch = liveDetail?.branch ?? "HEAD"
+        let sheet = PushBranchSheetView(
+            reviewId: reviewID,
+            repoName: repo,
+            branchName: branch,
+            api: api,
+            onPushed: { [weak self] _ in
+                self?.refreshLiveDetailAfterPush(reviewID: reviewID)
+            },
+            onPullRequestCreated: { [weak self] _ in
+                self?.refreshLiveDetailAfterPush(reviewID: reviewID)
+            },
+            onUnregistered: nil
+        )
+        let host = UIHostingController(rootView: sheet)
+        host.modalPresentationStyle = .pageSheet
+        if let presentation = host.sheetPresentationController {
+            presentation.detents = [.large()]
+            presentation.prefersGrabberVisible = true
+        }
+        present(host, animated: true)
+    }
+
+    private func refreshLiveDetailAfterPush(reviewID: String) {
+        Task { [weak self] in
+            guard let self else { return }
+            guard let detail = try? await self.api.loadReview(id: reviewID) else { return }
+            self.liveDetail = detail
+            for (i, c) in detail.commits.enumerated() where i < self.state.commitCount {
+                if let d = CommitDecision(rawValue: c.decision) {
+                    self.state.decisions[i] = d
+                }
+            }
+            self.view.setNeedsLayout()
+            self.refreshAllUI()
+        }
     }
 
     private func syncCommitIndexForCompareDecisionIfNeeded() {
@@ -4057,9 +4135,72 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
 
         updateTextSizeButtonAppearance()
+        updateTopPushButtonAppearance()
         updateContextSubBar()
         updateBottomToolbar()
         updateAgentBanner()
+    }
+
+    private func updateTopPushButtonAppearance() {
+        guard liveReviewID != nil else {
+            topPushButton.isHidden = true
+            return
+        }
+        topPushButton.isHidden = false
+        let pal = ThemePalette.forName(tunables.theme)
+        let compact = topBar.bounds.width > 10 && topBar.bounds.width < 430
+        let push = liveDetail?.push
+        let isUpToDate = push?.isPushedUpToDate == true
+        let hasPriorPush = (push?.lastPushedSha?.isEmpty == false)
+
+        let title: String?
+        let symbol: String
+        let bg: UIColor
+        let fg: UIColor
+        if isUpToDate, let prNum = push?.prNumber, prNum > 0 {
+            title = compact ? nil : "PR #\(prNum)"
+            symbol = "arrow.triangle.pull"
+            bg = UIColor.systemPurple.withAlphaComponent(0.24)
+            fg = UIColor.systemPurple
+        } else if isUpToDate {
+            title = compact ? nil : "Pushed"
+            symbol = "checkmark.circle.fill"
+            bg = UIColor.systemGreen.withAlphaComponent(0.24)
+            fg = UIColor.systemGreen
+        } else if hasPriorPush {
+            title = compact ? nil : "Re-push"
+            symbol = "arrow.up.circle.fill"
+            bg = UIColor.systemOrange.withAlphaComponent(0.24)
+            fg = UIColor.systemOrange
+        } else if state.allCommitsApproved {
+            title = compact ? nil : "Push"
+            symbol = "arrow.up.circle.fill"
+            bg = UIColor.systemGreen.withAlphaComponent(0.24)
+            fg = UIColor.systemGreen
+        } else {
+            title = compact ? nil : "Push"
+            symbol = "arrow.up.circle.fill"
+            bg = pal.typeColor.withAlphaComponent(0.20)
+            fg = pal.typeColor
+        }
+
+        var cfg = topPushButton.configuration ?? UIButton.Configuration.filled()
+        cfg.title = title
+        cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold))
+        cfg.imagePadding = (title?.isEmpty == false) ? 4 : 0
+        cfg.cornerStyle = .medium
+        cfg.baseBackgroundColor = bg
+        cfg.baseForegroundColor = fg
+        cfg.contentInsets = (title?.isEmpty == false)
+            ? NSDirectionalEdgeInsets(top: 4, leading: 9, bottom: 4, trailing: 9)
+            : NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = UIFont.systemFont(ofSize: 12.5, weight: .semibold)
+            return out
+        }
+        topPushButton.configuration = cfg
+        topPushButton.updateConfiguration()
     }
 
     private func updateTextSizeButtonAppearance() {
@@ -4651,6 +4792,26 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             }
         }
 
+        let navPushTitle: String
+        let navPushGreen: Bool
+        if let push = liveDetail?.push, push.isPushedUpToDate {
+            if let prNum = push.prNumber, prNum > 0 {
+                navPushTitle = "Pushed • Open PR #\(prNum)"
+            } else {
+                navPushTitle = "Pushed — Open Push / PR"
+            }
+            navPushGreen = true
+        } else if let push = liveDetail?.push, push.lastPushedSha?.isEmpty == false {
+            navPushTitle = "Re-push Updated Branch..."
+            navPushGreen = false
+        } else if state.allCommitsApproved {
+            navPushTitle = "All Commits Approved — Push to GitHub"
+            navPushGreen = true
+        } else {
+            navPushTitle = "Push to GitHub..."
+            navPushGreen = false
+        }
+
         return ReviewNavigatorView(
             repoName: repoName,
             branchName: branchName,
@@ -4662,7 +4823,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             canSwitchToFullCommitFromEmptyFiles: canOfferFullCommit,
             hasExpandedContext: diveStack.isEmpty && currentScopeHasExpandedContext(),
             showDecisionBadges: preferences.showDecisionControls,
-            canPush: state.allCommitsApproved && (liveReviewID != nil || preferences.showDecisionControls),
+            canPush: liveReviewID != nil || (state.allCommitsApproved && preferences.showDecisionControls),
+            pushButtonTitle: navPushTitle,
+            pushButtonAccentGreen: navPushGreen,
             isLightTheme: isLight,
             onSelectCommit: { [weak self] idx in
                 guard let self else { return }
@@ -4706,7 +4869,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 self?.exitCompareMode()
             },
             onOpenPush: { [weak self] in
-                self?.dispatch(.openPushCard)
+                self?.presentPushSheet()
             },
             onChangeTab: { [weak self] tab in
                 self?.navigatorActiveTab = tab
