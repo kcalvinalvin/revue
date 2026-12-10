@@ -1,0 +1,195 @@
+import Foundation
+
+/// Selects where Whisper speech-to-text runs for Revue dictation.
+public enum DictationBackendMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    /// Run WhisperKit directly on the iPad Neural Engine (default), falling back to `revued`
+    /// server Whisper or Apple on-device speech only if the local model is not yet ready.
+    case onDeviceWhisper = "local_whisper"
+
+    /// Always upload recorded dictation to `revued`'s local Whisper daemon (with Apple Speech fallback).
+    case serverWhisper = "server_whisper"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .onDeviceWhisper:
+            return "On-Device Whisper (iPad)"
+        case .serverWhisper:
+            return "Server Whisper (revued)"
+        }
+    }
+
+    public static func normalized(_ raw: String?) -> DictationBackendMode {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              let mode = DictationBackendMode(rawValue: trimmed) else {
+            return .onDeviceWhisper
+        }
+        return mode
+    }
+}
+
+/// Verified CoreML WhisperKit model variants hosted in `argmaxinc/whisperkit-coreml`.
+public enum LocalWhisperModel: String, Codable, CaseIterable, Identifiable, Sendable {
+    /// Quantized Large v3 Turbo (~632 MB) — best accuracy on technical / code terminology.
+    case largeV3Turbo = "openai_whisper-large-v3-v20240930_turbo_632MB"
+
+    /// Quantized Small English (~217 MB) — smaller footprint and fastest cold load.
+    case smallEn = "openai_whisper-small.en_217MB"
+
+    public static let huggingFaceRepo = "argmaxinc/whisperkit-coreml"
+    public static let defaultModel: LocalWhisperModel = .largeV3Turbo
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .largeV3Turbo:
+            return "Large v3 Turbo (~632 MB)"
+        case .smallEn:
+            return "Small English (~217 MB)"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .largeV3Turbo:
+            return "Large v3 Turbo"
+        case .smallEn:
+            return "Small.en"
+        }
+    }
+
+    public var approxSizeLabel: String {
+        switch self {
+        case .largeV3Turbo:
+            return "~632 MB"
+        case .smallEn:
+            return "~217 MB"
+        }
+    }
+
+    public var languageCode: String {
+        "en"
+    }
+
+    public static func normalized(_ raw: String?) -> LocalWhisperModel {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let model = LocalWhisperModel(rawValue: trimmed) else {
+            return .defaultModel
+        }
+        return model
+    }
+}
+
+/// Pure-Swift Whisper prompt conditioning and transcript post-processing helpers
+/// (mirrors `server/internal/transcribe/whisper.go` so on-device and server paths behave identically).
+public enum WhisperTranscriptHelper {
+    public static let maxHints = 32
+    public static let maxPromptChars = 420
+    public static let maxFreeformChars = 200
+
+    /// Builds a concise Whisper conditioning prompt from optional freeform context and
+    /// code symbol hints, capped well within Whisper's 224-token prompt window.
+    public static func buildPrompt(freeform: String = "", hints: [String]) -> String {
+        var parts: [String] = []
+        let cleanedFreeform = cleanSingleLine(freeform)
+        if !cleanedFreeform.isEmpty {
+            parts.append(truncate(cleanedFreeform, maxChars: maxFreeformChars).trimmingCharacters(in: .whitespaces))
+        }
+
+        var seen = Set<String>()
+        var cleanHints: [String] = []
+        cleanHints.reserveCapacity(min(hints.count, maxHints))
+
+        for rawHint in hints {
+            let s = cleanSingleLine(rawHint)
+            let len = s.count
+            if len < 2 || len > 64 {
+                continue
+            }
+            let key = s.lowercased()
+            if !seen.insert(key).inserted {
+                continue
+            }
+            cleanHints.append(s)
+            if cleanHints.count >= maxHints {
+                break
+            }
+        }
+
+        if !cleanHints.isEmpty {
+            parts.append(cleanHints.joined(separator: ", "))
+        }
+
+        var combined = parts.joined(separator: ". ")
+        if combined.count > maxPromptChars {
+            var cut = truncate(combined, maxChars: maxPromptChars)
+            if let idx = cut.lastIndex(where: { $0 == "," || $0 == " " }) {
+                let offset = cut.distance(from: cut.startIndex, to: idx)
+                if offset > cut.count / 2 {
+                    cut = String(cut[..<idx])
+                }
+            }
+            combined = cut
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: ",."))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return combined
+    }
+
+    /// Strips any leftover Whisper special tokens (`<|...|>`), trims whitespace,
+    /// suppresses standalone silence/non-speech hallucinations, and normalizes spacing.
+    public static func cleanTranscript(_ raw: String) -> String {
+        let stripped = stripWhisperSpecialTags(raw)
+        let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        let lower = trimmed.lowercased()
+        switch lower {
+        case "[blank_audio]", "(blank audio)", "[silence]", "(silence)",
+             "[no speech]", "(no speech)", "[music]", "(music)",
+             "[inaudible]", "(inaudible)", "[applause]", "(applause)":
+            return ""
+        default:
+            break
+        }
+
+        let words = trimmed.split(whereSeparator: { $0.isWhitespace })
+        return words.joined(separator: " ")
+    }
+
+    private static func cleanSingleLine(_ s: String) -> String {
+        s.replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func truncate(_ s: String, maxChars: Int) -> String {
+        guard maxChars > 0 else { return "" }
+        guard s.count > maxChars else { return s }
+        return String(s.prefix(maxChars))
+    }
+
+    private static func stripWhisperSpecialTags(_ s: String) -> String {
+        guard s.contains("<|") else { return s }
+        var out = ""
+        out.reserveCapacity(s.count)
+        var i = s.startIndex
+        while i < s.endIndex {
+            if s[i] == "<",
+               let next = s.index(i, offsetBy: 1, limitedBy: s.endIndex),
+               next < s.endIndex,
+               s[next] == "|",
+               let closeRange = s.range(of: "|>", range: next..<s.endIndex) {
+                i = closeRange.upperBound
+                continue
+            }
+            out.append(s[i])
+            i = s.index(after: i)
+        }
+        return out
+    }
+}

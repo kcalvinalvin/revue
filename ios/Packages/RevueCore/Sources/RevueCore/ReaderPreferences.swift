@@ -30,6 +30,12 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
     /// Whether Approve / Reject (and Push) decision controls are shown in the reader bottom toolbar (off by default).
     public var showDecisionControls: Bool
 
+    /// Where Whisper speech-to-text runs (on-device WhisperKit by default, or `revued` server).
+    public var dictationBackendMode: DictationBackendMode
+
+    /// On-device WhisperKit CoreML model variant (defaults to Large v3 Turbo ~632 MB).
+    public var localWhisperModel: LocalWhisperModel
+
     public init(
         defaultFontSizePt: Int? = nil,
         autoSaveFontSize: Bool = true,
@@ -38,7 +44,9 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
         showThumbRail: Bool = false,
         preferredRailSide: RailSide? = nil,
         showReadingGuide: Bool = false,
-        showDecisionControls: Bool = false
+        showDecisionControls: Bool = false,
+        dictationBackendMode: DictationBackendMode = .onDeviceWhisper,
+        localWhisperModel: LocalWhisperModel = .defaultModel
     ) {
         self.defaultFontSizePt = defaultFontSizePt.map { Self.clampFontSize($0) }
         self.autoSaveFontSize = autoSaveFontSize
@@ -49,6 +57,8 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
         self.preferredRailSide = preferredRailSide
         self.showReadingGuide = showReadingGuide
         self.showDecisionControls = showDecisionControls
+        self.dictationBackendMode = dictationBackendMode
+        self.localWhisperModel = localWhisperModel
     }
 
     public init(from decoder: Decoder) throws {
@@ -65,6 +75,10 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
         self.preferredRailSide = try c.decodeIfPresent(RailSide.self, forKey: .preferredRailSide)
         self.showReadingGuide = try c.decodeIfPresent(Bool.self, forKey: .showReadingGuide) ?? false
         self.showDecisionControls = try c.decodeIfPresent(Bool.self, forKey: .showDecisionControls) ?? false
+        let rawDictationMode = try c.decodeIfPresent(String.self, forKey: .dictationBackendMode)
+        self.dictationBackendMode = DictationBackendMode.normalized(rawDictationMode)
+        let rawLocalModel = try c.decodeIfPresent(String.self, forKey: .localWhisperModel)
+        self.localWhisperModel = LocalWhisperModel.normalized(rawLocalModel)
     }
 
     public static let `default` = ReaderPreferences()

@@ -312,6 +312,7 @@ struct CommitMessageEditorView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            WhisperDownloadProgressStrip()
             if let err = speech.errorMessage, !err.isEmpty {
                 Text(err)
                     .font(.caption)

@@ -17,6 +17,7 @@ enum SelectedReviewTarget: Identifiable, Sendable {
 
 struct InboxView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var whisperEngine = LocalWhisperEngine.shared
 
     @State private var serverURL: String = UserDefaults.standard.string(forKey: RevueAPIClient.serverURLDefaultsKey) ?? RevueAPIClient.defaultServerURL
     @State private var reviews: [ReviewSummary] = []
@@ -39,7 +40,11 @@ struct InboxView: View {
     @State private var draftShowReadingGuide: Bool = false
     @State private var draftShowThumbRail: Bool = false
     @State private var draftRailSide: RailSide? = nil
+    @State private var draftDictationBackendMode: DictationBackendMode = .onDeviceWhisper
+    @State private var draftLocalWhisperModel: LocalWhisperModel = .defaultModel
     @State private var savedDefaultFontSizePt: Int? = ReaderPreferencesStore.load().defaultFontSizePt
+    @State private var savedDictationBackendMode: DictationBackendMode = ReaderPreferencesStore.load().dictationBackendMode
+    @State private var savedLocalWhisperModel: LocalWhisperModel = ReaderPreferencesStore.load().localWhisperModel
 
     private static let fontSizePresets = [10, 11, 12, 13, 15]
 
@@ -69,6 +74,10 @@ struct InboxView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                }
+
+                if shouldShowInboxWhisperBanner {
+                    inboxWhisperBannerSection
                 }
 
                 Section("Live Branches & Local Repos (\(serverHostLabel))") {
@@ -205,7 +214,11 @@ struct InboxView: View {
                 await refreshInbox()
             }
             .task {
-                savedDefaultFontSizePt = ReaderPreferencesStore.load().defaultFontSizePt
+                let prefs = ReaderPreferencesStore.load()
+                savedDefaultFontSizePt = prefs.defaultFontSizePt
+                savedDictationBackendMode = prefs.dictationBackendMode
+                savedLocalWhisperModel = prefs.localWhisperModel
+                whisperEngine.warmUpIfDownloaded()
                 await refreshInbox()
             }
             .onChange(of: scenePhase) { _, newPhase in
@@ -319,6 +332,30 @@ struct InboxView: View {
                             Text("Used when you dictate or type a line edit inside Revue. You can also override the agent per edit in the composer.")
                         }
 
+                        Section {
+                            Picker("Transcription Engine", selection: $draftDictationBackendMode) {
+                                ForEach(DictationBackendMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
+                            .accessibilityIdentifier("revue.settings.dictationModePicker")
+
+                            if draftDictationBackendMode == .onDeviceWhisper {
+                                Picker("On-Device Model", selection: $draftLocalWhisperModel) {
+                                    ForEach(LocalWhisperModel.allCases) { model in
+                                        Text(model.displayName).tag(model)
+                                    }
+                                }
+                                .accessibilityIdentifier("revue.settings.localWhisperModelPicker")
+
+                                settingsWhisperModelStatusRow(for: draftLocalWhisperModel)
+                            }
+                        } header: {
+                            Text("Voice Dictation (Whisper)")
+                        } footer: {
+                            Text("On-Device Whisper downloads the CoreML model once and transcribes locally on your iPad Neural Engine without server round-trip latency. Falls back to revued server Whisper until downloaded.")
+                        }
+
                         Section("Reader Layout & Controls") {
                             Picker("Theme", selection: $draftTheme) {
                                 Text("Molokai (Dark)").tag("molokai")
@@ -361,7 +398,10 @@ struct InboxView: View {
                     pendingRestoreCommitSha = nil
                     pendingRestoreQuestionId = nil
                     activeTarget = nil
-                    savedDefaultFontSizePt = ReaderPreferencesStore.load().defaultFontSizePt
+                    let reloaded = ReaderPreferencesStore.load()
+                    savedDefaultFontSizePt = reloaded.defaultFontSizePt
+                    savedDictationBackendMode = reloaded.dictationBackendMode
+                    savedLocalWhisperModel = reloaded.localWhisperModel
                     Task { await refreshInbox() }
                 }
                 .ignoresSafeArea()
@@ -399,6 +439,8 @@ struct InboxView: View {
         draftShowReadingGuide = prefs.showReadingGuide
         draftShowThumbRail = prefs.showThumbRail
         draftRailSide = prefs.preferredRailSide
+        draftDictationBackendMode = prefs.dictationBackendMode
+        draftLocalWhisperModel = prefs.localWhisperModel
     }
 
     private func saveSettingsDraft() {
@@ -417,14 +459,198 @@ struct InboxView: View {
             showThumbRail: draftShowThumbRail,
             preferredRailSide: draftRailSide,
             showReadingGuide: draftShowReadingGuide,
-            showDecisionControls: draftShowDecisionControls
+            showDecisionControls: draftShowDecisionControls,
+            dictationBackendMode: draftDictationBackendMode,
+            localWhisperModel: draftLocalWhisperModel
         )
         ReaderPreferencesStore.save(updatedPreferences)
         savedDefaultFontSizePt = updatedPreferences.defaultFontSizePt
+        savedDictationBackendMode = updatedPreferences.dictationBackendMode
+        savedLocalWhisperModel = updatedPreferences.localWhisperModel
         showSettings = false
+
+        if updatedPreferences.dictationBackendMode == .serverWhisper {
+            whisperEngine.unloadModel()
+        } else {
+            whisperEngine.warmUpIfDownloaded()
+        }
 
         if serverChanged {
             Task { await refreshInbox() }
+        }
+    }
+
+    private var shouldShowInboxWhisperBanner: Bool {
+        guard savedDictationBackendMode == .onDeviceWhisper else { return false }
+        if !whisperEngine.isDownloaded(savedLocalWhisperModel) {
+            return true
+        }
+        switch whisperEngine.phase {
+        case let .downloading(active, _) where active == savedLocalWhisperModel,
+             let .specializing(active) where active == savedLocalWhisperModel,
+             let .failed(active, _) where active == savedLocalWhisperModel:
+            return true
+        default:
+            return false
+        }
+    }
+
+    @ViewBuilder
+    private var inboxWhisperBannerSection: some View {
+        let model = savedLocalWhisperModel
+        Section("On-Device Whisper") {
+            VStack(alignment: .leading, spacing: 8) {
+                switch whisperEngine.phase {
+                case let .downloading(active, progress) where active == model:
+                    HStack {
+                        Text("Downloading \(model.shortName)...")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.system(.caption, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(.cyan)
+                    }
+                    ProgressView(value: progress)
+                        .tint(.cyan)
+                    HStack {
+                        Text("One-time download • dictation uses server Whisper until ready")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Cancel", role: .destructive) {
+                            whisperEngine.cancelActivePreparation()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.semibold))
+                    }
+
+                case let .specializing(active) where active == model:
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .tint(.cyan)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Optimizing \(model.shortName) for Neural Engine...")
+                                .font(.subheadline.weight(.semibold))
+                            Text("One-time CoreML compilation on this iPad")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                case let .failed(active, message) where active == model:
+                    Text("Failed to prepare \(model.shortName): \(message)")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Button {
+                        whisperEngine.startDownloadAndLoad(model: model)
+                    } label: {
+                        Label(
+                            whisperEngine.isDownloaded(model) ? "Retry Loading \(model.shortName)" : "Retry Download (\(model.approxSizeLabel))",
+                            systemImage: "arrow.clockwise"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderless)
+                    .tint(.cyan)
+
+                default:
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Download \(model.shortName) (\(model.approxSizeLabel))")
+                                .font(.subheadline.weight(.semibold))
+                            Text("One-time download for fast local dictation on iPad. Uses server Whisper until ready.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Download") {
+                            whisperEngine.startDownloadAndLoad(model: model)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("revue.inbox.downloadWhisperButton")
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    @ViewBuilder
+    private func settingsWhisperModelStatusRow(for model: LocalWhisperModel) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                if case let .ready(active) = whisperEngine.phase, active == model {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                } else if whisperEngine.isDownloaded(model) {
+                    Image(systemName: "internaldrive.fill")
+                        .foregroundStyle(.cyan)
+                } else if case let .failed(active, _) = whisperEngine.phase, active == model {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                } else {
+                    Image(systemName: "icloud.and.arrow.down")
+                        .foregroundStyle(.secondary)
+                }
+                Text(whisperEngine.statusSummary(for: model))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if case let .downloading(active, progress) = whisperEngine.phase, active == model {
+                ProgressView(value: progress)
+                    .tint(.cyan)
+            } else if case let .specializing(active) = whisperEngine.phase, active == model {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Compiling CoreML model for iPad Neural Engine...")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else if case let .loading(active) = whisperEngine.phase, active == model {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Loading model into memory...")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+
+        if case let .downloading(active, _) = whisperEngine.phase, active == model {
+            Button("Cancel Download", role: .destructive) {
+                whisperEngine.cancelActivePreparation()
+            }
+            .accessibilityIdentifier("revue.settings.cancelWhisperDownloadButton")
+        } else if case let .specializing(active) = whisperEngine.phase, active == model {
+            Button("Cancel", role: .destructive) {
+                whisperEngine.cancelActivePreparation()
+            }
+        } else if case let .loading(active) = whisperEngine.phase, active == model {
+            EmptyView()
+        } else if whisperEngine.isDownloaded(model) {
+            if !whisperEngine.isReady(model) {
+                Button("Load into Memory Now") {
+                    whisperEngine.startDownloadAndLoad(model: model)
+                }
+                .tint(.cyan)
+            }
+            Button("Delete \(model.shortName) from iPad", role: .destructive) {
+                Task { await whisperEngine.deleteDownloadedModel(model) }
+            }
+            .accessibilityIdentifier("revue.settings.deleteWhisperModelButton")
+        } else {
+            Button {
+                whisperEngine.startDownloadAndLoad(model: model)
+            } label: {
+                Label("Download \(model.shortName) (\(model.approxSizeLabel))", systemImage: "arrow.down.circle.fill")
+            }
+            .tint(.cyan)
+            .accessibilityIdentifier("revue.settings.downloadWhisperModelButton")
         }
     }
 

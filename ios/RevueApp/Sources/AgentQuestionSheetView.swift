@@ -552,6 +552,7 @@ struct AgentQuestionSheetView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            WhisperDownloadProgressStrip()
             if let err = speech.errorMessage, !err.isEmpty {
                 Text(err)
                     .font(.caption)
@@ -1600,6 +1601,7 @@ struct AgentQuestionSheetView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
             }
+            WhisperDownloadProgressStrip(horizontalPadding: 16)
             if let err = speech.errorMessage, !err.isEmpty {
                 Text(err)
                     .font(.caption2)

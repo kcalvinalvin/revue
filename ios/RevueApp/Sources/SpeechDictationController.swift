@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import RevueCore
 import Speech
 
 private final class ContinuationOnce<T: Sendable>: @unchecked Sendable {
@@ -185,8 +186,9 @@ private final class WhisperRecordingPipeline: @unchecked Sendable {
 }
 
 /// Main-actor dictation controller: records compressed 16 kHz audio on the iPad and transcribes
-/// via `revued`'s local Whisper daemon (`POST /v1/transcribe`), falling back to Apple on-device
-/// file recognition only if the server is unreachable.
+/// locally via on-device WhisperKit (Neural Engine / CoreML) when enabled and downloaded, falling
+/// back seamlessly to `revued`'s local Whisper daemon (`POST /v1/transcribe`) and finally Apple
+/// on-device file recognition if neither is available.
 @MainActor
 final class SpeechDictationController: ObservableObject {
     @Published private(set) var isRecording = false
@@ -274,10 +276,33 @@ final class SpeechDictationController: ObservableObject {
             }
             isStarting = false
             isRecording = true
-            let hintCount = min(contextualStrings.count, 32)
-            statusMessage = hintCount > 0
-                ? "Listening (Whisper, biased for \(hintCount) code symbols)..."
-                : "Listening (Whisper on server)..."
+            let prefs = ReaderPreferencesStore.load()
+            let hintCount = min(contextualStrings.count, WhisperTranscriptHelper.maxHints)
+            switch prefs.dictationBackendMode {
+            case .onDeviceWhisper:
+                let engine = LocalWhisperEngine.shared
+                let model = prefs.localWhisperModel
+                if engine.isDownloaded(model) {
+                    engine.warmUpIfDownloaded()
+                    statusMessage = hintCount > 0
+                        ? "Listening (on-device \(model.shortName), \(hintCount) code symbols)..."
+                        : "Listening (on-device \(model.shortName))..."
+                } else {
+                    engine.triggerOneTimeAutoDownloadIfNeeded(model: model)
+                    if case let .downloading(active, progress) = engine.phase, active == model {
+                        let pct = Int((progress * 100.0).rounded())
+                        statusMessage = "Listening (downloading \(model.shortName) \(pct)% — using server for now)..."
+                    } else if engine.phase.isBusy && engine.phase.activeModel == model {
+                        statusMessage = "Listening (preparing \(model.shortName) — using server for now)..."
+                    } else {
+                        statusMessage = "Listening (server Whisper — download \(model.shortName) in Settings for faster local dictation)..."
+                    }
+                }
+            case .serverWhisper:
+                statusMessage = hintCount > 0
+                    ? "Listening (server Whisper, \(hintCount) code symbols)..."
+                    : "Listening (server Whisper)..."
+            }
             startLevelMetering(attempt: attempt)
         } catch {
             stopRecording()
@@ -330,14 +355,72 @@ final class SpeechDictationController: ObservableObject {
             return
         }
 
+        let prefs = ReaderPreferencesStore.load()
+        let backendMode = prefs.dictationBackendMode
+        let localModel = prefs.localWhisperModel
+
         isTranscribing = true
         errorMessage = nil
-        statusMessage = "Transcribing with Whisper..."
+        switch backendMode {
+        case .onDeviceWhisper:
+            let engine = LocalWhisperEngine.shared
+            if engine.isDownloaded(localModel) {
+                statusMessage = "Transcribing on iPad (\(localModel.shortName))..."
+            } else if engine.phase.isBusy && engine.phase.activeModel == localModel {
+                statusMessage = "Transcribing via server while \(localModel.shortName) prepares..."
+            } else {
+                statusMessage = "Transcribing via server Whisper..."
+            }
+        case .serverWhisper:
+            statusMessage = "Transcribing via server Whisper..."
+        }
 
         transcribeTask?.cancel()
         transcribeTask = Task { [weak self] in
             defer { try? FileManager.default.removeItem(at: clip.url) }
 
+            var localFallbackReason: String?
+
+            // Tier 1: On-device WhisperKit (Neural Engine / CoreML) when enabled and downloaded.
+            if backendMode == .onDeviceWhisper {
+                do {
+                    if let localResult = try await LocalWhisperEngine.shared.transcribeIfAvailableLocally(
+                        audioURL: clip.url,
+                        model: localModel,
+                        hints: hints
+                    ) {
+                        guard !Task.isCancelled, let self, self.attemptID == capturedAttempt else { return }
+
+                        self.isTranscribing = false
+                        self.onTranscriptCallback = nil
+                        self.activeContextualStrings = []
+
+                        let cleaned = localResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if cleaned.isEmpty {
+                            self.statusMessage = "No speech detected."
+                        } else {
+                            callback?(cleaned)
+                            let secs = String(format: "%.1fs", Double(localResult.durationMs) / 1000.0)
+                            self.statusMessage = "Transcribed on iPad (\(localModel.shortName), \(secs))"
+                        }
+                        return
+                    } else {
+                        // Model not downloaded yet — ensure one-time download is underway and use server now.
+                        LocalWhisperEngine.shared.triggerOneTimeAutoDownloadIfNeeded(model: localModel)
+                        let isPreparing = LocalWhisperEngine.shared.phase.isBusy && LocalWhisperEngine.shared.phase.activeModel == localModel
+                        localFallbackReason = isPreparing ? "downloading" : "not_downloaded"
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if Task.isCancelled { return }
+                    localFallbackReason = error.localizedDescription
+                    guard let self, self.attemptID == capturedAttempt else { return }
+                    self.statusMessage = "On-device Whisper failed — trying server Whisper..."
+                }
+            }
+
+            // Tier 2: revued server Whisper (`POST /v1/transcribe`).
             do {
                 let audioData = try Data(contentsOf: clip.url)
                 guard !audioData.isEmpty else {
@@ -365,11 +448,18 @@ final class SpeechDictationController: ObservableObject {
                     self.statusMessage = "No speech detected."
                 } else {
                     callback?(cleaned)
+                    let timeSuffix: String
                     if let ms = response.durationMs, ms > 0 {
-                        let secs = String(format: "%.1fs", Double(ms) / 1000.0)
-                        self.statusMessage = "Transcribed via Whisper (\(secs))"
+                        timeSuffix = " (\(String(format: "%.1fs", Double(ms) / 1000.0)))"
                     } else {
-                        self.statusMessage = "Transcribed via Whisper"
+                        timeSuffix = ""
+                    }
+                    if localFallbackReason == "downloading" {
+                        self.statusMessage = "Transcribed via server\(timeSuffix) — \(localModel.shortName) preparing for next time"
+                    } else if localFallbackReason == "not_downloaded" {
+                        self.statusMessage = "Transcribed via server\(timeSuffix) — download \(localModel.shortName) in Settings for local speed"
+                    } else {
+                        self.statusMessage = "Transcribed via server Whisper\(timeSuffix)"
                     }
                 }
             } catch is CancellationError {
@@ -380,9 +470,9 @@ final class SpeechDictationController: ObservableObject {
                 }
                 guard self?.attemptID == capturedAttempt else { return }
 
-                // Server Whisper failed or is unreachable — try Apple on-device file recognition
+                // Tier 3: Server Whisper failed or is unreachable — try Apple on-device file recognition
                 // on the already-recorded clip so the user does not have to re-dictate.
-                self?.statusMessage = "Server Whisper unavailable — trying on-device fallback..."
+                self?.statusMessage = "Server Whisper unavailable — trying Apple on-device fallback..."
                 let fallbackText = await Self.transcribeFileOnDevice(url: clip.url, contextualStrings: hints)
                 guard !Task.isCancelled, let self, self.attemptID == capturedAttempt else { return }
 
@@ -393,16 +483,22 @@ final class SpeechDictationController: ObservableObject {
                 if let fallbackText {
                     let cleaned = fallbackText.trimmingCharacters(in: .whitespacesAndNewlines)
                     if cleaned.isEmpty {
-                        self.statusMessage = "No speech detected (on-device fallback)."
+                        self.statusMessage = "No speech detected (Apple on-device fallback)."
                     } else {
                         callback?(cleaned)
-                        self.statusMessage = "Whisper unreachable — transcribed on-device"
+                        self.statusMessage = "Whisper unavailable — transcribed with Apple Speech"
                     }
                     return
                 }
 
                 self.statusMessage = nil
-                self.errorMessage = "Whisper transcription failed: \(serverError.localizedDescription)"
+                if let localFallbackReason,
+                   localFallbackReason != "downloading",
+                   localFallbackReason != "not_downloaded" {
+                    self.errorMessage = "Whisper failed (iPad: \(localFallbackReason); server: \(serverError.localizedDescription))"
+                } else {
+                    self.errorMessage = "Whisper transcription failed: \(serverError.localizedDescription)"
+                }
             }
         }
     }

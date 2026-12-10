@@ -11,6 +11,8 @@ enum ReaderPreferencesStore {
     static let preferredRailSideKey = "revue.preferredRailSide"
     static let showReadingGuideKey = "revue.showReadingGuide"
     static let showDecisionControlsKey = "revue.showDecisionControls"
+    static let dictationBackendModeKey = "revue.dictationBackendMode"
+    static let localWhisperModelKey = "revue.localWhisperModel"
 
     static func load(from defaults: UserDefaults = .standard) -> ReaderPreferences {
         let savedSize: Int?
@@ -39,6 +41,8 @@ enum ReaderPreferencesStore {
         let showDecisionControls = defaults.object(forKey: showDecisionControlsKey) != nil
             ? defaults.bool(forKey: showDecisionControlsKey)
             : false
+        let dictationBackendMode = DictationBackendMode.normalized(defaults.string(forKey: dictationBackendModeKey))
+        let localWhisperModel = LocalWhisperModel.normalized(defaults.string(forKey: localWhisperModelKey))
 
         return ReaderPreferences(
             defaultFontSizePt: savedSize,
@@ -48,7 +52,9 @@ enum ReaderPreferencesStore {
             showThumbRail: showThumbRail,
             preferredRailSide: railSide,
             showReadingGuide: showReadingGuide,
-            showDecisionControls: showDecisionControls
+            showDecisionControls: showDecisionControls,
+            dictationBackendMode: dictationBackendMode,
+            localWhisperModel: localWhisperModel
         )
     }
 
@@ -82,5 +88,7 @@ enum ReaderPreferencesStore {
 
         defaults.set(preferences.showReadingGuide, forKey: showReadingGuideKey)
         defaults.set(preferences.showDecisionControls, forKey: showDecisionControlsKey)
+        defaults.set(preferences.dictationBackendMode.rawValue, forKey: dictationBackendModeKey)
+        defaults.set(preferences.localWhisperModel.rawValue, forKey: localWhisperModelKey)
     }
 }

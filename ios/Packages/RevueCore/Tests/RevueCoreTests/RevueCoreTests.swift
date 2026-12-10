@@ -3809,6 +3809,60 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(queuedReordered.activeOrLatestQuestionText, "First queued after reorder")
     }
 
+    func testDictationPreferencesDefaultsAndWhisperPromptCleanup() throws {
+        // Default ReaderPreferences select on-device Large v3 Turbo Whisper.
+        let defaults = ReaderPreferences.default
+        XCTAssertEqual(defaults.dictationBackendMode, .onDeviceWhisper)
+        XCTAssertEqual(defaults.localWhisperModel, .largeV3Turbo)
+
+        // Legacy persisted JSON without dictation keys decodes cleanly to on-device Large v3 Turbo.
+        let legacyJSON = #"{"autoSaveFontSize":true,"showThumbRail":false}"#
+        let decodedLegacy = try JSONDecoder().decode(ReaderPreferences.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.dictationBackendMode, .onDeviceWhisper)
+        XCTAssertEqual(decodedLegacy.localWhisperModel, .largeV3Turbo)
+
+        // Round-trip explicit server mode + small.en model.
+        let custom = ReaderPreferences(
+            dictationBackendMode: .serverWhisper,
+            localWhisperModel: .smallEn
+        )
+        let encoded = try JSONEncoder().encode(custom)
+        let roundTripped = try JSONDecoder().decode(ReaderPreferences.self, from: encoded)
+        XCTAssertEqual(roundTripped.dictationBackendMode, .serverWhisper)
+        XCTAssertEqual(roundTripped.localWhisperModel, .smallEn)
+
+        // Unknown raw strings safely fall back to defaults.
+        XCTAssertEqual(DictationBackendMode.normalized("bogus"), .onDeviceWhisper)
+        XCTAssertEqual(LocalWhisperModel.normalized("nonexistent_model"), .largeV3Turbo)
+
+        // Prompt builder deduplicates case-insensitively, drops 1-char/oversized hints, and respects cap.
+        let prompt = WhisperTranscriptHelper.buildPrompt(
+            freeform: "Reviewing\nbtcd\tconsensus",
+            hints: [
+                "x",
+                "BlockHeader",
+                "blockheader",
+                "CheckBlockSanity",
+                String(repeating: "a", count: 65),
+                "SpendJournal\n",
+            ]
+        )
+        XCTAssertEqual(prompt, "Reviewing btcd consensus. BlockHeader, CheckBlockSanity, SpendJournal")
+
+        let manyHints = (0..<60).map { "VeryLongIdentifierSymbolName_\($0)" }
+        let cappedPrompt = WhisperTranscriptHelper.buildPrompt(hints: manyHints)
+        XCTAssertLessThanOrEqual(cappedPrompt.count, WhisperTranscriptHelper.maxPromptChars)
+        XCTAssertFalse(cappedPrompt.hasSuffix(","))
+
+        // Transcript cleaner strips Whisper special tags, silence placeholders, and extra whitespace.
+        XCTAssertEqual(WhisperTranscriptHelper.cleanTranscript("  [BLANK_AUDIO]  "), "")
+        XCTAssertEqual(WhisperTranscriptHelper.cleanTranscript("(silence)"), "")
+        XCTAssertEqual(
+            WhisperTranscriptHelper.cleanTranscript("<|startoftranscript|><|en|><|0.00|>  Fix   checkBlockHeader\nplease <|endoftext|>"),
+            "Fix checkBlockHeader please"
+        )
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -3847,5 +3901,6 @@ final class RevueCoreTests: XCTestCase {
         ("testQuestionToFixTimelineWholeCommitCommentsAndChainedHeadResolution", testQuestionToFixTimelineWholeCommitCommentsAndChainedHeadResolution),
         ("testSessionQueueModelsTimelinePartitioningBannerPriorityAndReorderMath", testSessionQueueModelsTimelinePartitioningBannerPriorityAndReorderMath),
         ("testQueuePartitioningCompactLocationsAndPreviewFormatting", testQueuePartitioningCompactLocationsAndPreviewFormatting),
+        ("testDictationPreferencesDefaultsAndWhisperPromptCleanup", testDictationPreferencesDefaultsAndWhisperPromptCleanup),
     ]
 }
