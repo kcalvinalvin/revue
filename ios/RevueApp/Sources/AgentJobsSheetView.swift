@@ -31,9 +31,9 @@ struct AgentJobsSheetView: View {
     @State private var questions: [AgentQuestion] = []
     @State private var selectedBackend: String = "agy"
     @State private var isLoading = false
+    @State private var hasLoadedInitialData = false
     @State private var busyActionID: String?
     @State private var errorMessage: String?
-    @State private var foregroundTick: Int = 0
     @State private var editingQueuedJobID: String?
     @State private var editingQueuedJobText: String = ""
     @State private var editingQueuedJobBackend: String = "agy"
@@ -260,19 +260,28 @@ struct AgentJobsSheetView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
-                    foregroundTick += 1
+            .task(id: scenePhase == .active) {
+                guard scenePhase == .active else { return }
+                let ok = await refreshData(silent: hasLoadedInitialData)
+                if ok && !Task.isCancelled {
+                    hasLoadedInitialData = true
                 }
             }
-            .task(id: foregroundTick) {
-                await refreshData(silent: foregroundTick > 0)
+            .task(id: "\(scenePhase == .active):\(hasRunningActivity)") {
+                guard scenePhase == .active && hasRunningActivity else { return }
+                var consecutiveFailures = 0
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 1_200_000_000)
-                    guard !Task.isCancelled else { break }
-                    if hasRunningActivity {
-                        await refreshData(silent: true)
-                    }
+                    let anyActive = hasActivelyRunningJob || runningQuestionCount > 0
+                    let baseNs: UInt64 = anyActive ? 1_200_000_000 : 2_500_000_000
+                    let delayNs = PollBackoffPolicy.delayNanoseconds(
+                        baseNs: baseNs,
+                        consecutiveFailures: consecutiveFailures,
+                        maxNs: 12_000_000_000
+                    )
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    guard !Task.isCancelled, scenePhase == .active, hasRunningActivity else { break }
+                    let ok = await refreshData(silent: true)
+                    consecutiveFailures = ok ? 0 : (consecutiveFailures + 1)
                 }
             }
         }
@@ -1543,7 +1552,8 @@ struct AgentJobsSheetView: View {
 
     // MARK: - Networking & Mutations
 
-    private func refreshData(silent: Bool = false) async {
+    @discardableResult
+    private func refreshData(silent: Bool = false) async -> Bool {
         if !silent {
             isLoading = true
         }
@@ -1551,24 +1561,39 @@ struct AgentJobsSheetView: View {
         do {
             async let fetchedComments = api.listComments(reviewId: reviewId)
             async let fetchedJobs = api.listEditJobs(reviewId: reviewId)
-            async let fetchedQuestions = (try? api.listQuestions(reviewId: reviewId)) ?? []
-            let (cList, jList, qList) = try await (fetchedComments, fetchedJobs, fetchedQuestions)
-            comments = cList
-            jobs = jList
-            questions = qList
+            async let fetchedQuestions: [AgentQuestion]? = try? api.listQuestions(reviewId: reviewId)
+            let (cList, jList, qListOpt) = try await (fetchedComments, fetchedJobs, fetchedQuestions)
+            let commentsChanged = (comments != cList)
+            let jobsChanged = (jobs != jList)
+            let questionsChanged = (qListOpt != nil && questions != qListOpt)
+            if commentsChanged {
+                comments = cList
+            }
+            if jobsChanged {
+                jobs = jList
+            }
+            if let qList = qListOpt, questionsChanged {
+                questions = qList
+            }
             if let editingID = editingQueuedJobID,
                !jList.contains(where: { $0.id == editingID && $0.isQueued }) {
                 editingQueuedJobID = nil
             }
-            onCommentsChanged(cList)
-            onQuestionsChanged?(qList)
-            if !silent {
+            if commentsChanged {
+                onCommentsChanged(cList)
+            }
+            if let qList = qListOpt, questionsChanged {
+                onQuestionsChanged?(qList)
+            }
+            if !silent && errorMessage != nil {
                 errorMessage = nil
             }
+            return true
         } catch {
             if !silent {
                 errorMessage = error.localizedDescription
             }
+            return false
         }
     }
 

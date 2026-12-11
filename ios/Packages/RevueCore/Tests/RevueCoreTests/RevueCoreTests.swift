@@ -4164,6 +4164,22 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertTrue(staleSummary.needsRepush)
     }
 
+    func testPollBackoffPolicyDoublesAndCapsSafely() {
+        let base: UInt64 = 1_200_000_000
+        let maxDelay: UInt64 = 12_000_000_000
+
+        XCTAssertEqual(PollBackoffPolicy.delayNanoseconds(baseNs: base, consecutiveFailures: 0, maxNs: maxDelay), base)
+        XCTAssertEqual(PollBackoffPolicy.delayNanoseconds(baseNs: base, consecutiveFailures: -3, maxNs: maxDelay), base)
+        XCTAssertEqual(PollBackoffPolicy.delayNanoseconds(baseNs: base, consecutiveFailures: 1, maxNs: maxDelay), 2_400_000_000)
+        XCTAssertEqual(PollBackoffPolicy.delayNanoseconds(baseNs: base, consecutiveFailures: 2, maxNs: maxDelay), 4_800_000_000)
+        XCTAssertEqual(PollBackoffPolicy.delayNanoseconds(baseNs: base, consecutiveFailures: 3, maxNs: maxDelay), 9_600_000_000)
+        XCTAssertEqual(PollBackoffPolicy.delayNanoseconds(baseNs: base, consecutiveFailures: 4, maxNs: maxDelay), maxDelay)
+        XCTAssertEqual(PollBackoffPolicy.delayNanoseconds(baseNs: base, consecutiveFailures: 50, maxNs: maxDelay), maxDelay)
+        // Clamps tiny base and handles overflow cleanly.
+        XCTAssertEqual(PollBackoffPolicy.delayNanoseconds(baseNs: 0, consecutiveFailures: 0, maxNs: 500_000_000), 100_000_000)
+        XCTAssertEqual(PollBackoffPolicy.delayNanoseconds(baseNs: UInt64.max / 2, consecutiveFailures: 5, maxNs: UInt64.max), UInt64.max)
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -4205,5 +4221,6 @@ final class RevueCoreTests: XCTestCase {
         ("testDictationPreferencesDefaultsAndWhisperPromptCleanup", testDictationPreferencesDefaultsAndWhisperPromptCleanup),
         ("testWorkSessionModelsDecodePartitionOrderAndBranchPreview", testWorkSessionModelsDecodePartitionOrderAndBranchPreview),
         ("testPushModelsDecodeValidationAndBlockingRules", testPushModelsDecodeValidationAndBlockingRules),
+        ("testPollBackoffPolicyDoublesAndCapsSafely", testPollBackoffPolicyDoublesAndCapsSafely),
     ]
 }

@@ -50,7 +50,6 @@ struct AgentQuestionSheetView: View {
     @State private var submitError: String?
     @State private var queueFeedbackMessage: String?
     @State private var copiedTurnID: String?
-    @State private var foregroundTick: Int = 0
     @State private var pollGeneration: Int = 0
     @State private var isQueueTrayExpanded: Bool = true
     @State private var editingQueueItemID: String?
@@ -299,16 +298,12 @@ struct AgentQuestionSheetView: View {
             .onChange(of: activeQuestion?.id) { _, newID in
                 onActiveQuestionChanged?(newID)
             }
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
-                    foregroundTick += 1
-                }
-            }
             .onDisappear {
                 speech.stopRecording()
                 onDismissed?()
             }
-            .task(id: "\(activeQuestion?.id ?? ""):\(foregroundTick):\(pollGeneration)") {
+            .task(id: "\(activeQuestion?.id ?? ""):\(pollGeneration):\(scenePhase == .active)") {
+                guard scenePhase == .active else { return }
                 await syncAndPollActiveThread()
             }
         }
@@ -2335,7 +2330,7 @@ struct AgentQuestionSheetView: View {
             let (latestQ, latestJobs) = await (fetchedQ, fetchedJobs)
             guard !Task.isCancelled else { return }
 
-            if let latestJobs {
+            if let latestJobs, latestJobs != localEditJobs {
                 localEditJobs = latestJobs
             }
             if let latestQ, activeQuestion?.id == latestQ.id && latestQ != activeQuestion {
@@ -2345,21 +2340,32 @@ struct AgentQuestionSheetView: View {
             }
         } else if localEditJobs.contains(where: \.isRunning) {
             if let latestJobs = try? await client.listEditJobs(reviewId: revID), !Task.isCancelled {
-                localEditJobs = latestJobs
+                if latestJobs != localEditJobs {
+                    localEditJobs = latestJobs
+                }
             }
         } else {
             return
         }
 
+        var consecutiveFailures = 0
         while !Task.isCancelled {
             let curQ = activeQuestion
             let hasInFlightJobs = localEditJobs.contains(where: \.isRunning)
             let qRunning = curQ?.isRunning ?? false
             guard qRunning || hasInFlightJobs else { return }
 
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            let anyActive = (curQ?.isActivelyRunning == true) || localEditJobs.contains(where: \.isActivelyRunning)
+            let baseNs: UInt64 = anyActive ? 1_200_000_000 : 2_500_000_000
+            let delayNs = PollBackoffPolicy.delayNanoseconds(
+                baseNs: baseNs,
+                consecutiveFailures: consecutiveFailures,
+                maxNs: 12_000_000_000
+            )
+            try? await Task.sleep(nanoseconds: delayNs)
             guard !Task.isCancelled else { return }
 
+            var hadFailureThisTick = false
             if let curQ {
                 do {
                     let latest = try await client.getQuestion(reviewId: revID, questionId: curQ.id)
@@ -2370,7 +2376,7 @@ struct AgentQuestionSheetView: View {
                         onQuestionUpdated(latest)
                     }
                 } catch {
-                    // Tolerate transient tailnet hiccups while polling.
+                    hadFailureThisTick = true
                 }
             }
 
@@ -2379,7 +2385,9 @@ struct AgentQuestionSheetView: View {
                     let previousByID = Dictionary(localEditJobs.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
                     let latestJobs = try await client.listEditJobs(reviewId: revID)
                     guard !Task.isCancelled else { return }
-                    localEditJobs = latestJobs
+                    if latestJobs != localEditJobs {
+                        localEditJobs = latestJobs
+                    }
                     var anyJobCompleted = false
                     for latestJob in latestJobs {
                         let prevJob = previousByID[latestJob.id]
@@ -2402,9 +2410,11 @@ struct AgentQuestionSheetView: View {
                         }
                     }
                 } catch {
-                    // Tolerate transient tailnet hiccups while polling.
+                    hadFailureThisTick = true
                 }
             }
+
+            consecutiveFailures = hadFailureThisTick ? (consecutiveFailures + 1) : 0
 
             if let editingID = editingQueueItemID, let curQ = activeQuestion {
                 let currentQueuedIDs = Set(QuestionThreadTimeline.queuedItems(question: curQ, allJobs: localEditJobs).map(\.id))

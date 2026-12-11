@@ -27,6 +27,37 @@ private struct ActiveDiffContext: Sendable {
     let markExpandedNonAnswerable: Bool
 }
 
+private struct ToolbarChipSignature: Equatable, Sendable {
+    let title: String?
+    let symbol: String
+    let bgKey: UInt64
+    let fgKey: UInt64
+    let bold: Bool
+}
+
+private struct SubBarButtonSignature: Equatable, Sendable {
+    let title: String?
+    let symbol: String?
+    let imagePadding: CGFloat
+    let bgKey: UInt64
+    let fgKey: UInt64
+    let truncateMiddle: Bool
+}
+
+private struct TopPushSignature: Equatable, Sendable {
+    let isHidden: Bool
+    let title: String?
+    let symbol: String?
+    let bgKey: UInt64
+    let fgKey: UInt64
+}
+
+private struct StepperSignature: Equatable, Sendable {
+    let title: String
+    let symbol: String?
+    let fgKey: UInt64
+}
+
 /// Full-screen native iPadOS code review reader:
 /// - Recycled opaque Core Text CodeCanvasView spanning full width by default
 /// - Unified top bar + slide-over Commits & Files Navigator drawer + contextual Dive/Compare sub-bar
@@ -211,6 +242,23 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private var railKeyDownAt: [ObjectIdentifier: CFTimeInterval] = [:]
 
+    // Layout & chrome deduplication caches to prevent viewDidLayoutSubviews feedback loops
+    private var hasAppliedInitialLayout = false
+    private var needsFrameRelayout = false
+    private var lastLayoutBoundsSize: CGSize = .zero
+    private var lastLayoutSafeArea: UIEdgeInsets = .zero
+    private var toolbarChipSignatures: [ObjectIdentifier: ToolbarChipSignature] = [:]
+    private var subBarButtonSignatures: [ObjectIdentifier: SubBarButtonSignature] = [:]
+    private var lastTopPushSignature: TopPushSignature?
+    private var lastStepperSignature: StepperSignature?
+    private var lastNextRailTitle: String?
+    private var lastPeekActionSignature: String = ""
+    private var lastBottomToolbarWidth: CGFloat = -1
+    private var lastBottomToolbarVisibilityMask: Int = -1
+    private var lastContextSubBarSignature: String = ""
+    private var lastCompareMethodMenuSignature: String = ""
+    private var lastAgentBannerSignature: String = ""
+
     init(
         target: SelectedReviewTarget = .bundledBTCD,
         serverURL: String? = nil,
@@ -328,6 +376,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             name: UIApplication.willEnterForegroundNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
         switch target {
         case .bundledBTCD:
             loadBundledFixture()
@@ -345,6 +399,40 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             loadingOverlay.startAnimating()
             Task { await loadLiveReview(id: summary.id) }
         }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || isMovingFromParent || (parent?.isBeingDismissed == true) {
+            cancelBackgroundTasks()
+        }
+    }
+
+    private func cancelBackgroundTasks() {
+        editPollTask?.cancel()
+        editPollTask = nil
+        questionPollTask?.cancel()
+        questionPollTask = nil
+        pollingQuestionID = nil
+        foregroundSyncTask?.cancel()
+        foregroundSyncTask = nil
+        peekTask?.cancel()
+        peekTask = nil
+        compareTask?.cancel()
+        compareTask = nil
+        undoToastTask?.cancel()
+        undoToastTask = nil
+    }
+
+    @objc private func handleAppDidEnterBackground() {
+        // Stop foreground polling loops while backgrounded; willEnterForeground restarts them.
+        editPollTask?.cancel()
+        editPollTask = nil
+        questionPollTask?.cancel()
+        questionPollTask = nil
+        pollingQuestionID = nil
+        foregroundSyncTask?.cancel()
+        foregroundSyncTask = nil
     }
 
     @objc private func handleAppWillEnterForeground() {
@@ -402,28 +490,70 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         )
     }
 
+    private func requestFrameRelayout() {
+        needsFrameRelayout = true
+        view.setNeedsLayout()
+    }
+
+    private func rgbaKey(_ color: UIColor) -> UInt64 {
+        let resolved = color.resolvedColor(with: traitCollection)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        if resolved.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            let ri = UInt64(max(0, min(65535, Int((r * 65535.0).rounded()))))
+            let gi = UInt64(max(0, min(65535, Int((g * 65535.0).rounded()))))
+            let bi = UInt64(max(0, min(65535, Int((b * 65535.0).rounded()))))
+            let ai = UInt64(max(0, min(65535, Int((a * 65535.0).rounded()))))
+            return (ri << 48) | (gi << 32) | (bi << 16) | ai
+        }
+        var white: CGFloat = 0
+        if resolved.getWhite(&white, alpha: &a) {
+            let wi = UInt64(max(0, min(65535, Int((white * 65535.0).rounded()))))
+            let ai = UInt64(max(0, min(65535, Int((a * 65535.0).rounded()))))
+            return (wi << 48) | (wi << 32) | (wi << 16) | ai
+        }
+        return UInt64(bitPattern: Int64(resolved.hash))
+    }
+
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
-        view.setNeedsLayout()
+        requestFrameRelayout()
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let w = Double(view.bounds.width)
-        let h = Double(view.bounds.height)
+        let boundsSize = view.bounds.size
+        let w = Double(boundsSize.width)
+        let h = Double(boundsSize.height)
         guard w > 100 && h > 100 else { return }
 
         let newLayout = computeCurrentLayoutMetrics(width: w, height: h)
-        let widthChanged = abs(newLayout.codeRect.width - layoutMetrics.codeRect.width) > 0.5
+        let layoutChanged = !hasAppliedInitialLayout
+            || newLayout != layoutMetrics
+            || boundsSize != lastLayoutBoundsSize
+            || view.safeAreaInsets != lastLayoutSafeArea
+        let needsDisplayMap = (displayMap == nil) && (fixture != nil || activeComparison != nil || !diveStack.isEmpty)
+        guard layoutChanged || needsFrameRelayout || needsDisplayMap else {
+            return
+        }
+
+        let widthChanged = !hasAppliedInitialLayout
+            || abs(newLayout.codeRect.width - layoutMetrics.codeRect.width) > 0.5
         layoutMetrics = newLayout
+        lastLayoutBoundsSize = boundsSize
+        lastLayoutSafeArea = view.safeAreaInsets
+        hasAppliedInitialLayout = true
+        needsFrameRelayout = false
 
         applyLayoutFrames()
-        var restoredScrollY: Double? = nil
-        if widthChanged || displayMap == nil {
+        if widthChanged || needsDisplayMap {
             let priorMap = displayMap
             let priorPane = state.pane
             let oldScrollY = Double(codeCanvas.contentOffset.y)
             rebuildDisplayMap()
+            var restoredScrollY: Double? = nil
             if widthChanged, let oldMap = priorMap {
                 restoredScrollY = reanchorAfterDisplayMapRebuild(
                     oldMap: oldMap,
@@ -431,8 +561,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     oldScrollY: oldScrollY
                 )
             }
+            refreshAllUI(targetScrollY: restoredScrollY)
+        } else if layoutChanged {
+            refreshAllUI()
         }
-        refreshAllUI(targetScrollY: restoredScrollY)
     }
 
     private func loadLiveReview(id: String) async {
@@ -470,7 +602,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             }
             state = newState
             rebuildDisplayMap()
-            view.setNeedsLayout()
+            requestFrameRelayout()
             refreshAllUI()
 
             if let configuredCmp = detail.compareRef, !configuredCmp.isEmpty {
@@ -986,6 +1118,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         btn.addTarget(self, action: action, for: .touchUpInside)
     }
 
+    @discardableResult
     private func styleToolbarChip(
         _ btn: UIButton,
         title: String?,
@@ -993,7 +1126,21 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         background: UIColor,
         foreground: UIColor,
         bold: Bool = false
-    ) {
+    ) -> Bool {
+        let sig = ToolbarChipSignature(
+            title: title,
+            symbol: symbol,
+            bgKey: rgbaKey(background),
+            fgKey: rgbaKey(foreground),
+            bold: bold
+        )
+        let key = ObjectIdentifier(btn)
+        let previous = toolbarChipSignatures[key]
+        if previous == sig {
+            return false
+        }
+        toolbarChipSignatures[key] = sig
+
         var cfg = btn.configuration ?? UIButton.Configuration.filled()
         cfg.title = title
         cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: bold ? .bold : .semibold))
@@ -1010,7 +1157,52 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         btn.configuration = cfg
         btn.updateConfiguration()
-        btn.invalidateIntrinsicContentSize()
+        if previous?.title != title || previous?.symbol != symbol || previous?.bold != bold {
+            btn.invalidateIntrinsicContentSize()
+        }
+        return true
+    }
+
+    @discardableResult
+    private func applySubBarButtonConfig(
+        _ btn: UIButton,
+        title: String?,
+        symbol: String? = nil,
+        symbolPointSize: CGFloat = 10,
+        symbolWeight: UIImage.SymbolWeight = .semibold,
+        imagePadding: CGFloat = 4,
+        background: UIColor,
+        foreground: UIColor,
+        truncateMiddle: Bool = false
+    ) -> Bool {
+        let sig = SubBarButtonSignature(
+            title: title,
+            symbol: symbol,
+            imagePadding: imagePadding,
+            bgKey: rgbaKey(background),
+            fgKey: rgbaKey(foreground),
+            truncateMiddle: truncateMiddle
+        )
+        let key = ObjectIdentifier(btn)
+        if subBarButtonSignatures[key] == sig {
+            return false
+        }
+        subBarButtonSignatures[key] = sig
+
+        var cfg = btn.configuration ?? UIButton.Configuration.filled()
+        cfg.title = title
+        if let symbol {
+            cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: symbolPointSize, weight: symbolWeight))
+            cfg.imagePadding = imagePadding
+        }
+        if truncateMiddle {
+            cfg.titleLineBreakMode = .byTruncatingMiddle
+        }
+        cfg.baseForegroundColor = foreground
+        cfg.baseBackgroundColor = background
+        btn.configuration = cfg
+        btn.updateConfiguration()
+        return true
     }
 
     private func configureRailButton(_ btn: UIButton, title: String, symbol: String, id: String, action: Selector) {
@@ -1194,7 +1386,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         var pillRightEdge = rightEdge - 8
         if liveReviewID != nil {
             topPushButton.isHidden = false
-            updateTopPushButtonAppearance()
+            updateTopPushButtonAppearance(allowRelayout: false)
             let compactPush = topBar.bounds.width < 430
             let fittedPushW = ceil(topPushButton.sizeThatFits(CGSize(width: 140, height: btnH)).width)
             let pushW = compactPush ? 36 : min(116, max(68, fittedPushW))
@@ -1403,7 +1595,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         rightToolsStack.layoutIfNeeded()
         let rightSize = rightToolsStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
         let rightW = rightToolsStack.arrangedSubviews.allSatisfy(\.isHidden) ? 0 : min(w * 0.45, rightSize.width)
-        rightToolsStack.frame = CGRect(x: w - padX - rightW, y: itemY, width: rightW, height: itemH)
+        let rightFrame = CGRect(x: w - padX - rightW, y: itemY, width: rightW, height: itemH)
+        if rightToolsStack.frame != rightFrame {
+            rightToolsStack.frame = rightFrame
+        }
 
         // Center Zone: Files, Whole File / Diff, Compare
         centerToolsStack.layoutIfNeeded()
@@ -1414,7 +1609,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let centerW = min(availCenterW, centerSize.width)
         let idealCenterX = (w - centerW) * 0.5
         let clampedCenterX = max(minCenterX, min(maxCenterRight - centerW, idealCenterX))
-        centerToolsStack.frame = CGRect(x: clampedCenterX, y: itemY, width: centerW, height: itemH)
+        let centerFrame = CGRect(x: clampedCenterX, y: itemY, width: centerW, height: itemH)
+        if centerToolsStack.frame != centerFrame {
+            centerToolsStack.frame = centerFrame
+        }
+        lastBottomToolbarWidth = w
     }
 
     private func layoutUndoToastFrame() {
@@ -1755,12 +1954,15 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             let dotSize: CGFloat = 7
             let chevronW: CGFloat = 14
             let labelStartX: CGFloat = commitStatusDot.isHidden ? 10 : (10 + dotSize + 7)
-            scopeLabel.frame = CGRect(
+            let targetScopeFrame = CGRect(
                 x: labelStartX,
                 y: 0,
                 width: max(20, pillW - labelStartX - chevronW - 14),
                 height: pillH
             )
+            if scopeLabel.frame != targetScopeFrame {
+                scopeLabel.frame = targetScopeFrame
+            }
         }
 
         updateTextSizeButtonAppearance()
@@ -1781,9 +1983,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 let remainingRows = max(1, Int(ceil((maxScroll - state.scrollY) / map.metrics.rowHeightPt)))
                 nextTitle = "\(remainingRows)r"
             }
-            var cfg = nextButton.configuration ?? UIButton.Configuration.plain()
-            cfg.title = nextTitle
-            nextButton.configuration = cfg
+            if lastNextRailTitle != nextTitle {
+                lastNextRailTitle = nextTitle
+                var cfg = nextButton.configuration ?? UIButton.Configuration.plain()
+                cfg.title = nextTitle
+                nextButton.configuration = cfg
+            }
         }
 
         let pickedToken: RenderToken?
@@ -1879,24 +2084,29 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 : UIColor(red: 0.21, green: 0.17, blue: 0.09, alpha: 1.0)
 
             let returnLabel = (activeComparison != nil) ? "Interdiff" : "Diff"
-            var backCfg = diveBackButton.configuration ?? UIButton.Configuration.filled()
-            backCfg.title = diveStack.count > 1 ? "Back" : returnLabel
-            backCfg.baseForegroundColor = pal.textPrimary
-            backCfg.baseBackgroundColor = pal.railButtonBackground.withAlphaComponent(0.9)
-            diveBackButton.configuration = backCfg
-            diveBackButton.updateConfiguration()
-
-            var diffCfg = diveDiffButton.configuration ?? UIButton.Configuration.filled()
-            diffCfg.title = returnLabel
-            diffCfg.baseForegroundColor = pal.typeColor
-            diffCfg.baseBackgroundColor = pal.typeColor.withAlphaComponent(0.18)
-            diveDiffButton.configuration = diffCfg
-            diveDiffButton.updateConfiguration()
+            let backTitle = diveStack.count > 1 ? "Back" : returnLabel
+            let backChanged = applySubBarButtonConfig(
+                diveBackButton,
+                title: backTitle,
+                background: pal.railButtonBackground.withAlphaComponent(0.9),
+                foreground: pal.textPrimary
+            )
+            let diffChanged = applySubBarButtonConfig(
+                diveDiffButton,
+                title: returnLabel,
+                background: pal.typeColor.withAlphaComponent(0.18),
+                foreground: pal.typeColor
+            )
 
             let depthTag = diveStack.count > 1 ? " (\(diveStack.count))" : ""
-            divePathLabel.text = "\(dive.filePath) @ \(String(dive.sha.prefix(8)))\(depthTag)"
+            let pathText = "\(dive.filePath) @ \(String(dive.sha.prefix(8)))\(depthTag)"
+            divePathLabel.text = pathText
             divePathLabel.textColor = pal.textPrimary
-            layoutContextSubBarContents()
+            let subBarSig = "dive|\(Int(contextSubBar.bounds.width))|\(diveStack.count)|\(backTitle)|\(returnLabel)"
+            if backChanged || diffChanged || subBarSig != lastContextSubBarSignature {
+                lastContextSubBarSignature = subBarSig
+                layoutContextSubBarContents()
+            }
         } else if let cmp = activeComparison {
             contextSubBar.isHidden = false
             contextSubBar.backgroundColor = isLight
@@ -1922,13 +2132,16 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 }
                 compareModeOrder = modes
                 compareModeSignature = sig
-            } else if let commitSegIdx = compareModeOrder.firstIndex(of: .perCommit) {
+            } else if let commitSegIdx = compareModeOrder.firstIndex(of: .perCommit),
+                      compareModeControl.titleForSegment(at: commitSegIdx) != commitsTitle {
                 compareModeControl.setTitle(commitsTitle, forSegmentAt: commitSegIdx)
             }
 
             if let selectedSegIdx = compareModeOrder.firstIndex(of: cmp.mode) {
-                compareModeControl.selectedSegmentIndex = selectedSegIdx
-            } else if compareModeControl.numberOfSegments > 0 {
+                if compareModeControl.selectedSegmentIndex != selectedSegIdx {
+                    compareModeControl.selectedSegmentIndex = selectedSegIdx
+                }
+            } else if compareModeControl.numberOfSegments > 0 && compareModeControl.selectedSegmentIndex != 0 {
                 compareModeControl.selectedSegmentIndex = 0
             }
 
@@ -1939,17 +2152,21 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             shouldShowCompareMethodButton = false
             compareDetailControl.isHidden = true
             compareMethodButton.isHidden = true
+            var methodChanged = false
             if cmp.mode == .perCommit, let entry = cmp.currentEntry {
                 let hasBranch = hasBranchCommit(sha: entry.commit.sha)
                 if cmp.canToggleFullCommit(for: entry, hasBranchCommit: hasBranch) {
                     shouldShowCompareDetailControl = true
                     compareDetailControl.isHidden = false
                     let isFull = cmp.isShowingFullCommit(for: entry, hasBranchCommit: hasBranch)
-                    compareDetailControl.selectedSegmentIndex = isFull ? 1 : 0
+                    let desiredIdx = isFull ? 1 : 0
+                    if compareDetailControl.selectedSegmentIndex != desiredIdx {
+                        compareDetailControl.selectedSegmentIndex = desiredIdx
+                    }
                 } else if entry.interdiffMode == "conflict_fallback" {
                     shouldShowCompareMethodButton = true
                     compareMethodButton.isHidden = false
-                    configureCompareConflictMethodButton(
+                    methodChanged = configureCompareConflictMethodButton(
                         title: "Conflict • Full",
                         note: entry.interdiffNote ?? "Merge-tree conflicted; showing full commit diff.",
                         palette: pal,
@@ -1959,30 +2176,36 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             } else if cmp.mode == .netDiff && (r.baseMovedCommits > 0 || cmp.directOnly || cmp.isConflictFallback) {
                 shouldShowCompareMethodButton = true
                 compareMethodButton.isHidden = false
-                configureNetDiffMethodButton(cmp: cmp, palette: pal)
+                methodChanged = configureNetDiffMethodButton(cmp: cmp, palette: pal)
             }
 
             let targetLabel = formatCompareTargetLabel(r, includeSha: false)
-            var targetCfg = compareTargetButton.configuration ?? UIButton.Configuration.filled()
-            targetCfg.title = "vs \(targetLabel)"
-            targetCfg.titleLineBreakMode = .byTruncatingMiddle
-            targetCfg.baseForegroundColor = pal.textPrimary
-            targetCfg.baseBackgroundColor = pal.railButtonBackground.withAlphaComponent(0.9)
-            compareTargetButton.configuration = targetCfg
-            compareTargetButton.updateConfiguration()
+            let targetChanged = applySubBarButtonConfig(
+                compareTargetButton,
+                title: "vs \(targetLabel)",
+                background: pal.railButtonBackground.withAlphaComponent(0.9),
+                foreground: pal.textPrimary,
+                truncateMiddle: true
+            )
+            let doneChanged = applySubBarButtonConfig(
+                compareDoneButton,
+                title: "Exit",
+                symbol: "xmark",
+                symbolPointSize: 10,
+                symbolWeight: .bold,
+                imagePadding: 4,
+                background: UIColor.systemRed.withAlphaComponent(isLight ? 0.13 : 0.20),
+                foreground: UIColor.systemRed
+            )
 
-            var doneCfg = compareDoneButton.configuration ?? UIButton.Configuration.filled()
-            doneCfg.title = "Exit"
-            doneCfg.image = UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold))
-            doneCfg.imagePadding = 4
-            doneCfg.baseForegroundColor = UIColor.systemRed
-            doneCfg.baseBackgroundColor = UIColor.systemRed.withAlphaComponent(isLight ? 0.13 : 0.20)
-            compareDoneButton.configuration = doneCfg
-            compareDoneButton.updateConfiguration()
-
-            layoutContextSubBarContents()
+            let subBarSig = "cmp|\(Int(contextSubBar.bounds.width))|\(sig)|\(commitsTitle)|\(cmp.mode.rawValue)|\(shouldShowCompareDetailControl)|\(shouldShowCompareMethodButton)|\(targetLabel)"
+            if methodChanged || targetChanged || doneChanged || subBarSig != lastContextSubBarSignature {
+                lastContextSubBarSignature = subBarSig
+                layoutContextSubBarContents()
+            }
         } else {
             contextSubBar.isHidden = true
+            lastContextSubBarSignature = ""
         }
     }
 
@@ -2006,7 +2229,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
     }
 
-    private func configureNetDiffMethodButton(cmp: CompareSessionState, palette pal: ThemePalette) {
+    @discardableResult
+    private func configureNetDiffMethodButton(cmp: CompareSessionState, palette pal: ThemePalette) -> Bool {
         let r = cmp.response
         let isConflict = cmp.isConflictFallback
         let title: String
@@ -2022,50 +2246,18 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             symbol = "chevron.down"
         }
 
-        var cfg = compareMethodButton.configuration ?? UIButton.Configuration.filled()
-        cfg.title = title
-        cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
-        cfg.imagePadding = 4
-        cfg.baseForegroundColor = isConflict ? UIColor.systemOrange : pal.textPrimary
-        cfg.baseBackgroundColor = isConflict
-            ? UIColor.systemOrange.withAlphaComponent(0.20)
-            : pal.railButtonBackground.withAlphaComponent(0.9)
-        compareMethodButton.configuration = cfg
-        compareMethodButton.updateConfiguration()
-
-        var actions: [UIAction] = []
-        actions.append(UIAction(
-            title: "Strip upstream changes (merge-tree)",
-            image: UIImage(systemName: "arrow.triangle.merge"),
-            state: cmp.directOnly ? .off : .on
-        ) { [weak self] _ in
-            guard let self, let active = self.activeComparison, active.directOnly else { return }
-            self.reloadComparison(against: active.response.againstRef, directOnly: false)
-        })
-        actions.append(UIAction(
-            title: "Raw two-dot diff (include upstream)",
-            image: UIImage(systemName: "arrow.left.arrow.right"),
-            state: cmp.directOnly ? .on : .off
-        ) { [weak self] _ in
-            guard let self, let active = self.activeComparison, !active.directOnly else { return }
-            self.reloadComparison(against: active.response.againstRef, directOnly: true)
-        })
-        if isConflict && cmp.hasEntries {
-            actions.append(UIAction(
-                title: "Inspect Per-Commit Interdiffs",
-                image: UIImage(systemName: "list.bullet")
-            ) { [weak self] _ in
-                self?.switchCompareMode(.perCommit)
-            })
-        }
-        if isConflict && cmp.hasRangeDiff {
-            actions.append(UIAction(
-                title: "Open git range-diff",
-                image: UIImage(systemName: "text.alignleft")
-            ) { [weak self] _ in
-                self?.switchCompareMode(.rangeDiff)
-            })
-        }
+        let changed = applySubBarButtonConfig(
+            compareMethodButton,
+            title: title,
+            symbol: symbol,
+            symbolPointSize: 10,
+            symbolWeight: .semibold,
+            imagePadding: 4,
+            background: isConflict
+                ? UIColor.systemOrange.withAlphaComponent(0.20)
+                : pal.railButtonBackground.withAlphaComponent(0.9),
+            foreground: isConflict ? UIColor.systemOrange : pal.textPrimary
+        )
 
         let menuTitle: String
         if let note = r.netDiffNote, !note.isEmpty {
@@ -2078,40 +2270,86 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 directOnly: cmp.directOnly
             )
         }
-        compareMethodButton.menu = UIMenu(title: menuTitle, children: actions)
+        let menuSig = "net|\(menuTitle)|\(cmp.directOnly)|\(isConflict)|\(cmp.hasEntries)|\(cmp.hasRangeDiff)"
+        if menuSig != lastCompareMethodMenuSignature {
+            lastCompareMethodMenuSignature = menuSig
+            var actions: [UIAction] = []
+            actions.append(UIAction(
+                title: "Strip upstream changes (merge-tree)",
+                image: UIImage(systemName: "arrow.triangle.merge"),
+                state: cmp.directOnly ? .off : .on
+            ) { [weak self] _ in
+                guard let self, let active = self.activeComparison, active.directOnly else { return }
+                self.reloadComparison(against: active.response.againstRef, directOnly: false)
+            })
+            actions.append(UIAction(
+                title: "Raw two-dot diff (include upstream)",
+                image: UIImage(systemName: "arrow.left.arrow.right"),
+                state: cmp.directOnly ? .on : .off
+            ) { [weak self] _ in
+                guard let self, let active = self.activeComparison, !active.directOnly else { return }
+                self.reloadComparison(against: active.response.againstRef, directOnly: true)
+            })
+            if isConflict && cmp.hasEntries {
+                actions.append(UIAction(
+                    title: "Inspect Per-Commit Interdiffs",
+                    image: UIImage(systemName: "list.bullet")
+                ) { [weak self] _ in
+                    self?.switchCompareMode(.perCommit)
+                })
+            }
+            if isConflict && cmp.hasRangeDiff {
+                actions.append(UIAction(
+                    title: "Open git range-diff",
+                    image: UIImage(systemName: "text.alignleft")
+                ) { [weak self] _ in
+                    self?.switchCompareMode(.rangeDiff)
+                })
+            }
+            compareMethodButton.menu = UIMenu(title: menuTitle, children: actions)
+        }
+        return changed
     }
 
+    @discardableResult
     private func configureCompareConflictMethodButton(
         title: String,
         note: String,
         palette pal: ThemePalette,
         cmp: CompareSessionState
-    ) {
-        var cfg = compareMethodButton.configuration ?? UIButton.Configuration.filled()
-        cfg.title = title
-        cfg.image = UIImage(systemName: "exclamationmark.triangle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
-        cfg.imagePadding = 4
-        cfg.baseForegroundColor = UIColor.systemOrange
-        cfg.baseBackgroundColor = UIColor.systemOrange.withAlphaComponent(0.20)
-        compareMethodButton.configuration = cfg
-        compareMethodButton.updateConfiguration()
+    ) -> Bool {
+        let changed = applySubBarButtonConfig(
+            compareMethodButton,
+            title: title,
+            symbol: "exclamationmark.triangle.fill",
+            symbolPointSize: 10,
+            symbolWeight: .semibold,
+            imagePadding: 4,
+            background: UIColor.systemOrange.withAlphaComponent(0.20),
+            foreground: UIColor.systemOrange
+        )
 
-        var actions: [UIAction] = []
-        if cmp.hasRangeDiff {
+        let menuSig = "conflict|\(note)|\(cmp.hasRangeDiff)"
+        if menuSig != lastCompareMethodMenuSignature {
+            lastCompareMethodMenuSignature = menuSig
+            var actions: [UIAction] = []
+            if cmp.hasRangeDiff {
+                actions.append(UIAction(
+                    title: "View in git range-diff",
+                    image: UIImage(systemName: "text.alignleft")
+                ) { [weak self] _ in
+                    self?.switchCompareMode(.rangeDiff)
+                })
+            }
             actions.append(UIAction(
-                title: "View in git range-diff",
-                image: UIImage(systemName: "text.alignleft")
+                title: "View Net Diff",
+                image: UIImage(systemName: "arrow.left.arrow.right")
             ) { [weak self] _ in
-                self?.switchCompareMode(.rangeDiff)
+                self?.switchCompareMode(.netDiff)
             })
+            compareMethodButton.menu = UIMenu(title: note, children: actions)
         }
-        actions.append(UIAction(
-            title: "View Net Diff",
-            image: UIImage(systemName: "arrow.left.arrow.right")
-        ) { [weak self] _ in
-            self?.switchCompareMode(.netDiff)
-        })
-        compareMethodButton.menu = UIMenu(title: note, children: actions)
+        return changed
     }
 
     private func currentPeekTypography() -> PeekTypographyMetrics {
@@ -2239,6 +2477,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             peekPane.isHidden = true
             lastPeekContentKey = ""
             lastPeekRenderSignature = ""
+            lastPeekActionSignature = ""
 
         case let .token(pick):
             peekPane.isHidden = false
@@ -2433,15 +2672,15 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     private func rebuildPeekActionBar() {
-        for v in peekActionStack.arrangedSubviews {
-            peekActionStack.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
-
         let pal = ThemePalette.forName(tunables.theme)
         var actions: [(title: String, symbol: String?, id: String, selector: Selector, accent: Bool, tint: UIColor?)] = []
         switch state.pane {
         case .closed:
+            for v in peekActionStack.arrangedSubviews {
+                peekActionStack.removeArrangedSubview(v)
+                v.removeFromSuperview()
+            }
+            lastPeekActionSignature = ""
             return
         case let .token(pick):
             if showingRefsInPane, let refs = currentRefs, (refs.sites?.isEmpty == false) {
@@ -2512,6 +2751,20 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 }
                 actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false, nil))
             }
+        }
+
+        let actionSig = "\(tunables.theme)|" + actions.map { item in
+            let tintKey = item.tint.map { String(rgbaKey($0)) } ?? "def"
+            return "\(item.id):\(item.title):\(item.symbol ?? ""):\(item.accent):\(tintKey)"
+        }.joined(separator: ";")
+        if actionSig == lastPeekActionSignature && peekActionStack.arrangedSubviews.count == actions.count {
+            return
+        }
+        lastPeekActionSignature = actionSig
+
+        for v in peekActionStack.arrangedSubviews {
+            peekActionStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
         }
 
         for item in actions {
@@ -2636,9 +2889,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let effectiveBarW = stripView.bounds.width > 0 ? stripView.bounds.width : CGFloat(layoutMetrics.stripRect.width)
         let compactLabels = effectiveBarW < 620
         let compactDecisionLabels = compactLabels || (preferences.showDecisionControls && effectiveBarW < 780)
+        var anyChanged = false
 
         // MARK: Left Zone — Smart Stepper (Commits / Compare Commits / Net Files / Range Pairs)
-        updateBottomStepperState(scrollY: state.scrollY)
+        if updateBottomStepperState(scrollY: state.scrollY) {
+            anyChanged = true
+        }
 
         // MARK: Center Zone — Files, Whole File / Diff, Compare
         let fileCount: Int
@@ -2649,37 +2905,43 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         let showFileCount = !compactDecisionLabels && fileCount > 0
         let filesTitle: String? = compactLabels ? nil : (showFileCount ? "Files (\(fileCount))" : "Files")
-        styleToolbarChip(
+        if styleToolbarChip(
             filesToolbarBtn,
             title: filesTitle,
             symbol: "doc.on.doc",
             background: pal.railButtonBackground,
             foreground: pal.textPrimary
-        )
+        ) {
+            anyChanged = true
+        }
         filesToolbarBtn.isEnabled = fileCount > 0
         filesToolbarBtn.alpha = fileCount > 0 ? 1.0 : 0.4
 
         if !diveStack.isEmpty {
             let diveReturnTitle = (activeComparison != nil) ? "Interdiff" : "Diff"
-            styleToolbarChip(
+            if styleToolbarChip(
                 wholeFileToolbarBtn,
                 title: compactLabels ? nil : diveReturnTitle,
                 symbol: "arrow.uturn.backward",
                 background: pal.typeColor.withAlphaComponent(0.22),
                 foreground: pal.typeColor,
                 bold: true
-            )
+            ) {
+                anyChanged = true
+            }
             wholeFileToolbarBtn.isEnabled = true
             wholeFileToolbarBtn.alpha = 1.0
         } else {
             let canOpenFile = (liveReviewID != nil) && (activeDisplayCommit()?.files.isEmpty == false) && !activeCommitSHA().isEmpty
-            styleToolbarChip(
+            if styleToolbarChip(
                 wholeFileToolbarBtn,
                 title: compactLabels ? nil : "Whole",
                 symbol: "doc.plaintext",
                 background: pal.railButtonBackground,
                 foreground: pal.textPrimary
-            )
+            ) {
+                anyChanged = true
+            }
             wholeFileToolbarBtn.isEnabled = canOpenFile
             wholeFileToolbarBtn.alpha = canOpenFile ? 1.0 : 0.4
         }
@@ -2687,14 +2949,16 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let compareActive = (activeComparison != nil)
         let compareBg = compareActive ? UIColor.systemIndigo.withAlphaComponent(0.28) : pal.railButtonBackground
         let compareFg = compareActive ? UIColor.systemIndigo : pal.textPrimary
-        styleToolbarChip(
+        if styleToolbarChip(
             compareToolbarBtn,
             title: compactLabels ? nil : "Compare",
             symbol: "arrow.left.arrow.right",
             background: compareBg,
             foreground: compareFg,
             bold: compareActive
-        )
+        ) {
+            anyChanged = true
+        }
 
         // MARK: Right Zone — Ask AI + Agent Edits + Optional Approve / Reject / Push
         if liveReviewID != nil {
@@ -2717,14 +2981,16 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 askTitle = "Ask"
             }
             let askHighlight = isActivelyAsking || queuedQTurns > 0 || qCount > 0
-            styleToolbarChip(
+            if styleToolbarChip(
                 askToolbarBtn,
                 title: askTitle,
                 symbol: "questionmark.bubble",
                 background: askHighlight ? UIColor.systemIndigo.withAlphaComponent(0.24) : pal.railButtonBackground,
                 foreground: askHighlight ? UIColor.systemIndigo : pal.textPrimary,
                 bold: askHighlight
-            )
+            ) {
+                anyChanged = true
+            }
 
             editsToolbarBtn.isHidden = false
             let noteCount = queuedCommentCountForCurrentCommit()
@@ -2749,14 +3015,16 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 editsTitle = "Edits"
             }
             let highlight = isActivelyEditing || queuedEditCount > 0 || noteCount > 0
-            styleToolbarChip(
+            if styleToolbarChip(
                 editsToolbarBtn,
                 title: editsTitle,
                 symbol: "sparkles",
                 background: highlight ? pal.typeColor.withAlphaComponent(0.22) : pal.railButtonBackground,
                 foreground: highlight ? pal.typeColor : pal.textPrimary,
                 bold: highlight
-            )
+            ) {
+                anyChanged = true
+            }
         } else {
             askToolbarBtn.isHidden = true
             editsToolbarBtn.isHidden = true
@@ -2769,41 +3037,58 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             let curDec = currentCommitDecision()
             let isNo = (curDec == .no)
             let isYes = (curDec == .yes)
-            styleToolbarChip(
+            if styleToolbarChip(
                 rejectToolbarBtn,
                 title: compactDecisionLabels ? nil : "No",
                 symbol: "xmark",
                 background: isNo ? UIColor.systemRed.withAlphaComponent(0.32) : pal.railButtonBackground,
                 foreground: isNo ? UIColor.systemRed : pal.textMuted,
                 bold: isNo
-            )
-            styleToolbarChip(
+            ) {
+                anyChanged = true
+            }
+            if styleToolbarChip(
                 approveToolbarBtn,
                 title: compactDecisionLabels ? nil : "Yes",
                 symbol: "checkmark",
                 background: isYes ? UIColor.systemGreen.withAlphaComponent(0.28) : pal.railButtonBackground,
                 foreground: isYes ? UIColor.systemGreen : pal.textMuted,
                 bold: isYes
-            )
+            ) {
+                anyChanged = true
+            }
         }
 
         let showPush = preferences.showDecisionControls && state.allCommitsApproved && diveStack.isEmpty
         pushToolbarBtn.isHidden = !showPush
         if showPush {
-            styleToolbarChip(
+            if styleToolbarChip(
                 pushToolbarBtn,
                 title: compactLabels ? nil : "Push",
                 symbol: "arrow.up.circle.fill",
                 background: UIColor.systemGreen.withAlphaComponent(0.26),
                 foreground: UIColor.systemGreen,
                 bold: true
-            )
+            ) {
+                anyChanged = true
+            }
         }
 
-        layoutBottomToolbarContents()
+        let visibilityMask =
+            (askToolbarBtn.isHidden ? 0 : 1)
+            | (editsToolbarBtn.isHidden ? 0 : 2)
+            | (rejectToolbarBtn.isHidden ? 0 : 4)
+            | (approveToolbarBtn.isHidden ? 0 : 8)
+            | (pushToolbarBtn.isHidden ? 0 : 16)
+            | ((activeComparison != nil && activeComparison?.mode != .perCommit) ? 32 : 0)
+        if anyChanged || visibilityMask != lastBottomToolbarVisibilityMask || abs(stripView.bounds.width - lastBottomToolbarWidth) > 0.5 {
+            lastBottomToolbarVisibilityMask = visibilityMask
+            layoutBottomToolbarContents()
+        }
     }
 
-    private func updateBottomStepperState(scrollY: Double) {
+    @discardableResult
+    private func updateBottomStepperState(scrollY: Double) -> Bool {
         let pal = ThemePalette.forName(tunables.theme)
         var canPrev = false
         var canNext = false
@@ -2872,19 +3157,29 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         nextCommitToolbarBtn.alpha = nextCommitToolbarBtn.isEnabled ? 1.0 : 0.35
         nextCommitToolbarBtn.tintColor = pal.textPrimary
 
-        var cfg = commitCounterToolbarBtn.configuration ?? UIButton.Configuration.plain()
-        cfg.title = counterTitle
-        if let sym = counterSymbol {
-            cfg.image = UIImage(systemName: sym, withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
-            cfg.imagePadding = 3
-        } else {
-            cfg.image = nil
-            cfg.imagePadding = 0
+        let stepperSig = StepperSignature(
+            title: counterTitle,
+            symbol: counterSymbol,
+            fgKey: rgbaKey(pal.typeColor)
+        )
+        let changed = (lastStepperSignature != stepperSig)
+        if changed {
+            lastStepperSignature = stepperSig
+            var cfg = commitCounterToolbarBtn.configuration ?? UIButton.Configuration.plain()
+            cfg.title = counterTitle
+            if let sym = counterSymbol {
+                cfg.image = UIImage(systemName: sym, withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
+                cfg.imagePadding = 3
+            } else {
+                cfg.image = nil
+                cfg.imagePadding = 0
+            }
+            cfg.baseForegroundColor = pal.typeColor
+            commitCounterToolbarBtn.configuration = cfg
+            commitCounterToolbarBtn.updateConfiguration()
         }
-        cfg.baseForegroundColor = pal.typeColor
-        commitCounterToolbarBtn.configuration = cfg
-        commitCounterToolbarBtn.updateConfiguration()
         commitCounterToolbarBtn.accessibilityLabel = accessibilityText
+        return changed
     }
 
     private func currentCommitDecision() -> CommitDecision {
@@ -3315,12 +3610,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     @objc private func tapInbox() {
-        editPollTask?.cancel()
-        questionPollTask?.cancel()
-        foregroundSyncTask?.cancel()
-        peekTask?.cancel()
-        compareTask?.cancel()
-        undoToastTask?.cancel()
+        cancelBackgroundTasks()
         onDismissToInbox?()
     }
     @objc private func railKeyTouchDown(_ sender: UIButton) { railKeyDownAt[ObjectIdentifier(sender)] = CACurrentMediaTime() }
@@ -3587,7 +3877,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     self.state.decisions[i] = d
                 }
             }
-            self.view.setNeedsLayout()
+            self.requestFrameRelayout()
             self.refreshAllUI()
         }
     }
@@ -4134,6 +4424,15 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             btn.setTitleColor(pal.textPrimary, for: .normal)
         }
 
+        toolbarChipSignatures.removeAll()
+        subBarButtonSignatures.removeAll()
+        lastTopPushSignature = nil
+        lastStepperSignature = nil
+        lastNextRailTitle = nil
+        lastPeekActionSignature = ""
+        lastContextSubBarSignature = ""
+        lastAgentBannerSignature = ""
+
         updateTextSizeButtonAppearance()
         updateTopPushButtonAppearance()
         updateContextSubBar()
@@ -4141,9 +4440,13 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         updateAgentBanner()
     }
 
-    private func updateTopPushButtonAppearance() {
+    private func updateTopPushButtonAppearance(allowRelayout: Bool = true) {
         guard liveReviewID != nil else {
-            topPushButton.isHidden = true
+            let hiddenSig = TopPushSignature(isHidden: true, title: nil, symbol: nil, bgKey: 0, fgKey: 0)
+            if lastTopPushSignature != hiddenSig {
+                lastTopPushSignature = hiddenSig
+                topPushButton.isHidden = true
+            }
             return
         }
         topPushButton.isHidden = false
@@ -4184,7 +4487,19 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             fg = pal.typeColor
         }
 
-        let previousTitle = topPushButton.configuration?.title
+        let sig = TopPushSignature(
+            isHidden: false,
+            title: title,
+            symbol: symbol,
+            bgKey: rgbaKey(bg),
+            fgKey: rgbaKey(fg)
+        )
+        if lastTopPushSignature == sig {
+            return
+        }
+        let previousTitle = lastTopPushSignature?.title ?? topPushButton.configuration?.title
+        lastTopPushSignature = sig
+
         var cfg = topPushButton.configuration ?? UIButton.Configuration.filled()
         cfg.title = title
         cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold))
@@ -4202,8 +4517,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         topPushButton.configuration = cfg
         topPushButton.updateConfiguration()
-        if previousTitle != title {
-            view.setNeedsLayout()
+        if allowRelayout && previousTitle != title {
+            requestFrameRelayout()
         }
     }
 
@@ -4307,7 +4622,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 self.preferences.showThumbRail = enabled
                 ReaderPreferencesStore.save(self.preferences)
                 let restoredY = self.syncLayoutMetricsIfNeeded()
-                self.view.setNeedsLayout()
+                self.requestFrameRelayout()
                 self.refreshAllUI(targetScrollY: restoredY)
                 return self.displayMap?.metrics.columns ?? self.currentMetrics().columns
             },
@@ -4316,7 +4631,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 self.preferences.preferredRailSide = side
                 ReaderPreferencesStore.save(self.preferences)
                 self.tunables.railSide = side
-                self.view.setNeedsLayout()
+                self.requestFrameRelayout()
                 self.refreshAllUI()
             },
             onCollapseAllFiles: { [weak self] collapsed in
@@ -5029,7 +5344,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 self.tunables = effective
                 self.state.fontSizePt = effective.fontSizePt
                 self.applyThemeToChrome()
-                self.view.setNeedsLayout()
+                self.requestFrameRelayout()
                 self.rebuildDisplayMap()
                 let restoredY = oldMap.flatMap {
                     self.reanchorAfterDisplayMapRebuild(oldMap: $0, oldPane: oldPane, oldScrollY: oldScrollY)
@@ -5810,19 +6125,24 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private func startPollingEditQueue() {
         guard let reviewID = liveReviewID else { return }
+        guard UIApplication.shared.applicationState != .background else { return }
         for j in recentEditJobs where j.isRunning {
             trackedInFlightEditIDs.insert(j.id)
         }
         editPollTask?.cancel()
         editPollTask = Task { [weak self] in
+            var consecutiveFailures = 0
             while !Task.isCancelled {
                 guard let self else { return }
+                var baseDelayNs: UInt64 = 1_200_000_000
                 do {
                     let latestJobs = try await self.api.listEditJobs(reviewId: reviewID)
                     guard !Task.isCancelled else { return }
+                    consecutiveFailures = 0
                     for j in latestJobs where j.isRunning {
                         self.trackedInFlightEditIDs.insert(j.id)
                     }
+                    let jobsChanged = (self.recentEditJobs != latestJobs)
                     self.recentEditJobs = latestJobs
 
                     let newlyFinished = latestJobs.filter { job in
@@ -5837,22 +6157,32 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     }
                     guard !Task.isCancelled else { return }
 
+                    let prevBanner = self.bannerJob
                     self.bannerJob = AgentQueueHelper.preferredBannerJob(
                         from: self.recentEditJobs,
                         currentBanner: self.bannerJob,
                         dismissedID: self.bannerDismissedJobID
                     )
-                    self.updateAgentBanner()
-                    self.updateBottomToolbar()
+                    if jobsChanged || self.bannerJob != prevBanner {
+                        self.updateAgentBanner()
+                        self.updateBottomToolbar()
+                    }
 
                     if !self.recentEditJobs.contains(where: \.isRunning) {
                         self.editPollTask = nil
                         return
                     }
+                    let anyActive = self.recentEditJobs.contains(where: \.isActivelyRunning)
+                    baseDelayNs = anyActive ? 1_200_000_000 : 2_500_000_000
                 } catch {
-                    // Keep polling softly across transient tailnet hiccups.
+                    consecutiveFailures += 1
                 }
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                let sleepNs = PollBackoffPolicy.delayNanoseconds(
+                    baseNs: baseDelayNs,
+                    consecutiveFailures: consecutiveFailures,
+                    maxNs: 12_000_000_000
+                )
+                try? await Task.sleep(nanoseconds: sleepNs)
             }
         }
     }
@@ -6110,6 +6440,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     private func startPollingQuestion(questionId: String) {
         guard let reviewID = liveReviewID else { return }
+        guard UIApplication.shared.applicationState != .background else { return }
         questionPollTask?.cancel()
         pollingQuestionID = questionId
         questionPollTask = Task { [weak self] in
@@ -6119,24 +6450,37 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     self?.questionPollTask = nil
                 }
             }
+            var consecutiveFailures = 0
             while !Task.isCancelled {
                 guard let self else { return }
+                var baseDelayNs: UInt64 = 1_200_000_000
                 do {
                     let latest = try await self.api.getQuestion(reviewId: reviewID, questionId: questionId)
                     guard !Task.isCancelled else { return }
+                    consecutiveFailures = 0
+                    let prev = self.reviewQuestions.first(where: { $0.id == latest.id })
+                    let prevBanner = self.bannerQuestion
                     self.upsertQuestion(latest)
                     self.bannerQuestion = latest
-                    self.updateAgentBanner()
-                    self.updateBottomToolbar()
+                    if prev != latest || prevBanner != latest {
+                        self.updateAgentBanner()
+                        self.updateBottomToolbar()
+                    }
 
                     if !latest.isRunning {
                         await self.handleQuestionFinished(latest)
                         return
                     }
+                    baseDelayNs = latest.isActivelyRunning ? 1_200_000_000 : 2_500_000_000
                 } catch {
-                    // Keep polling softly across transient tailnet hiccups.
+                    consecutiveFailures += 1
                 }
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                let sleepNs = PollBackoffPolicy.delayNanoseconds(
+                    baseNs: baseDelayNs,
+                    consecutiveFailures: consecutiveFailures,
+                    maxNs: 12_000_000_000
+                )
+                try? await Task.sleep(nanoseconds: sleepNs)
             }
         }
     }
@@ -6203,18 +6547,37 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private func updateAgentBanner() {
         guard state.screen == .code,
               let item = activeBannerItem() else {
-            agentSpinner.stopAnimating()
-            agentBanner.isHidden = true
+            if lastAgentBannerSignature != "hidden" {
+                lastAgentBannerSignature = "hidden"
+                agentSpinner.stopAnimating()
+                agentBanner.isHidden = true
+            }
             return
         }
 
+        let queuedCount = recentEditJobs.filter(\.isQueued).count
+        let bannerSig: String
+        switch item {
+        case let .edit(job):
+            bannerSig = "edit|\(tunables.theme)|\(job.id)|\(job.status)|\(job.latestProgressLine)|\(queuedCount)|\(job.newShortSha ?? "")|\(job.rebasedCommits)|\(job.revertible)|\(job.oldHeadSha.isEmpty)|\(job.error ?? "")"
+        case let .question(q):
+            bannerSig = "q|\(tunables.theme)|\(q.id)|\(q.status)|\(q.displayLocation)|\(q.latestProgressLine)|\(q.queuedTurnCount)|\(q.latestAnswerText?.prefix(80) ?? "")|\(q.error ?? "")"
+        }
+        if bannerSig == lastAgentBannerSignature && !agentBanner.isHidden {
+            return
+        }
+        lastAgentBannerSignature = bannerSig
+
         let pal = ThemePalette.forName(tunables.theme)
         agentBanner.isHidden = false
-        view.bringSubviewToFront(agentBanner)
+        if let loadingIdx = view.subviews.firstIndex(of: loadingOverlay),
+           let bannerIdx = view.subviews.firstIndex(of: agentBanner),
+           bannerIdx < loadingIdx {
+            view.insertSubview(agentBanner, aboveSubview: loadingOverlay)
+        }
 
         switch item {
         case let .edit(job):
-            let queuedCount = recentEditJobs.filter(\.isQueued).count
             if job.isActivelyRunning {
                 agentBanner.layer.borderColor = pal.pickHighlightStroke.cgColor
                 agentSpinner.startAnimating()

@@ -636,8 +636,14 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         self.selectedRowIndex = selectedRowIndex
 
         let totalHeight = CGFloat(map.totalHeightPt)
-        contentSize = CGSize(width: bounds.width, height: max(bounds.height, totalHeight + 160))
-        rowsContainer.frame = CGRect(x: 0, y: 0, width: bounds.width, height: contentSize.height)
+        let targetContentSize = CGSize(width: bounds.width, height: max(bounds.height, totalHeight + 160))
+        if abs(contentSize.width - targetContentSize.width) > 0.5 || abs(contentSize.height - targetContentSize.height) > 0.5 {
+            contentSize = targetContentSize
+        }
+        let targetRowsFrame = CGRect(x: 0, y: 0, width: bounds.width, height: contentSize.height)
+        if rowsContainer.frame != targetRowsFrame {
+            rowsContainer.frame = targetRowsFrame
+        }
 
         if let targetY = targetScrollOffsetY {
             let maxOffsetY = max(0, contentSize.height - bounds.height)
@@ -647,10 +653,13 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
             }
         }
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        readingLineLayer.frame = CGRect(x: gutterWidth, y: contentOffset.y + readingLineY, width: max(0, bounds.width - gutterWidth), height: 1.5)
-        CATransaction.commit()
+        let targetReadingFrame = CGRect(x: gutterWidth, y: contentOffset.y + readingLineY, width: max(0, bounds.width - gutterWidth), height: 1.5)
+        if readingLineLayer.frame != targetReadingFrame {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            readingLineLayer.frame = targetReadingFrame
+            CATransaction.commit()
+        }
 
         if prevCommit != map.commitSHA
             || fontChanged

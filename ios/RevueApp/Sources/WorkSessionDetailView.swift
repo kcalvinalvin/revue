@@ -13,6 +13,8 @@ struct WorkSessionDetailView: View {
     let availableBackends: [AgentBackendInfo]
     var embeddedInSplitView: Bool = true
     var isSidebarVisible: Bool = true
+    var isVisibleInTab: Bool = true
+    var isQueuePaused: Bool = false
     var isQueueActionBusy: Bool = false
     var canMoveQueueUp: Bool = false
     var canMoveQueueDown: Bool = false
@@ -54,6 +56,8 @@ struct WorkSessionDetailView: View {
         availableBackends: [AgentBackendInfo],
         embeddedInSplitView: Bool = true,
         isSidebarVisible: Bool = true,
+        isVisibleInTab: Bool = true,
+        isQueuePaused: Bool = false,
         isQueueActionBusy: Bool = false,
         canMoveQueueUp: Bool = false,
         canMoveQueueDown: Bool = false,
@@ -71,6 +75,8 @@ struct WorkSessionDetailView: View {
         self.availableBackends = availableBackends
         self.embeddedInSplitView = embeddedInSplitView
         self.isSidebarVisible = isSidebarVisible
+        self.isVisibleInTab = isVisibleInTab
+        self.isQueuePaused = isQueuePaused
         self.isQueueActionBusy = isQueueActionBusy
         self.canMoveQueueUp = canMoveQueueUp
         self.canMoveQueueDown = canMoveQueueDown
@@ -141,15 +147,11 @@ struct WorkSessionDetailView: View {
                 pollGeneration += 1
             }
         }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
-                foregroundTick += 1
-            }
-        }
         .onDisappear {
             speech.stopRecording()
         }
-        .task(id: "\(session.id):\(foregroundTick):\(pollGeneration)") {
+        .task(id: "\(session.id):\(foregroundTick):\(pollGeneration):\(isVisibleInTab && scenePhase == .active):\(session.isQueued && !isQueuePaused)") {
+            guard isVisibleInTab && scenePhase == .active else { return }
             await syncAndPollSession()
         }
         .preferredColorScheme(.dark)
@@ -1404,6 +1406,7 @@ struct WorkSessionDetailView: View {
 
     private func syncAndPollSession() async {
         let sid = session.id
+        var consecutiveFailures = 0
         do {
             let fresh = try await api.getWorkSession(sessionId: sid)
             guard !Task.isCancelled else { return }
@@ -1415,14 +1418,23 @@ struct WorkSessionDetailView: View {
                 errorMessage = "This session was deleted."
                 return
             }
+            consecutiveFailures += 1
         }
         while !Task.isCancelled {
-            guard session.isActiveOrQueued else { return }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            let shouldKeepPolling = session.isActivelyRunning || (session.isQueued && !isQueuePaused)
+            guard shouldKeepPolling else { return }
+            let baseNs: UInt64 = session.isActivelyRunning ? 1_200_000_000 : 2_500_000_000
+            let delayNs = PollBackoffPolicy.delayNanoseconds(
+                baseNs: baseNs,
+                consecutiveFailures: consecutiveFailures,
+                maxNs: 15_000_000_000
+            )
+            try? await Task.sleep(nanoseconds: delayNs)
             guard !Task.isCancelled else { return }
             do {
                 let fresh = try await api.getWorkSession(sessionId: sid)
                 guard !Task.isCancelled else { return }
+                consecutiveFailures = 0
                 if fresh != session {
                     applyUpdated(fresh)
                 }
@@ -1431,6 +1443,7 @@ struct WorkSessionDetailView: View {
                     errorMessage = "This session was deleted."
                     return
                 }
+                consecutiveFailures += 1
             }
         }
     }

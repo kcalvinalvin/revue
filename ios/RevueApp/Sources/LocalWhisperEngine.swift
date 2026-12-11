@@ -472,15 +472,20 @@ final class LocalWhisperEngine: ObservableObject {
     @Published private(set) var downloadedModels: Set<LocalWhisperModel> = []
     @Published private(set) var modelDiskSizes: [LocalWhisperModel: Int64] = [:]
 
+    private static let idleEvictionDelayNs: UInt64 = 360_000_000_000 // 6 minutes idle eviction (> 5m max recording)
+
     private let worker = LocalWhisperWorker()
     private var prepareTask: Task<Void, Error>?
     private var prepareTaskModel: LocalWhisperModel?
     private var prepareTaskAllowsDownload = false
     private var drainingPrepareTask: Task<Void, Error>?
+    private var idleUnloadTask: Task<Void, Never>?
     private var prepareGeneration: Int = 0
+    private var usageEpoch: Int = 0
     private var activeTranscriptionCount: Int = 0
     private var hasAutoTriggeredDownloadThisSession = false
     private var memoryWarningToken: NSObjectProtocol?
+    private var didEnterBackgroundToken: NSObjectProtocol?
 
     private init() {
         downloadedModels = LocalWhisperModelStorage.downloadedModelSet()
@@ -490,11 +495,17 @@ final class LocalWhisperEngine: ObservableObject {
             queue: .main
         ) { _ in
             Task { @MainActor in
-                LocalWhisperEngine.shared.handleMemoryWarning()
+                LocalWhisperEngine.shared.evictIfIdle()
             }
         }
-        Task {
-            await refreshInventory()
+        didEnterBackgroundToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                LocalWhisperEngine.shared.evictIfIdle()
+            }
         }
     }
 
@@ -517,18 +528,29 @@ final class LocalWhisperEngine: ObservableObject {
         modelDiskSizes = snapshot.sizes
     }
 
-    /// Warms up the user's selected on-device Whisper model in the background if it is already
-    /// downloaded on disk (zero network requests). Safe to call on app launch or after Settings save.
+    /// Warms up the user's selected on-device Whisper model on demand (when dictation begins)
+    /// if it is already downloaded on disk (zero network requests). Skips background warmup
+    /// under critical thermal pressure to avoid compounding heat.
     func warmUpIfDownloaded() {
         let prefs = ReaderPreferencesStore.load()
         guard prefs.dictationBackendMode == .onDeviceWhisper else {
             return
         }
+        guard ProcessInfo.processInfo.thermalState != .critical else {
+            return
+        }
+        usageEpoch += 1
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
         let target = prefs.localWhisperModel
         Task {
-            await refreshInventory()
-            guard downloadedModels.contains(target) else { return }
+            let onDisk = downloadedModels.contains(target) || (await worker.isModelDownloaded(target))
+            guard onDisk else { return }
+            if !downloadedModels.contains(target) {
+                downloadedModels.insert(target)
+            }
             if case .ready(let loaded) = phase, loaded == target {
+                scheduleIdleEviction()
                 return
             }
             if phase.isBusy {
@@ -577,6 +599,9 @@ final class LocalWhisperEngine: ObservableObject {
     }
 
     func unloadModel() {
+        usageEpoch += 1
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
         cancelActivePreparation()
         let generation = prepareGeneration
         let toDrain = drainingPrepareTask
@@ -621,9 +646,13 @@ final class LocalWhisperEngine: ObservableObject {
         model: LocalWhisperModel,
         hints: [String]
     ) async throws -> LocalWhisperResult? {
-        let onDisk = await worker.isModelDownloaded(model)
+        usageEpoch += 1
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+
+        let onDisk = downloadedModels.contains(model) || (await worker.isModelDownloaded(model))
         if onDisk && !downloadedModels.contains(model) {
-            await refreshInventory()
+            downloadedModels.insert(model)
         }
         guard onDisk else {
             return nil
@@ -634,7 +663,12 @@ final class LocalWhisperEngine: ObservableObject {
         }
 
         activeTranscriptionCount += 1
-        defer { activeTranscriptionCount = max(0, activeTranscriptionCount - 1) }
+        defer {
+            activeTranscriptionCount = max(0, activeTranscriptionCount - 1)
+            if activeTranscriptionCount == 0 {
+                scheduleIdleEviction()
+            }
+        }
 
         let generation = prepareGeneration
         return try await worker.transcribe(
@@ -693,6 +727,9 @@ final class LocalWhisperEngine: ObservableObject {
     /// Synchronously creates and registers a preparation task (updating `phase` immediately on MainActor
     /// with zero run-loop race window for concurrent callers or UI status checks).
     private func beginPrepareTask(model: LocalWhisperModel, allowDownload: Bool) -> Task<Void, Error> {
+        usageEpoch += 1
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
         if let existing = prepareTask {
             existing.cancel()
             drainingPrepareTask = existing
@@ -749,6 +786,9 @@ final class LocalWhisperEngine: ObservableObject {
         prepareTask = nil
         prepareTaskModel = nil
         prepareTaskAllowsDownload = false
+        if activeTranscriptionCount == 0 {
+            scheduleIdleEviction()
+        }
     }
 
     private func finishPrepareTaskCancelled(generation: Int) {
@@ -783,14 +823,32 @@ final class LocalWhisperEngine: ObservableObject {
         }
     }
 
-    private func handleMemoryWarning() {
-        // Never interrupt an active download or transcription; safely evict idle warm weights.
+    private func scheduleIdleEviction() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.idleEvictionDelayNs)
+            guard !Task.isCancelled else { return }
+            self?.evictIfIdle()
+        }
+    }
+
+    private func evictIfIdle() {
+        // Never interrupt an active download or transcription; safely evict idle warm weights
+        // on memory warnings, app backgrounding, or after sustained dictation inactivity.
         guard activeTranscriptionCount == 0, !phase.isBusy else { return }
         guard case .ready = phase else { return }
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
         let generation = prepareGeneration
+        let epoch = usageEpoch
         Task {
             let didUnload = await worker.unloadIfIdle()
-            if didUnload, self.prepareGeneration == generation, activeTranscriptionCount == 0, !phase.isBusy, case .ready = phase {
+            if didUnload,
+               self.prepareGeneration == generation,
+               self.usageEpoch == epoch,
+               activeTranscriptionCount == 0,
+               !phase.isBusy,
+               case .ready = phase {
                 phase = .idle
             }
         }

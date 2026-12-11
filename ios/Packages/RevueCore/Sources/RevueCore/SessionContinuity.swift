@@ -187,3 +187,29 @@ public enum ReviewSessionContinuity {
         return age >= -60 && age <= windowSec
     }
 }
+
+/// Pure-Swift exponential backoff helper shared by polling loops so transient Tailscale / server
+/// outages back off cleanly instead of spinning the iPad radio and CPU every second.
+public enum PollBackoffPolicy {
+    public static func delayNanoseconds(
+        baseNs: UInt64,
+        consecutiveFailures: Int,
+        maxNs: UInt64 = 15_000_000_000
+    ) -> UInt64 {
+        let clampedBase = max(UInt64(100_000_000), baseNs)
+        let clampedMax = max(clampedBase, maxNs)
+        guard consecutiveFailures > 0 else {
+            return clampedBase
+        }
+        let shift = min(consecutiveFailures, 6)
+        var delay = clampedBase
+        for _ in 0..<shift {
+            let (doubled, overflow) = delay.multipliedReportingOverflow(by: 2)
+            if overflow || doubled >= clampedMax {
+                return clampedMax
+            }
+            delay = doubled
+        }
+        return min(delay, clampedMax)
+    }
+}

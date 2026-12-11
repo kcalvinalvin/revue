@@ -17,13 +17,23 @@ struct MainTabView: View {
     @State private var serverURL: String = UserDefaults.standard.string(forKey: RevueAPIClient.serverURLDefaultsKey) ?? RevueAPIClient.defaultServerURL
     @State private var queueBadgeCount: Int = 0
     @State private var reviewsRefreshTick: Int = 0
-    @State private var queueRefreshTick: Int = 0
     @State private var pendingReviewTarget: SelectedReviewTarget?
+    @State private var isInboxReviewOpen: Bool = false
     @State private var openReviewError: String?
+
+    private var isAnyReviewCoverOpen: Bool {
+        pendingReviewTarget != nil || isInboxReviewOpen
+    }
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            InboxView(serverURL: $serverURL, refreshTick: reviewsRefreshTick)
+            InboxView(
+                serverURL: $serverURL,
+                refreshTick: reviewsRefreshTick,
+                onReviewOpenChanged: { isOpen in
+                    isInboxReviewOpen = isOpen
+                }
+            )
                 .tabItem {
                     Label("Reviews", systemImage: "doc.text.magnifyingglass")
                 }
@@ -32,7 +42,7 @@ struct MainTabView: View {
             WorkQueueTabView(
                 serverURL: $serverURL,
                 activeBadgeCount: $queueBadgeCount,
-                tabActivationTick: queueRefreshTick,
+                isTabActive: selectedTab == .queue && !isAnyReviewCoverOpen,
                 onOpenReviewById: { reviewID in
                     openReview(reviewId: reviewID)
                 }
@@ -46,25 +56,27 @@ struct MainTabView: View {
         .tint(.cyan)
         .preferredColorScheme(.dark)
         .onChange(of: selectedTab) { _, newTab in
-            switch newTab {
-            case .reviews:
+            if newTab == .reviews {
                 reviewsRefreshTick += 1
-            case .queue:
-                queueRefreshTick += 1
             }
         }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
-                Task { await refreshQueueBadge() }
-            }
-        }
-        .task(id: serverURL) {
-            await refreshQueueBadge()
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                guard !Task.isCancelled else { break }
-                if selectedTab == .reviews && queueBadgeCount > 0 {
-                    await refreshQueueBadge()
+        .task(id: "\(serverURL):\(scenePhase == .active):\(selectedTab == .reviews):\(!isAnyReviewCoverOpen)") {
+            guard scenePhase == .active, !isAnyReviewCoverOpen, selectedTab == .reviews else { return }
+            let initialOK = await refreshQueueBadge()
+            var consecutiveFailures = initialOK ? 0 : 1
+            while !Task.isCancelled && queueBadgeCount > 0 {
+                let delayNs = PollBackoffPolicy.delayNanoseconds(
+                    baseNs: 5_000_000_000,
+                    consecutiveFailures: consecutiveFailures,
+                    maxNs: 30_000_000_000
+                )
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled, scenePhase == .active, selectedTab == .reviews, !isAnyReviewCoverOpen else {
+                    break
+                }
+                if queueBadgeCount > 0 {
+                    let ok = await refreshQueueBadge()
+                    consecutiveFailures = ok ? 0 : (consecutiveFailures + 1)
                 }
             }
         }
@@ -78,7 +90,6 @@ struct MainTabView: View {
                 ReviewSessionStore.clear()
                 pendingReviewTarget = nil
                 reviewsRefreshTick += 1
-                Task { await refreshQueueBadge() }
             }
             .ignoresSafeArea()
         }
@@ -95,11 +106,17 @@ struct MainTabView: View {
         }
     }
 
-    private func refreshQueueBadge() async {
+    @discardableResult
+    private func refreshQueueBadge() async -> Bool {
         let client = RevueAPIClient(baseURLString: serverURL)
         if let res = try? await client.listWorkSessions() {
-            queueBadgeCount = WorkSessionQueueHelper.activeBadgeCount(from: res.sessions)
+            let nextCount = WorkSessionQueueHelper.activeBadgeCount(from: res.sessions)
+            if queueBadgeCount != nextCount {
+                queueBadgeCount = nextCount
+            }
+            return true
         }
+        return false
     }
 
     private func openReview(reviewId: String) {

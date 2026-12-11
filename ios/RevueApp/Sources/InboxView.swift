@@ -21,6 +21,7 @@ struct InboxView: View {
 
     @Binding var serverURL: String
     var refreshTick: Int = 0
+    var onReviewOpenChanged: (@MainActor (Bool) -> Void)? = nil
     @State private var reviews: [ReviewSummary] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -283,7 +284,6 @@ struct InboxView: View {
                 savedDefaultFontSizePt = prefs.defaultFontSizePt
                 savedDictationBackendMode = prefs.dictationBackendMode
                 savedLocalWhisperModel = prefs.localWhisperModel
-                whisperEngine.warmUpIfDownloaded()
                 await refreshInbox()
             }
             .onChange(of: scenePhase) { _, newPhase in
@@ -298,6 +298,9 @@ struct InboxView: View {
             }
             .onChange(of: serverURL) { _, _ in
                 Task { await refreshInbox() }
+            }
+            .onChange(of: activeTarget != nil) { _, isOpen in
+                onReviewOpenChanged?(isOpen)
             }
             .sheet(isPresented: $showSettings) {
                 NavigationStack {
@@ -531,6 +534,7 @@ struct InboxView: View {
         draftRailSide = prefs.preferredRailSide
         draftDictationBackendMode = prefs.dictationBackendMode
         draftLocalWhisperModel = prefs.localWhisperModel
+        Task { await whisperEngine.refreshInventory() }
     }
 
     private func saveSettingsDraft() {
@@ -561,8 +565,9 @@ struct InboxView: View {
 
         if updatedPreferences.dictationBackendMode == .serverWhisper {
             whisperEngine.unloadModel()
-        } else {
-            whisperEngine.warmUpIfDownloaded()
+        } else if let activeModel = whisperEngine.phase.activeModel,
+                  activeModel != updatedPreferences.localWhisperModel {
+            whisperEngine.unloadModel()
         }
 
         if serverChanged {
@@ -756,8 +761,12 @@ struct InboxView: View {
         let client = RevueAPIClient(baseURLString: serverURL)
         do {
             let list = try await client.listReviews()
-            reviews = list
-            errorMessage = nil
+            if reviews != list {
+                reviews = list
+            }
+            if errorMessage != nil {
+                errorMessage = nil
+            }
             restoreSavedSessionIfNeeded(from: list)
         } catch {
             if !silent {

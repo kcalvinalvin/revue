@@ -19,7 +19,7 @@ struct WorkQueueTabView: View {
 
     @Binding var serverURL: String
     @Binding var activeBadgeCount: Int
-    var tabActivationTick: Int = 0
+    var isTabActive: Bool = true
     let onOpenReviewById: @MainActor (String) -> Void
 
     @Environment(\.scenePhase) private var scenePhase
@@ -47,8 +47,8 @@ struct WorkQueueTabView: View {
     @State private var isTogglingPause: Bool = false
     @State private var busySessionID: String? = nil
     @State private var errorMessage: String? = nil
-    @State private var foregroundTick: Int = 0
     @State private var sessionsVersion: Int = 0
+    @State private var hasLoadedInitialData: Bool = false
 
     // Inline "New thread" draft state (kept at parent level so the sidebar Unsent row stays live)
     @State private var draftSelectedRepo: RepoInfo? = nil
@@ -131,6 +131,10 @@ struct WorkQueueTabView: View {
 
     private var hasActiveOrQueued: Bool {
         totalWorkingCount > 0
+    }
+
+    private var shouldPollQueue: Bool {
+        totalRunningCount > 0 || (totalQueuedCount > 0 && !queuePaused)
     }
 
     private var preferredInitialBackend: String {
@@ -228,25 +232,27 @@ struct WorkQueueTabView: View {
             } message: {
                 Text("Removing the worktree also unregisters the branch from Reviews. Keeping the git branch preserves its commits in your repository.")
             }
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
-                    foregroundTick += 1
+            .task(id: "\(serverURL):\(isTabActive && scenePhase == .active)") {
+                guard isTabActive && scenePhase == .active else { return }
+                let ok = await refreshAll(silent: hasLoadedInitialData)
+                if ok && !Task.isCancelled {
+                    hasLoadedInitialData = true
                 }
             }
-            .onChange(of: serverURL) { _, _ in
-                foregroundTick += 1
-            }
-            .onChange(of: tabActivationTick) { _, _ in
-                foregroundTick += 1
-            }
-            .task(id: foregroundTick) {
-                await refreshAll(silent: foregroundTick > 0)
+            .task(id: "\(serverURL):\(isTabActive && scenePhase == .active):\(shouldPollQueue)") {
+                guard isTabActive && scenePhase == .active && shouldPollQueue else { return }
+                var consecutiveFailures = 0
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    guard !Task.isCancelled else { break }
-                    if hasActiveOrQueued {
-                        await refreshSessions(silent: true)
-                    }
+                    let baseNs: UInt64 = totalRunningCount > 0 ? 2_000_000_000 : 3_000_000_000
+                    let delayNs = PollBackoffPolicy.delayNanoseconds(
+                        baseNs: baseNs,
+                        consecutiveFailures: consecutiveFailures,
+                        maxNs: 15_000_000_000
+                    )
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    guard !Task.isCancelled, isTabActive, scenePhase == .active, shouldPollQueue else { break }
+                    let ok = await refreshSessions(silent: true)
+                    consecutiveFailures = ok ? 0 : (consecutiveFailures + 1)
                 }
             }
     }
@@ -1308,6 +1314,8 @@ struct WorkQueueTabView: View {
             availableBackends: availableBackends,
             embeddedInSplitView: true,
             isSidebarVisible: isSidebarVisible,
+            isVisibleInTab: isTabActive,
+            isQueuePaused: queuePaused,
             isQueueActionBusy: busySessionID != nil,
             canMoveQueueUp: canUp,
             canMoveQueueDown: canDown,
@@ -1406,7 +1414,10 @@ struct WorkQueueTabView: View {
     // MARK: - Networking & Mutations
 
     private func updateBadgeCount() {
-        activeBadgeCount = WorkSessionQueueHelper.activeBadgeCount(from: sessions)
+        let next = WorkSessionQueueHelper.activeBadgeCount(from: sessions)
+        if activeBadgeCount != next {
+            activeBadgeCount = next
+        }
     }
 
     private func upsertSession(_ updated: WorkSession) {
@@ -1419,7 +1430,8 @@ struct WorkQueueTabView: View {
         updateBadgeCount()
     }
 
-    private func refreshAll(silent: Bool = false) async {
+    @discardableResult
+    private func refreshAll(silent: Bool = false) async -> Bool {
         if !silent {
             isLoading = true
             isLoadingRepos = true
@@ -1465,11 +1477,15 @@ struct WorkQueueTabView: View {
                 updateBadgeCount()
             }
 
-            errorMessage = nil
+            if errorMessage != nil {
+                errorMessage = nil
+            }
+            return true
         } catch {
             if !silent {
                 errorMessage = "Offline or unreachable: \(error.localizedDescription)"
             }
+            return false
         }
     }
 
@@ -1528,23 +1544,32 @@ struct WorkQueueTabView: View {
         }
     }
 
-    private func refreshSessions(silent: Bool = true) async {
+    @discardableResult
+    private func refreshSessions(silent: Bool = true) async -> Bool {
         let startVersion = sessionsVersion
         do {
             let res = try await api.listWorkSessions()
-            guard sessionsVersion == startVersion else { return }
-            queuePaused = res.queuePaused
-            sessions = res.sessions
+            guard sessionsVersion == startVersion else { return true }
+            if queuePaused != res.queuePaused {
+                queuePaused = res.queuePaused
+            }
+            if sessions != res.sessions {
+                sessions = res.sessions
+            }
             if case let .session(sid) = selection,
                !sessions.contains(where: { $0.id == sid }) {
                 selection = .newThread
             }
             updateBadgeCount()
-            errorMessage = nil
+            if errorMessage != nil {
+                errorMessage = nil
+            }
+            return true
         } catch {
             if !silent {
                 errorMessage = error.localizedDescription
             }
+            return false
         }
     }
 
