@@ -726,7 +726,9 @@ struct InboxView: View {
                 whisperEngine.cancelActivePreparation()
             }
         } else if case let .loading(active) = whisperEngine.phase, active == model {
-            EmptyView()
+            Button("Cancel Loading", role: .destructive) {
+                whisperEngine.cancelActivePreparation()
+            }
         } else if whisperEngine.isDownloaded(model) {
             if !whisperEngine.isReady(model) {
                 Button("Load into Memory Now") {

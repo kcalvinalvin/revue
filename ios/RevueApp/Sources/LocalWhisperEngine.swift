@@ -1,4 +1,5 @@
 import Combine
+import CoreML
 import Foundation
 import RevueCore
 import SwiftUI
@@ -51,8 +52,13 @@ private enum LocalWhisperWorkerStage: Sendable {
     case ready
 }
 
-private enum LocalWhisperError: LocalizedError, Sendable {
+enum LocalWhisperError: LocalizedError, Sendable {
     case modelNotDownloaded(LocalWhisperModel)
+    case modelSpecializing(LocalWhisperModel)
+    case modelStillLoading(LocalWhisperModel)
+    case modelLoadTimedOut(LocalWhisperModel)
+    case transcriptionTimedOut(LocalWhisperModel)
+    case engineBusy
     case storageUnavailable
     case emptyAudioFile
 
@@ -60,6 +66,16 @@ private enum LocalWhisperError: LocalizedError, Sendable {
         switch self {
         case let .modelNotDownloaded(model):
             return "\(model.shortName) is not downloaded yet."
+        case let .modelSpecializing(model):
+            return "\(model.shortName) is optimizing for Neural Engine."
+        case let .modelStillLoading(model):
+            return "\(model.shortName) is still loading into iPad memory."
+        case let .modelLoadTimedOut(model):
+            return "Timed out loading \(model.shortName) on iPad."
+        case let .transcriptionTimedOut(model):
+            return "On-device \(model.shortName) timed out."
+        case .engineBusy:
+            return "On-device Whisper is still finishing a previous request."
         case .storageUnavailable:
             return "Could not access Application Support storage for Whisper models."
         case .emptyAudioFile:
@@ -83,20 +99,202 @@ private final class ProgressThrottle: @unchecked Sendable {
     }
 }
 
-private final class AtomicCancelFlag: @unchecked Sendable {
+private final class LocalWhisperContinuationOnce<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+
+    init(_ continuation: CheckedContinuation<T, Error>) {
+        self.continuation = continuation
+    }
+
+    func resume(returning value: T) {
+        lock.lock()
+        let c = continuation
+        continuation = nil
+        lock.unlock()
+        c?.resume(returning: value)
+    }
+
+    func resume(throwing error: Error) {
+        lock.lock()
+        let c = continuation
+        continuation = nil
+        lock.unlock()
+        c?.resume(throwing: error)
+    }
+}
+
+private final class CancellableTaskBox: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var task: Task<Void, Never>?
+
+    func set(_ task: Task<Void, Never>) {
+        lock.lock()
+        let shouldCancel = cancelled
+        if !shouldCancel {
+            self.task = task
+        }
+        lock.unlock()
+        if shouldCancel {
+            task.cancel()
+        }
+    }
 
     func cancel() {
         lock.lock()
         cancelled = true
+        let active = task
+        task = nil
         lock.unlock()
+        active?.cancel()
+    }
+}
+
+private final class CancellableOnceBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var once: LocalWhisperContinuationOnce<T>?
+
+    func set(_ once: LocalWhisperContinuationOnce<T>) {
+        lock.lock()
+        let shouldCancel = cancelled
+        if !shouldCancel {
+            self.once = once
+        }
+        lock.unlock()
+        if shouldCancel {
+            once.resume(throwing: CancellationError())
+        }
     }
 
-    var isCancelled: Bool {
+    func cancel() {
         lock.lock()
-        defer { lock.unlock() }
-        return cancelled
+        cancelled = true
+        let active = once
+        once = nil
+        lock.unlock()
+        active?.resume(throwing: CancellationError())
+    }
+}
+
+/// Races `operation` against a wall-clock timeout and immediate parent cancellation.
+/// Unlike `withThrowingTaskGroup`, resumes promptly on timeout or user cancellation even if
+/// `operation` is blocked inside non-cancellable CoreML / C++ code.
+private func runWithNonBlockingTimeout<T: Sendable>(
+    seconds timeoutSeconds: TimeInterval,
+    timeoutError: @escaping @Sendable () -> Error,
+    cancelWorkOnTimeout: Bool = true,
+    cancelWorkOnParentCancel: Bool = true,
+    operation: @escaping @Sendable () async throws -> T
+) async throws -> T {
+    let workTask = Task<T, Error> {
+        try await operation()
+    }
+    let timeoutNs = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000.0)
+    let timerBox = CancellableTaskBox()
+    let onceBox = CancellableOnceBox<T>()
+
+    return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
+            let once = LocalWhisperContinuationOnce(continuation)
+            onceBox.set(once)
+
+            let timerTask = Task {
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                guard !Task.isCancelled else { return }
+                if cancelWorkOnTimeout {
+                    workTask.cancel()
+                }
+                once.resume(throwing: timeoutError())
+            }
+            timerBox.set(timerTask)
+
+            Task {
+                do {
+                    let value = try await workTask.value
+                    timerTask.cancel()
+                    once.resume(returning: value)
+                } catch {
+                    timerTask.cancel()
+                    once.resume(throwing: error)
+                }
+            }
+
+            if Task.isCancelled {
+                timerTask.cancel()
+                if cancelWorkOnParentCancel {
+                    workTask.cancel()
+                }
+                once.resume(throwing: CancellationError())
+            }
+        }
+    } onCancel: {
+        timerBox.cancel()
+        if cancelWorkOnParentCancel {
+            workTask.cancel()
+        }
+        onceBox.cancel()
+    }
+}
+
+/// Wraps WhisperKit's `SegmentSeeker` to enforce strictly monotonic forward `seek` progress
+/// in `TranscribeTask.run`, making zero-advance infinite seek loops impossible even if the
+/// model emits unexpected timestamp tokens.
+private final class MonotonicSegmentSeeker: SegmentSeeking {
+    private let inner = SegmentSeeker()
+
+    func findSeekPointAndSegments(
+        decodingResult: DecodingResult,
+        options: DecodingOptions,
+        allSegmentsCount: Int,
+        currentSeek seek: Int,
+        segmentSize: Int,
+        sampleRate: Int,
+        timeToken: Int,
+        specialToken: Int,
+        tokenizer: WhisperTokenizer
+    ) -> (Int, [TranscriptionSegment]?) {
+        let (rawNextSeek, segments) = inner.findSeekPointAndSegments(
+            decodingResult: decodingResult,
+            options: options,
+            allSegmentsCount: allSegmentsCount,
+            currentSeek: seek,
+            segmentSize: segmentSize,
+            sampleRate: sampleRate,
+            timeToken: timeToken,
+            specialToken: specialToken,
+            tokenizer: tokenizer
+        )
+        let minAdvance = max(1, segmentSize)
+        let safeNextSeek = rawNextSeek > seek ? rawNextSeek : (seek + minAdvance)
+        return (safeNextSeek, segments)
+    }
+
+    func addWordTimestamps(
+        segments: [TranscriptionSegment],
+        alignmentWeights: MLMultiArray,
+        tokenizer: WhisperTokenizer,
+        seek: Int,
+        segmentSize: Int,
+        prependPunctuations: String,
+        appendPunctuations: String,
+        lastSpeechTimestamp: Float,
+        options: DecodingOptions,
+        timings: TranscriptionTimings
+    ) throws -> [TranscriptionSegment]? {
+        try inner.addWordTimestamps(
+            segments: segments,
+            alignmentWeights: alignmentWeights,
+            tokenizer: tokenizer,
+            seek: seek,
+            segmentSize: segmentSize,
+            prependPunctuations: prependPunctuations,
+            appendPunctuations: appendPunctuations,
+            lastSpeechTimestamp: lastSpeechTimestamp,
+            options: options,
+            timings: timings
+        )
     }
 }
 
@@ -156,6 +354,22 @@ private enum LocalWhisperModelStorage {
         return true
     }
 
+    static func prewarmSignature() -> String {
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        let buildVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "0"
+        return "\(osVersion)|\(buildVersion)"
+    }
+
+    static func needsPrewarm(for model: LocalWhisperModel) -> Bool {
+        let key = prewarmDefaultsPrefix + model.rawValue
+        return UserDefaults.standard.string(forKey: key) != prewarmSignature()
+    }
+
+    static func markPrewarmed(for model: LocalWhisperModel) {
+        let key = prewarmDefaultsPrefix + model.rawValue
+        UserDefaults.standard.set(prewarmSignature(), forKey: key)
+    }
+
     static func downloadedModelSet() -> Set<LocalWhisperModel> {
         var result = Set<LocalWhisperModel>()
         for model in LocalWhisperModel.allCases where isModelReadyOnDisk(model) {
@@ -188,6 +402,7 @@ private final class WhisperPipeBox: @unchecked Sendable {
             modelFolder: modelFolder.path,
             tokenizerFolder: storageBase,
             computeOptions: ModelComputeOptions(),
+            segmentSeeker: MonotonicSegmentSeeker(),
             verbose: false,
             logLevel: .error,
             prewarm: prewarm,
@@ -206,31 +421,28 @@ private final class WhisperPipeBox: @unchecked Sendable {
         await pipe.unloadModels()
     }
 
-    func encodePromptTokens(from promptText: String) -> [Int]? {
-        guard !promptText.isEmpty, let tokenizer = pipe.tokenizer else { return nil }
+    func encodePromptTokens(from promptText: String, maxTokens: Int = WhisperTranscriptHelper.maxOnDevicePromptTokens) -> [Int]? {
+        guard !promptText.isEmpty, maxTokens > 0, let tokenizer = pipe.tokenizer else { return nil }
         // Leading space matches Whisper's BPE tokenization convention for continuation prompts.
         let encoded = tokenizer
             .encode(text: " " + promptText)
             .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
-        return encoded.isEmpty ? nil : encoded
+        guard !encoded.isEmpty else { return nil }
+        return encoded.count > maxTokens ? Array(encoded.prefix(maxTokens)) : encoded
     }
 
     func transcribe(
         audioPath: String,
-        options: DecodingOptions,
-        cancelFlag: AtomicCancelFlag
+        options: DecodingOptions
     ) async throws -> String {
-        try await withTaskCancellationHandler {
-            let results: [TranscriptionResult] = try await self.pipe.transcribe(
-                audioPath: audioPath,
-                decodeOptions: options
-            ) { _ in
-                cancelFlag.isCancelled ? false : nil
-            }
-            return results.map(\.text).joined(separator: " ")
-        } onCancel: {
-            cancelFlag.cancel()
-        }
+        // WhisperKit checks `Task.checkCancellation()` before mel, encoder, and every decoder step,
+        // so passing `callback: nil` avoids spawning hundreds of per-token detached tasks.
+        let results: [TranscriptionResult] = try await self.pipe.transcribe(
+            audioPath: audioPath,
+            decodeOptions: options,
+            callback: nil
+        )
+        return results.map(\.text).joined(separator: " ")
     }
 }
 
@@ -312,9 +524,7 @@ private actor LocalWhisperWorker {
             modelFolder = downloadedFolder
         }
 
-        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
-        let prewarmKey = LocalWhisperModelStorage.prewarmDefaultsPrefix + model.rawValue
-        let needsPrewarm = (UserDefaults.standard.string(forKey: prewarmKey) != osVersion)
+        let needsPrewarm = LocalWhisperModelStorage.needsPrewarm(for: model)
         onStage(needsPrewarm ? .specializing : .loading)
 
         let loadedBox = try await WhisperPipeBox.load(
@@ -328,7 +538,7 @@ private actor LocalWhisperWorker {
         // Mark download + tokenizer + CoreML specialization complete only after full load succeeds.
         let markerURL = modelFolder.appendingPathComponent(LocalWhisperModelStorage.readyMarkerFilename)
         try Data("ok\n".utf8).write(to: markerURL, options: .atomic)
-        UserDefaults.standard.set(osVersion, forKey: prewarmKey)
+        LocalWhisperModelStorage.markPrewarmed(for: model)
 
         self.pipeBox = loadedBox
         self.loadedModel = model
@@ -352,33 +562,49 @@ private actor LocalWhisperWorker {
             throw LocalWhisperError.modelNotDownloaded(model)
         }
 
-        let promptText = WhisperTranscriptHelper.buildPrompt(hints: hints)
-        let promptTokens = activeBox.encodePromptTokens(from: promptText)
+        let promptText = WhisperTranscriptHelper.buildOnDevicePrompt(hints: hints)
+        let promptTokens = activeBox.encodePromptTokens(
+            from: promptText,
+            maxTokens: WhisperTranscriptHelper.maxOnDevicePromptTokens
+        )
 
+        // Workarounds for upstream WhisperKit v1.1.1 bugs on iPadOS 18+ / Large v3 Turbo:
+        // - `withoutTimestamps: true`: bypasses `TimestampRulesFilter.sampleBegin` prefix(3) bug
+        //   (#569) where multilingual + promptTokens disables timestamp guards and can infinite-loop
+        //   `seek` in `TranscribeTask.run` (we only consume plain text).
+        // - `firstTokenLogProbThreshold: nil`: avoids spurious empty-output aborts when promptTokens
+        //   shift the first token distribution on turbo models (#438 / #372).
+        // - `temperatureFallbackCount: 0`: stays on greedy argmax and avoids v1.1.1's broken
+        //   MLTensor cumulative-sum argsort tie bug at temperature > 0 (#575).
+        // - `windowClipTime: 0.0`: prevents clips <= 1.0s from executing zero decode windows (#538).
+        // - `sampleLength: 224` + `concurrentWorkerCount: 1`: caps worst-case decode steps and
+        //   avoids competing CoreML ANE predictions on iPad.
         let options = DecodingOptions(
             verbose: false,
             task: .transcribe,
             language: model.languageCode,
             temperature: 0.0,
             temperatureIncrementOnFallback: 0.2,
-            temperatureFallbackCount: 3,
+            temperatureFallbackCount: 0,
+            sampleLength: 224,
             usePrefillPrompt: true,
             detectLanguage: false,
             skipSpecialTokens: true,
-            withoutTimestamps: false,
+            withoutTimestamps: true,
+            windowClipTime: 0.0,
             promptTokens: promptTokens,
+            firstTokenLogProbThreshold: nil,
+            concurrentWorkerCount: 1,
             chunkingStrategy: .vad
         )
 
-        let cancelFlag = AtomicCancelFlag()
         let started = CFAbsoluteTimeGetCurrent()
         activeTranscriptions += 1
         defer { activeTranscriptions = max(0, activeTranscriptions - 1) }
 
         let joined = try await activeBox.transcribe(
             audioPath: audioURL.path,
-            options: options,
-            cancelFlag: cancelFlag
+            options: options
         )
         try Task.checkCancellation()
 
@@ -482,7 +708,7 @@ final class LocalWhisperEngine: ObservableObject {
     private var idleUnloadTask: Task<Void, Never>?
     private var prepareGeneration: Int = 0
     private var usageEpoch: Int = 0
-    private var activeTranscriptionCount: Int = 0
+    private var inFlightWorkerTranscriptions: Int = 0
     private var hasAutoTriggeredDownloadThisSession = false
     private var memoryWarningToken: NSObjectProtocol?
     private var didEnterBackgroundToken: NSObjectProtocol?
@@ -643,13 +869,16 @@ final class LocalWhisperEngine: ObservableObject {
         }
     }
 
-    /// Transcribes `audioURL` locally if `model` is already warm or downloaded on disk.
-    /// Returns `nil` immediately if the model is not yet downloaded so the caller can fall back
-    /// to server Whisper without blocking the user behind a large download.
+    /// Transcribes `audioURL` locally if `model` is already warm or finishes loading quickly.
+    /// Returns `nil` immediately if the model is not yet downloaded, or throws a typed
+    /// `LocalWhisperError` (e.g. `.modelSpecializing`, `.modelStillLoading`, `.transcriptionTimedOut`)
+    /// so the caller can fall back seamlessly to server Whisper without ever hanging.
     func transcribeIfAvailableLocally(
         audioURL: URL,
+        audioDurationSec: TimeInterval,
         model: LocalWhisperModel,
-        hints: [String]
+        hints: [String],
+        onStatus: (@MainActor (String) -> Void)? = nil
     ) async throws -> LocalWhisperResult? {
         usageEpoch += 1
         idleUnloadTask?.cancel()
@@ -668,26 +897,70 @@ final class LocalWhisperEngine: ObservableObject {
             return nil
         }
 
-        if phase != .ready(model: model) {
-            try await ensurePrepared(model: model, allowDownload: false)
+        guard inFlightWorkerTranscriptions == 0 else {
+            throw LocalWhisperError.engineBusy
         }
 
-        activeTranscriptionCount += 1
-        defer {
-            activeTranscriptionCount = max(0, activeTranscriptionCount - 1)
-            if activeTranscriptionCount == 0 {
-                scheduleIdleEviction()
+        if phase != .ready(model: model) {
+            // Never block dictation behind a one-time Neural Engine specialization pass: kick it
+            // off in the background and let this clip transcribe via server Whisper immediately.
+            if case .specializing(let active) = phase, active == model {
+                throw LocalWhisperError.modelSpecializing(model)
+            }
+            if LocalWhisperModelStorage.needsPrewarm(for: model) {
+                _ = ensurePrepareTask(model: model, allowDownload: false)
+                throw LocalWhisperError.modelSpecializing(model)
+            }
+
+            onStatus?("Loading \(model.shortName) on iPad...")
+            let prepTask = ensurePrepareTask(model: model, allowDownload: false)
+            // Keep the background warmup running if the caller times out or cancels so the next
+            // dictation starts warm, while immediately unblocking this clip for server fallback.
+            try await runWithNonBlockingTimeout(
+                seconds: WhisperTranscriptHelper.localModelReadyWaitSeconds,
+                timeoutError: { LocalWhisperError.modelStillLoading(model) },
+                cancelWorkOnTimeout: false,
+                cancelWorkOnParentCancel: false
+            ) {
+                try await prepTask.value
             }
         }
 
+        try Task.checkCancellation()
+        guard inFlightWorkerTranscriptions == 0 else {
+            throw LocalWhisperError.engineBusy
+        }
+
+        inFlightWorkerTranscriptions += 1
         let generation = prepareGeneration
-        return try await worker.transcribe(
-            audioURL: audioURL,
-            model: model,
-            hints: hints
-        ) { stage in
-            Task { @MainActor in
-                LocalWhisperEngine.shared.applyWorkerStage(stage, for: model, generation: generation)
+        let timeoutSec = WhisperTranscriptHelper.localTranscriptionTimeoutSeconds(audioDurationSec: audioDurationSec)
+        onStatus?("Transcribing on iPad (\(model.shortName))...")
+
+        return try await runWithNonBlockingTimeout(
+            seconds: timeoutSec,
+            timeoutError: { LocalWhisperError.transcriptionTimedOut(model) },
+            cancelWorkOnTimeout: true,
+            cancelWorkOnParentCancel: true
+        ) { [worker] in
+            do {
+                let result = try await worker.transcribe(
+                    audioURL: audioURL,
+                    model: model,
+                    hints: hints
+                ) { stage in
+                    Task { @MainActor in
+                        LocalWhisperEngine.shared.applyWorkerStage(stage, for: model, generation: generation)
+                    }
+                }
+                await MainActor.run {
+                    LocalWhisperEngine.shared.finishInFlightWorkerTranscription()
+                }
+                return result
+            } catch {
+                await MainActor.run {
+                    LocalWhisperEngine.shared.finishInFlightWorkerTranscription()
+                }
+                throw error
             }
         }
     }
@@ -722,16 +995,17 @@ final class LocalWhisperEngine: ObservableObject {
             return
         }
 
-        let task: Task<Void, Error>
+        let task = ensurePrepareTask(model: model, allowDownload: allowDownload)
+        try await task.value
+    }
+
+    private func ensurePrepareTask(model: LocalWhisperModel, allowDownload: Bool) -> Task<Void, Error> {
         if let existing = prepareTask,
            prepareTaskModel == model,
-           (!prepareTaskAllowsDownload || allowDownload) {
-            task = existing
-        } else {
-            task = beginPrepareTask(model: model, allowDownload: allowDownload)
+           (allowDownload || !prepareTaskAllowsDownload || downloadedModels.contains(model)) {
+            return existing
         }
-
-        try await task.value
+        return beginPrepareTask(model: model, allowDownload: allowDownload)
     }
 
     /// Synchronously creates and registers a preparation task (updating `phase` immediately on MainActor
@@ -753,11 +1027,21 @@ final class LocalWhisperEngine: ObservableObject {
         let previousDraining = drainingPrepareTask
         drainingPrepareTask = nil
 
-        if allowDownload && !downloadedModels.contains(model) {
+        let willDownload = allowDownload && !downloadedModels.contains(model)
+        let needsPrewarm = LocalWhisperModelStorage.needsPrewarm(for: model)
+        if willDownload {
             phase = .downloading(model: model, progress: 0.0)
+        } else if needsPrewarm {
+            phase = .specializing(model: model)
         } else {
             phase = .loading(model: model)
         }
+
+        let loadTimeoutSec: TimeInterval? = willDownload
+            ? nil
+            : (needsPrewarm
+                ? WhisperTranscriptHelper.localModelPrewarmHardTimeoutSeconds
+                : WhisperTranscriptHelper.localModelLoadHardTimeoutSeconds)
 
         let task = Task<Void, Error> { [weak self, worker] in
             do {
@@ -765,9 +1049,24 @@ final class LocalWhisperEngine: ObservableObject {
                     _ = try? await previousDraining.value
                 }
                 try Task.checkCancellation()
-                try await worker.ensureLoaded(model: model, allowDownload: allowDownload) { stage in
-                    Task { @MainActor in
-                        LocalWhisperEngine.shared.applyWorkerStage(stage, for: model, generation: generation)
+                if let loadTimeoutSec {
+                    try await runWithNonBlockingTimeout(
+                        seconds: loadTimeoutSec,
+                        timeoutError: { LocalWhisperError.modelLoadTimedOut(model) },
+                        cancelWorkOnTimeout: true,
+                        cancelWorkOnParentCancel: true
+                    ) {
+                        try await worker.ensureLoaded(model: model, allowDownload: allowDownload) { stage in
+                            Task { @MainActor in
+                                LocalWhisperEngine.shared.applyWorkerStage(stage, for: model, generation: generation)
+                            }
+                        }
+                    }
+                } else {
+                    try await worker.ensureLoaded(model: model, allowDownload: allowDownload) { stage in
+                        Task { @MainActor in
+                            LocalWhisperEngine.shared.applyWorkerStage(stage, for: model, generation: generation)
+                        }
                     }
                 }
                 self?.finishPrepareTaskSuccess(generation: generation)
@@ -791,12 +1090,19 @@ final class LocalWhisperEngine: ObservableObject {
         return task
     }
 
+    private func finishInFlightWorkerTranscription() {
+        inFlightWorkerTranscriptions = max(0, inFlightWorkerTranscriptions - 1)
+        if inFlightWorkerTranscriptions == 0 {
+            scheduleIdleEviction()
+        }
+    }
+
     private func finishPrepareTaskSuccess(generation: Int) {
         guard prepareGeneration == generation else { return }
         prepareTask = nil
         prepareTaskModel = nil
         prepareTaskAllowsDownload = false
-        if activeTranscriptionCount == 0 {
+        if inFlightWorkerTranscriptions == 0 {
             scheduleIdleEviction()
         }
     }
@@ -845,7 +1151,7 @@ final class LocalWhisperEngine: ObservableObject {
     private func evictIfIdle() {
         // Never interrupt an active download or transcription; safely evict idle warm weights
         // on memory warnings, app backgrounding, or after sustained dictation inactivity.
-        guard activeTranscriptionCount == 0, !phase.isBusy else { return }
+        guard inFlightWorkerTranscriptions == 0, !phase.isBusy else { return }
         guard case .ready = phase else { return }
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
@@ -856,7 +1162,7 @@ final class LocalWhisperEngine: ObservableObject {
             if didUnload,
                self.prepareGeneration == generation,
                self.usageEpoch == epoch,
-               activeTranscriptionCount == 0,
+               inFlightWorkerTranscriptions == 0,
                !phase.isBusy,
                case .ready = phase {
                 phase = .idle
@@ -899,6 +1205,17 @@ struct WhisperDownloadProgressStrip: View {
                     .controlSize(.mini)
                     .tint(.cyan)
                 Text("Optimizing \(model.shortName) for Neural Engine (one-time)...")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.top, 2)
+            .padding(.horizontal, horizontalPadding)
+        case let .loading(model):
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(.cyan)
+                Text("Loading \(model.shortName) into iPad memory...")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

@@ -364,8 +364,14 @@ final class SpeechDictationController: ObservableObject {
         switch backendMode {
         case .onDeviceWhisper:
             let engine = LocalWhisperEngine.shared
-            if engine.isDownloaded(localModel) {
+            if engine.isReady(localModel) {
                 statusMessage = "Transcribing on iPad (\(localModel.shortName))..."
+            } else if engine.isDownloaded(localModel) {
+                if case let .specializing(active) = engine.phase, active == localModel {
+                    statusMessage = "Transcribing via server while \(localModel.shortName) optimizes..."
+                } else {
+                    statusMessage = "Loading \(localModel.shortName) on iPad..."
+                }
             } else if engine.phase.isBusy && engine.phase.activeModel == localModel {
                 statusMessage = "Transcribing via server while \(localModel.shortName) prepares..."
             } else {
@@ -386,8 +392,13 @@ final class SpeechDictationController: ObservableObject {
                 do {
                     if let localResult = try await LocalWhisperEngine.shared.transcribeIfAvailableLocally(
                         audioURL: clip.url,
+                        audioDurationSec: clip.durationSec,
                         model: localModel,
-                        hints: hints
+                        hints: hints,
+                        onStatus: { [weak self] nextStatus in
+                            guard let self, self.attemptID == capturedAttempt else { return }
+                            self.statusMessage = nextStatus
+                        }
                     ) {
                         guard !Task.isCancelled, let self, self.attemptID == capturedAttempt else { return }
 
@@ -412,6 +423,26 @@ final class SpeechDictationController: ObservableObject {
                     }
                 } catch is CancellationError {
                     return
+                } catch let localError as LocalWhisperError {
+                    if Task.isCancelled { return }
+                    guard let self, self.attemptID == capturedAttempt else { return }
+                    switch localError {
+                    case .modelSpecializing:
+                        localFallbackReason = "preparing"
+                        self.statusMessage = "Transcribing via server while \(localModel.shortName) optimizes..."
+                    case .modelStillLoading:
+                        localFallbackReason = "loading"
+                        self.statusMessage = "iPad model still loading — transcribing via server Whisper..."
+                    case .transcriptionTimedOut:
+                        localFallbackReason = localError.localizedDescription
+                        self.statusMessage = "On-device Whisper timed out — trying server Whisper..."
+                    case .engineBusy:
+                        localFallbackReason = localError.localizedDescription
+                        self.statusMessage = "On-device Whisper busy — trying server Whisper..."
+                    default:
+                        localFallbackReason = localError.localizedDescription
+                        self.statusMessage = "On-device Whisper failed — trying server Whisper..."
+                    }
                 } catch {
                     if Task.isCancelled { return }
                     localFallbackReason = error.localizedDescription
@@ -454,7 +485,7 @@ final class SpeechDictationController: ObservableObject {
                     } else {
                         timeSuffix = ""
                     }
-                    if localFallbackReason == "downloading" {
+                    if localFallbackReason == "downloading" || localFallbackReason == "preparing" || localFallbackReason == "loading" {
                         self.statusMessage = "Transcribed via server\(timeSuffix) — \(localModel.shortName) preparing for next time"
                     } else if localFallbackReason == "not_downloaded" {
                         self.statusMessage = "Transcribed via server\(timeSuffix) — download \(localModel.shortName) in Settings for local speed"
@@ -494,6 +525,8 @@ final class SpeechDictationController: ObservableObject {
                 self.statusMessage = nil
                 if let localFallbackReason,
                    localFallbackReason != "downloading",
+                   localFallbackReason != "preparing",
+                   localFallbackReason != "loading",
                    localFallbackReason != "not_downloaded" {
                     self.errorMessage = "Whisper failed (iPad: \(localFallbackReason); server: \(serverError.localizedDescription))"
                 } else {

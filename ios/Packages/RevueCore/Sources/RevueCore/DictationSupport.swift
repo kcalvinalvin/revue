@@ -89,20 +89,43 @@ public enum WhisperTranscriptHelper {
     public static let maxPromptChars = 420
     public static let maxFreeformChars = 200
 
+    /// Tighter prompt budgets for on-device WhisperKit, which runs one CoreML decoder step
+    /// per prompt token rather than batch-prefilling like whisper.cpp.
+    public static let maxOnDeviceHints = 14
+    public static let maxOnDevicePromptChars = 180
+    public static let maxOnDevicePromptTokens = 48
+
+    /// Maximum time to wait for a downloaded on-device model to finish loading before falling
+    /// back to server Whisper for the current dictation clip (while load continues in background).
+    public static let localModelReadyWaitSeconds: TimeInterval = 8.0
+
+    /// Hard upper bound for loading an already-downloaded local model into CoreML memory.
+    public static let localModelLoadHardTimeoutSeconds: TimeInterval = 90.0
+
+    /// Hard upper bound when one-time CoreML ANE prewarming/specialization is also running.
+    public static let localModelPrewarmHardTimeoutSeconds: TimeInterval = 180.0
+
     /// Builds a concise Whisper conditioning prompt from optional freeform context and
     /// code symbol hints, capped well within Whisper's 224-token prompt window.
-    public static func buildPrompt(freeform: String = "", hints: [String]) -> String {
+    public static func buildPrompt(
+        freeform: String = "",
+        hints: [String],
+        maxHints: Int = WhisperTranscriptHelper.maxHints,
+        maxPromptChars: Int = WhisperTranscriptHelper.maxPromptChars
+    ) -> String {
         var parts: [String] = []
         let cleanedFreeform = cleanSingleLine(freeform)
         if !cleanedFreeform.isEmpty {
             parts.append(truncate(cleanedFreeform, maxChars: maxFreeformChars).trimmingCharacters(in: .whitespaces))
         }
 
+        let effectiveMaxHints = max(0, maxHints)
         var seen = Set<String>()
         var cleanHints: [String] = []
-        cleanHints.reserveCapacity(min(hints.count, maxHints))
+        cleanHints.reserveCapacity(min(hints.count, effectiveMaxHints))
 
         for rawHint in hints {
+            guard cleanHints.count < effectiveMaxHints else { break }
             let s = cleanSingleLine(rawHint)
             let len = s.count
             if len < 2 || len > 64 {
@@ -113,9 +136,6 @@ public enum WhisperTranscriptHelper {
                 continue
             }
             cleanHints.append(s)
-            if cleanHints.count >= maxHints {
-                break
-            }
         }
 
         if !cleanHints.isEmpty {
@@ -123,7 +143,7 @@ public enum WhisperTranscriptHelper {
         }
 
         var combined = parts.joined(separator: ". ")
-        if combined.count > maxPromptChars {
+        if maxPromptChars > 0, combined.count > maxPromptChars {
             var cut = truncate(combined, maxChars: maxPromptChars)
             if let idx = cut.lastIndex(where: { $0 == "," || $0 == " " }) {
                 let offset = cut.distance(from: cut.startIndex, to: idx)
@@ -137,6 +157,25 @@ public enum WhisperTranscriptHelper {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return combined
+    }
+
+    /// Builds a compact conditioning prompt for on-device WhisperKit so single-token prefill
+    /// remains fast on iPad while preserving the highest-priority nearby code symbols.
+    public static func buildOnDevicePrompt(freeform: String = "", hints: [String]) -> String {
+        buildPrompt(
+            freeform: freeform,
+            hints: hints,
+            maxHints: maxOnDeviceHints,
+            maxPromptChars: maxOnDevicePromptChars
+        )
+    }
+
+    /// Computes a bounded wall-clock timeout for on-device WhisperKit transcription of a clip
+    /// of `audioDurationSec` seconds so a stuck decode can never spin forever.
+    public static func localTranscriptionTimeoutSeconds(audioDurationSec: TimeInterval) -> TimeInterval {
+        let clampedDuration = audioDurationSec.isFinite ? max(0.0, audioDurationSec) : 0.0
+        let scaled = clampedDuration * 2.5 + 12.0
+        return min(120.0, max(18.0, scaled))
     }
 
     /// Strips any leftover Whisper special tokens (`<|...|>`), trims whitespace,

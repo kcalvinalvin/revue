@@ -3854,6 +3854,20 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertLessThanOrEqual(cappedPrompt.count, WhisperTranscriptHelper.maxPromptChars)
         XCTAssertFalse(cappedPrompt.hasSuffix(","))
 
+        // On-device prompt uses tighter character/hint caps while prioritizing earlier symbols.
+        let onDevicePrompt = WhisperTranscriptHelper.buildOnDevicePrompt(hints: manyHints)
+        XCTAssertLessThanOrEqual(onDevicePrompt.count, WhisperTranscriptHelper.maxOnDevicePromptChars)
+        XCTAssertFalse(onDevicePrompt.hasSuffix(","))
+        XCTAssertTrue(onDevicePrompt.contains("VeryLongIdentifierSymbolName_0"))
+        XCTAssertLessThan(onDevicePrompt.count, cappedPrompt.count)
+
+        // On-device transcription timeouts are strictly bounded for short, long, and non-finite clips.
+        XCTAssertEqual(WhisperTranscriptHelper.localTranscriptionTimeoutSeconds(audioDurationSec: 0.5), 18.0, accuracy: 0.001)
+        XCTAssertEqual(WhisperTranscriptHelper.localTranscriptionTimeoutSeconds(audioDurationSec: 4.0), 22.0, accuracy: 0.001)
+        XCTAssertEqual(WhisperTranscriptHelper.localTranscriptionTimeoutSeconds(audioDurationSec: 120.0), 120.0, accuracy: 0.001)
+        XCTAssertEqual(WhisperTranscriptHelper.localTranscriptionTimeoutSeconds(audioDurationSec: .nan), 18.0, accuracy: 0.001)
+        XCTAssertEqual(WhisperTranscriptHelper.localTranscriptionTimeoutSeconds(audioDurationSec: -5.0), 18.0, accuracy: 0.001)
+
         // Transcript cleaner strips Whisper special tags, silence placeholders, and extra whitespace.
         XCTAssertEqual(WhisperTranscriptHelper.cleanTranscript("  [BLANK_AUDIO]  "), "")
         XCTAssertEqual(WhisperTranscriptHelper.cleanTranscript("(silence)"), "")
