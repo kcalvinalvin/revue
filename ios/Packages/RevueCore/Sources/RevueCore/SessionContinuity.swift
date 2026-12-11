@@ -213,3 +213,150 @@ public enum PollBackoffPolicy {
         return min(delay, clampedMax)
     }
 }
+
+/// Pure-Swift foreground/background lifecycle state machine for polling views and UIKit
+/// controllers (especially SwiftUI sheets hosted inside UIKit-presented `UIHostingController`
+/// modals where `@Environment(\.scenePhase)` is not reliably delivered across app switches or
+/// iPadOS Stage Manager / Split View focus changes).
+public struct AppForegroundSyncState: Equatable, Sendable {
+    public private(set) var isForeground: Bool
+    public private(set) var needsForegroundResync: Bool
+    public private(set) var foregroundGeneration: Int
+
+    public init(isForeground: Bool = true) {
+        self.isForeground = isForeground
+        self.needsForegroundResync = !isForeground
+        self.foregroundGeneration = 0
+    }
+
+    /// Marks that returning to active should trigger a fresh sync, without cancelling active
+    /// polling yet (so Split View / transient system overlays keep updating smoothly).
+    public mutating func handleWillResignActive() {
+        needsForegroundResync = true
+    }
+
+    /// Pauses foreground polling immediately while backgrounded so views do not spin or sit
+    /// on suspended sockets.
+    public mutating func handleDidEnterBackground() {
+        isForeground = false
+        needsForegroundResync = true
+    }
+
+    /// Resumes foreground polling and bumps `foregroundGeneration` once so suspended sockets
+    /// are cancelled and an immediate fresh sync runs.
+    @discardableResult
+    public mutating func handleWillEnterForeground() -> Bool {
+        let shouldResync = !isForeground || needsForegroundResync
+        isForeground = true
+        needsForegroundResync = false
+        if shouldResync {
+            foregroundGeneration += 1
+        }
+        return shouldResync
+    }
+
+    /// Coalesces with an immediately preceding `handleWillEnterForeground()` while catching
+    /// Stage Manager / Split View / app-switcher focus returns that never entered background.
+    @discardableResult
+    public mutating func handleDidBecomeActive() -> Bool {
+        let shouldResync = !isForeground || needsForegroundResync
+        isForeground = true
+        needsForegroundResync = false
+        if shouldResync {
+            foregroundGeneration += 1
+        }
+        return shouldResync
+    }
+}
+
+/// Decides whether an out-of-band `AgentQuestion` snapshot (pushed from the parent review
+/// controller on foreground sync or polling) should replace the currently displayed thread
+/// inside an open Ask AI sheet, preventing stale responses from clobbering a newer follow-up.
+public enum QuestionSyncMerge {
+    public static func shouldAdopt(current: AgentQuestion, incoming: AgentQuestion) -> Bool {
+        guard current.id == incoming.id, current != incoming else {
+            return false
+        }
+
+        let currentTs = ReviewSessionContinuity.parseISO8601EpochSec(current.updatedAt)
+        let incomingTs = ReviewSessionContinuity.parseISO8601EpochSec(incoming.updatedAt)
+        if let currentTs, let incomingTs {
+            if incomingTs < currentTs {
+                return false
+            }
+            if incomingTs > currentTs {
+                return true
+            }
+        }
+
+        if incoming.turns.count < current.turns.count {
+            return false
+        }
+        if incoming.turns.count > current.turns.count {
+            return true
+        }
+
+        let incomingByID = Dictionary(
+            incoming.turns.map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        var anyAdvanced = false
+        for curTurn in current.turns {
+            guard let incTurn = incomingByID[curTurn.id] else {
+                if !curTurn.isQueued {
+                    return false
+                }
+                continue
+            }
+            let curRank = turnLifecycleRank(curTurn.status)
+            let incRank = turnLifecycleRank(incTurn.status)
+            if incRank < curRank {
+                return false
+            }
+            if incRank > curRank {
+                anyAdvanced = true
+            }
+            let curHasAnswer = (curTurn.answer?.isEmpty == false)
+            let incHasAnswer = (incTurn.answer?.isEmpty == false)
+            if curHasAnswer && !incHasAnswer {
+                return false
+            }
+            if !curHasAnswer && incHasAnswer {
+                anyAdvanced = true
+            }
+            if curTurn.isRunning && incTurn.isRunning {
+                if incTurn.progress.count < curTurn.progress.count {
+                    return false
+                }
+                if incTurn.progress.count > curTurn.progress.count {
+                    anyAdvanced = true
+                }
+            }
+        }
+        if anyAdvanced {
+            return true
+        }
+
+        if incoming.completedAnswerCount < current.completedAnswerCount {
+            return false
+        }
+        if incoming.completedAnswerCount > current.completedAnswerCount {
+            return true
+        }
+
+        if current.isRunning && incoming.isRunning && incoming.progress.count < current.progress.count {
+            return false
+        }
+
+        return true
+    }
+
+    private static func turnLifecycleRank(_ status: String) -> Int {
+        switch status {
+        case "queued": return 0
+        case "running": return 1
+        case "succeeded", "failed", "cancelled": return 2
+        default: return 1
+        }
+    }
+}

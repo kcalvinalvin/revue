@@ -114,6 +114,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private var pendingRestoreCommitSha: String?
     private var pendingRestoreQuestionId: String?
     private var openQuestionSheetID: String?
+    private var activeQuestionSheetBridge: QuestionSheetLiveBridge?
+    private var foregroundSyncState = AppForegroundSyncState(isForeground: true)
     private var foregroundSyncTask: Task<Void, Never>?
 
     // Inline diff hunk context expansion state (memory-only, per scope)
@@ -370,10 +372,23 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     override func viewDidLoad() {
         super.viewDidLoad()
         buildUI()
+        foregroundSyncState = AppForegroundSyncState(isForeground: UIApplication.shared.applicationState != .background)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleAppWillEnterForeground),
             name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
             object: nil
         )
         NotificationCenter.default.addObserver(
@@ -424,8 +439,13 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         undoToastTask = nil
     }
 
+    @objc private func handleAppWillResignActive() {
+        foregroundSyncState.handleWillResignActive()
+    }
+
     @objc private func handleAppDidEnterBackground() {
-        // Stop foreground polling loops while backgrounded; willEnterForeground restarts them.
+        foregroundSyncState.handleDidEnterBackground()
+        // Stop foreground polling loops while backgrounded; foreground resume restarts them.
         editPollTask?.cancel()
         editPollTask = nil
         questionPollTask?.cancel()
@@ -436,6 +456,18 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     @objc private func handleAppWillEnterForeground() {
+        if foregroundSyncState.handleWillEnterForeground() {
+            scheduleForegroundSync()
+        }
+    }
+
+    @objc private func handleAppDidBecomeActive() {
+        if foregroundSyncState.handleDidBecomeActive() {
+            scheduleForegroundSync()
+        }
+    }
+
+    private func scheduleForegroundSync() {
         guard let reviewID = liveReviewID else { return }
         // Restart local polling loops immediately on foreground resume so we never wait
         // on a TCP/Tailscale socket that iOS suspended in the background.
@@ -452,6 +484,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     private func syncAfterForegroundResume(reviewID: String) async {
+        await RevueAPIClient.flushIdleConnections()
+        guard !Task.isCancelled else { return }
+
         let prevHeadSha = liveDetail?.headSha
         let hadRunningEdit = (bannerJob?.isRunning == true) || recentEditJobs.contains(where: \.isRunning)
         let hadRunningQuestion = (bannerQuestion?.isRunning == true) || reviewQuestions.contains(where: \.isRunning)
@@ -5365,23 +5400,49 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     // MARK: - Line Comments & Live Agent Commit Editing
 
+    private func syncOpenQuestionSheetBridge() {
+        activeQuestionSheetBridge?.publish(questions: reviewQuestions, editJobs: recentEditJobs)
+    }
+
     private func refreshAgentState(
         reviewID: String,
         isInitialLoad: Bool = false,
         surfaceRecentCompletions: Bool = false
     ) async {
         let nowEpoch = Date().timeIntervalSince1970
+        let client = api
 
-        if let resp = try? await api.listAgentBackends() {
+        async let fetchedBackends = try? client.listAgentBackends()
+        async let fetchedComments = try? client.listComments(reviewId: reviewID)
+        async let fetchedJobs = try? client.listEditJobs(reviewId: reviewID)
+        async let fetchedQuestions = try? client.listQuestions(reviewId: reviewID)
+
+        let (resp, comments, jobs, initialQuestions) = await (
+            fetchedBackends,
+            fetchedComments,
+            fetchedJobs,
+            fetchedQuestions
+        )
+        guard !Task.isCancelled else { return }
+
+        var questions = initialQuestions
+        if questions == nil && !isInitialLoad && (surfaceRecentCompletions || openQuestionSheetID != nil) {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+            questions = try? await client.listQuestions(reviewId: reviewID)
+            guard !Task.isCancelled else { return }
+        }
+
+        if let resp {
             availableBackends = resp.backends
             if !resp.defaultBackend.isEmpty {
                 defaultAgentBackend = resp.defaultBackend
             }
         }
-        if let comments = try? await api.listComments(reviewId: reviewID) {
+        if let comments {
             reviewComments = comments
         }
-        if let jobs = try? await api.listEditJobs(reviewId: reviewID) {
+        if let jobs {
             recentEditJobs = jobs
             for j in jobs where j.isRunning {
                 trackedInFlightEditIDs.insert(j.id)
@@ -5402,8 +5463,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     bannerJob = latest
                 }
             }
+        } else if recentEditJobs.contains(where: \.isRunning), editPollTask == nil {
+            startPollingEditQueue()
         }
-        if let questions = try? await api.listQuestions(reviewId: reviewID) {
+        if let questions {
             reviewQuestions = questions
             if let runningQ = questions.first(where: \.isRunning) {
                 bannerQuestion = runningQ
@@ -5421,7 +5484,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     bannerQuestion = latestQ
                 }
             }
+        } else if let runningQ = reviewQuestions.first(where: \.isRunning), questionPollTask == nil {
+            startPollingQuestion(questionId: runningQ.id)
         }
+        syncOpenQuestionSheetBridge()
 
         if isInitialLoad, let savedSha = pendingRestoreCommitSha {
             pendingRestoreCommitSha = nil
@@ -5752,6 +5818,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             switchToFixHandler = nil
         }
 
+        let liveBridge = QuestionSheetLiveBridge(questions: reviewQuestions, editJobs: recentEditJobs)
+        activeQuestionSheetBridge = liveBridge
         openQuestionSheetID = initialQuestion?.id
         persistSessionContinuity()
 
@@ -5761,6 +5829,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             initialQuestion: initialQuestion,
             existingQuestions: existingQuestions,
             initialEditJobs: recentEditJobs,
+            liveBridge: liveBridge,
             api: api,
             availableBackends: availableBackends,
             initialBackend: initialBackend,
@@ -5815,8 +5884,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             },
             onDismissed: { [weak self] in
                 guard let self else { return }
-                self.openQuestionSheetID = nil
-                self.persistSessionContinuity()
+                if self.activeQuestionSheetBridge === liveBridge {
+                    self.activeQuestionSheetBridge = nil
+                    self.openQuestionSheetID = nil
+                    self.persistSessionContinuity()
+                }
             }
         )
 
@@ -6144,6 +6216,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     }
                     let jobsChanged = (self.recentEditJobs != latestJobs)
                     self.recentEditJobs = latestJobs
+                    if jobsChanged {
+                        self.syncOpenQuestionSheetBridge()
+                    }
 
                     let newlyFinished = latestJobs.filter { job in
                         !job.isRunning &&
@@ -6220,6 +6295,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 bannerQuestion = refreshedQ
             }
         }
+        syncOpenQuestionSheetBridge()
 
         if job.status == "succeeded" {
             let focusComment = job.comments.first
@@ -6287,6 +6363,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                             self.bannerQuestion = refreshedQ
                         }
                     }
+                    self.syncOpenQuestionSheetBridge()
                     self.refreshAllUI()
                 }
             }
@@ -6462,6 +6539,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     let prevBanner = self.bannerQuestion
                     self.upsertQuestion(latest)
                     self.bannerQuestion = latest
+                    if prev != latest {
+                        self.syncOpenQuestionSheetBridge()
+                    }
                     if prev != latest || prevBanner != latest {
                         self.updateAgentBanner()
                         self.updateBottomToolbar()
@@ -6502,6 +6582,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             bannerDismissedQuestionID = nil
             startPollingQuestion(questionId: nextRunning.id)
         }
+        syncOpenQuestionSheetBridge()
         refreshAllUI()
     }
 

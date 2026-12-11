@@ -4194,6 +4194,171 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(PollBackoffPolicy.delayNanoseconds(baseNs: UInt64.max / 2, consecutiveFailures: 5, maxNs: UInt64.max), UInt64.max)
     }
 
+    func testAppForegroundSyncStateCoalescesBackgroundAndStageManagerSwitches() {
+        var state = AppForegroundSyncState(isForeground: true)
+        XCTAssertTrue(state.isForeground)
+        XCTAssertFalse(state.needsForegroundResync)
+        XCTAssertEqual(state.foregroundGeneration, 0)
+
+        // Already active with no resign/background -> didBecomeActive is a no-op.
+        XCTAssertFalse(state.handleDidBecomeActive())
+        XCTAssertEqual(state.foregroundGeneration, 0)
+
+        // Full-screen app switch: resign -> background -> foreground -> active.
+        state.handleWillResignActive()
+        XCTAssertTrue(state.isForeground)
+        XCTAssertTrue(state.needsForegroundResync)
+
+        state.handleDidEnterBackground()
+        XCTAssertFalse(state.isForeground)
+        XCTAssertTrue(state.needsForegroundResync)
+
+        XCTAssertTrue(state.handleWillEnterForeground())
+        XCTAssertTrue(state.isForeground)
+        XCTAssertFalse(state.needsForegroundResync)
+        XCTAssertEqual(state.foregroundGeneration, 1)
+
+        // Immediately following didBecomeActive coalesces instead of cancelling the fresh sync.
+        XCTAssertFalse(state.handleDidBecomeActive())
+        XCTAssertEqual(state.foregroundGeneration, 1)
+
+        // Stage Manager / Split View focus switch: resign -> active without entering background.
+        state.handleWillResignActive()
+        XCTAssertTrue(state.isForeground)
+        XCTAssertTrue(state.handleDidBecomeActive())
+        XCTAssertEqual(state.foregroundGeneration, 2)
+        XCTAssertFalse(state.needsForegroundResync)
+
+        // Initialized while backgrounded resumes cleanly on first foreground/active signal.
+        var bgState = AppForegroundSyncState(isForeground: false)
+        XCTAssertFalse(bgState.isForeground)
+        XCTAssertTrue(bgState.needsForegroundResync)
+        XCTAssertTrue(bgState.handleDidBecomeActive())
+        XCTAssertTrue(bgState.isForeground)
+        XCTAssertEqual(bgState.foregroundGeneration, 1)
+    }
+
+    func testQuestionSyncMergeAdoptsFresherAndRejectsStaleSnapshots() {
+        let turn1Done = AgentQuestionTurn(
+            id: "t1", question: "q1", answer: "a1", backend: "agy",
+            status: "succeeded", createdAt: "2026-12-11T07:00:00Z", completedAt: "2026-12-11T07:00:10Z"
+        )
+        let turn2Running = AgentQuestionTurn(
+            id: "t2", question: "be concise", answer: nil, backend: "agy",
+            status: "running", stage: "running", progress: ["Asking agy...", "Thinking..."],
+            createdAt: "2026-12-11T07:01:00Z"
+        )
+        let turn2Done = AgentQuestionTurn(
+            id: "t2", question: "be concise", answer: "short answer", backend: "agy",
+            status: "succeeded", stage: "done", progress: ["Asking agy...", "Done"],
+            createdAt: "2026-12-11T07:01:00Z", completedAt: "2026-12-11T07:01:20Z"
+        )
+
+        func makeQuestion(
+            id: String = "q1",
+            targetSha: String = "abc1234",
+            turns: [AgentQuestionTurn],
+            status: String,
+            progress: [String] = [],
+            updatedAt: String
+        ) -> AgentQuestion {
+            AgentQuestion(
+                id: id,
+                reviewId: "rev1",
+                targetSha: targetSha,
+                targetShortSha: String(targetSha.prefix(7)),
+                question: "q1",
+                answer: turns.last(where: { $0.answer != nil })?.answer,
+                turns: turns,
+                status: status,
+                progress: progress,
+                createdAt: "2026-12-11T07:00:00Z",
+                updatedAt: updatedAt
+            )
+        }
+
+        let qBeforeFollowUp = makeQuestion(
+            turns: [turn1Done],
+            status: "succeeded",
+            updatedAt: "2026-12-11T07:00:10Z"
+        )
+        let qRunning = makeQuestion(
+            turns: [turn1Done, turn2Running],
+            status: "running",
+            progress: ["Asking agy...", "Thinking..."],
+            updatedAt: "2026-12-11T07:01:00Z"
+        )
+        let qDoneLater = makeQuestion(
+            turns: [turn1Done, turn2Done],
+            status: "succeeded",
+            progress: ["Asking agy...", "Done"],
+            updatedAt: "2026-12-11T07:01:20Z"
+        )
+        let qDoneSameSecond = makeQuestion(
+            turns: [turn1Done, turn2Done],
+            status: "succeeded",
+            progress: ["Asking agy...", "Done"],
+            updatedAt: "2026-12-11T07:01:00Z"
+        )
+        let qStaleSameSecondBeforeFollowUp = makeQuestion(
+            turns: [turn1Done],
+            status: "succeeded",
+            updatedAt: "2026-12-11T07:01:00Z"
+        )
+        let qRunningLessProgressSameSecond = makeQuestion(
+            turns: [turn1Done, turn2Running],
+            status: "running",
+            progress: ["Asking agy..."],
+            updatedAt: "2026-12-11T07:01:00Z"
+        )
+        let turn2LessProgress = AgentQuestionTurn(
+            id: "t2", question: "be concise", answer: nil, backend: "agy",
+            status: "running", stage: "running", progress: ["Asking agy..."],
+            createdAt: "2026-12-11T07:01:00Z"
+        )
+        let qRunningLessTurnProgressSameSecond = makeQuestion(
+            turns: [turn1Done, turn2LessProgress],
+            status: "running",
+            progress: ["Asking agy...", "Thinking..."],
+            updatedAt: "2026-12-11T07:01:00Z"
+        )
+        let qRemappedSha = makeQuestion(
+            targetSha: "def5678",
+            turns: [turn1Done, turn2Done],
+            status: "succeeded",
+            progress: ["Asking agy...", "Done"],
+            updatedAt: "2026-12-11T07:01:20Z"
+        )
+        let qOtherID = makeQuestion(
+            id: "q2",
+            turns: [turn1Done, turn2Done],
+            status: "succeeded",
+            updatedAt: "2026-12-11T07:05:00Z"
+        )
+
+        // Reject identical and mismatched IDs.
+        XCTAssertFalse(QuestionSyncMerge.shouldAdopt(current: qRunning, incoming: qRunning))
+        XCTAssertFalse(QuestionSyncMerge.shouldAdopt(current: qRunning, incoming: qOtherID))
+
+        // Adopt newer completion (both later second and same second).
+        XCTAssertTrue(QuestionSyncMerge.shouldAdopt(current: qRunning, incoming: qDoneLater))
+        XCTAssertTrue(QuestionSyncMerge.shouldAdopt(current: qRunning, incoming: qDoneSameSecond))
+
+        // Reject stale snapshots from before a follow-up (older second or same second).
+        XCTAssertFalse(QuestionSyncMerge.shouldAdopt(current: qRunning, incoming: qBeforeFollowUp))
+        XCTAssertFalse(QuestionSyncMerge.shouldAdopt(current: qRunning, incoming: qStaleSameSecondBeforeFollowUp))
+
+        // Reject same-second regression from completed back to running or backwards progress.
+        XCTAssertFalse(QuestionSyncMerge.shouldAdopt(current: qDoneSameSecond, incoming: qRunning))
+        XCTAssertFalse(QuestionSyncMerge.shouldAdopt(current: qRunning, incoming: qRunningLessProgressSameSecond))
+        XCTAssertFalse(QuestionSyncMerge.shouldAdopt(current: qRunning, incoming: qRunningLessTurnProgressSameSecond))
+
+        // Adopt same-second progress growth and post-edit targetSha remap.
+        XCTAssertTrue(QuestionSyncMerge.shouldAdopt(current: qRunningLessProgressSameSecond, incoming: qRunning))
+        XCTAssertTrue(QuestionSyncMerge.shouldAdopt(current: qRunningLessTurnProgressSameSecond, incoming: qRunning))
+        XCTAssertTrue(QuestionSyncMerge.shouldAdopt(current: qDoneLater, incoming: qRemappedSha))
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -4236,5 +4401,7 @@ final class RevueCoreTests: XCTestCase {
         ("testWorkSessionModelsDecodePartitionOrderAndBranchPreview", testWorkSessionModelsDecodePartitionOrderAndBranchPreview),
         ("testPushModelsDecodeValidationAndBlockingRules", testPushModelsDecodeValidationAndBlockingRules),
         ("testPollBackoffPolicyDoublesAndCapsSafely", testPollBackoffPolicyDoublesAndCapsSafely),
+        ("testAppForegroundSyncStateCoalescesBackgroundAndStageManagerSwitches", testAppForegroundSyncStateCoalescesBackgroundAndStageManagerSwitches),
+        ("testQuestionSyncMergeAdoptsFresherAndRejectsStaleSnapshots", testQuestionSyncMergeAdoptsFresherAndRejectsStaleSnapshots),
     ]
 }

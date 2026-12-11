@@ -26,8 +26,14 @@ struct WorkSessionDetailView: View {
     let onSessionDeleted: @MainActor (String) -> Void
     let onOpenReview: @MainActor (String) -> Void
 
+    private struct PendingTurnRecovery: Equatable {
+        let sessionId: String
+        let baseTurnCount: Int
+        let prompt: String
+    }
+
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var appLifecycle = AppForegroundObserver.shared
     @StateObject private var speech = SpeechDictationController()
 
     @State private var session: WorkSession
@@ -37,8 +43,9 @@ struct WorkSessionDetailView: View {
     @State private var isMutating = false
     @State private var errorMessage: String?
     @State private var copiedTurnID: String?
-    @State private var foregroundTick: Int = 0
+    @State private var lastFlushedForegroundGeneration: Int
     @State private var pollGeneration: Int = 0
+    @State private var pendingTurnRecovery: PendingTurnRecovery?
 
     @State private var isQueueTrayExpanded: Bool = true
     @State private var editingTurnID: String?
@@ -89,6 +96,7 @@ struct WorkSessionDetailView: View {
         self.onOpenReview = onOpenReview
         _session = State(initialValue: initialSession)
         _selectedBackend = State(initialValue: initialSession.backend.isEmpty ? "agy" : initialSession.backend)
+        _lastFlushedForegroundGeneration = State(initialValue: AppForegroundObserver.shared.foregroundGeneration)
     }
 
     private var trimmedFollowUp: String {
@@ -143,6 +151,7 @@ struct WorkSessionDetailView: View {
             if incoming != session {
                 session = incoming
             }
+            reconcilePendingTurnRecovery(with: incoming)
             if becameActive {
                 pollGeneration += 1
             }
@@ -150,8 +159,8 @@ struct WorkSessionDetailView: View {
         .onDisappear {
             speech.stopRecording()
         }
-        .task(id: "\(session.id):\(foregroundTick):\(pollGeneration):\(isVisibleInTab && scenePhase == .active):\(session.isQueued && !isQueuePaused)") {
-            guard isVisibleInTab && scenePhase == .active else { return }
+        .task(id: "\(session.id):\(appLifecycle.foregroundGeneration):\(pollGeneration):\(isVisibleInTab && appLifecycle.isForeground):\(session.isQueued && !isQueuePaused)") {
+            guard isVisibleInTab && appLifecycle.isForeground else { return }
             await syncAndPollSession()
         }
         .preferredColorScheme(.dark)
@@ -1236,9 +1245,29 @@ struct WorkSessionDetailView: View {
 
     // MARK: - Actions & Polling
 
+    private func reconcilePendingTurnRecovery(with updated: WorkSession) {
+        guard let pending = pendingTurnRecovery else { return }
+        if pending.sessionId != updated.id {
+            pendingTurnRecovery = nil
+            return
+        }
+        guard updated.turns.count > pending.baseTurnCount,
+              updated.turns.dropFirst(pending.baseTurnCount).contains(where: {
+                  $0.prompt.trimmingCharacters(in: .whitespacesAndNewlines) == pending.prompt
+              }) else {
+            return
+        }
+        pendingTurnRecovery = nil
+        errorMessage = nil
+        if trimmedFollowUp == pending.prompt {
+            followUpText = ""
+        }
+    }
+
     private func applyUpdated(_ updated: WorkSession) {
         session = updated
         onSessionChanged(updated)
+        reconcilePendingTurnRecovery(with: updated)
     }
 
     private func submitFollowUp() {
@@ -1248,8 +1277,10 @@ struct WorkSessionDetailView: View {
         isComposerFocused = false
         isSubmitting = true
         errorMessage = nil
+        pendingTurnRecovery = nil
         let sid = session.id
         let backend = selectedBackend
+        let previousTurnCount = session.turns.count
         Task {
             defer { isSubmitting = false }
             do {
@@ -1260,7 +1291,22 @@ struct WorkSessionDetailView: View {
                 applyUpdated(updated)
                 pollGeneration += 1
             } catch {
-                errorMessage = error.localizedDescription
+                if let latest = try? await api.getWorkSession(sessionId: sid),
+                   latest.turns.count > previousTurnCount,
+                   latest.turns.dropFirst(previousTurnCount).contains(where: {
+                       $0.prompt.trimmingCharacters(in: .whitespacesAndNewlines) == prompt
+                   }) {
+                    followUpText = ""
+                    applyUpdated(latest)
+                    pollGeneration += 1
+                } else {
+                    pendingTurnRecovery = PendingTurnRecovery(
+                        sessionId: sid,
+                        baseTurnCount: previousTurnCount,
+                        prompt: prompt
+                    )
+                    errorMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -1406,21 +1452,39 @@ struct WorkSessionDetailView: View {
 
     private func syncAndPollSession() async {
         let sid = session.id
+        let currentGen = appLifecycle.foregroundGeneration
+        if currentGen != lastFlushedForegroundGeneration {
+            lastFlushedForegroundGeneration = currentGen
+            await RevueAPIClient.flushIdleConnections()
+            guard !Task.isCancelled, appLifecycle.isForeground else { return }
+        }
+
         var consecutiveFailures = 0
-        do {
-            let fresh = try await api.getWorkSession(sessionId: sid)
-            guard !Task.isCancelled else { return }
-            if fresh != session {
-                applyUpdated(fresh)
+        let initialRetryDelaysNs: [UInt64] = [350_000_000, 900_000_000, 1_800_000_000]
+        for attempt in 0...initialRetryDelaysNs.count {
+            guard !Task.isCancelled, appLifecycle.isForeground else { return }
+            do {
+                let fresh = try await api.getWorkSession(sessionId: sid)
+                guard !Task.isCancelled else { return }
+                consecutiveFailures = 0
+                if fresh != session {
+                    applyUpdated(fresh)
+                }
+                break
+            } catch {
+                if error.localizedDescription.contains("HTTP 404") {
+                    errorMessage = "This session was deleted."
+                    return
+                }
+                consecutiveFailures += 1
+                guard !Task.isCancelled, appLifecycle.isForeground else { return }
+                if attempt < initialRetryDelaysNs.count {
+                    try? await Task.sleep(nanoseconds: initialRetryDelaysNs[attempt])
+                }
             }
-        } catch {
-            if error.localizedDescription.contains("HTTP 404") {
-                errorMessage = "This session was deleted."
-                return
-            }
-            consecutiveFailures += 1
         }
         while !Task.isCancelled {
+            guard appLifecycle.isForeground else { return }
             let shouldKeepPolling = session.isActivelyRunning || (session.isQueued && !isQueuePaused)
             guard shouldKeepPolling else { return }
             let baseNs: UInt64 = session.isActivelyRunning ? 1_200_000_000 : 2_500_000_000
@@ -1430,7 +1494,7 @@ struct WorkSessionDetailView: View {
                 maxNs: 15_000_000_000
             )
             try? await Task.sleep(nanoseconds: delayNs)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, appLifecycle.isForeground else { return }
             do {
                 let fresh = try await api.getWorkSession(sessionId: sid)
                 guard !Task.isCancelled else { return }

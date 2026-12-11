@@ -20,6 +20,16 @@ final class RevueAPIClient: Sendable {
         self.baseURLString = chosen.isEmpty ? Self.defaultServerURL : chosen
     }
 
+    /// Closes idle keep-alive sockets in `URLSession.shared` so requests issued immediately after
+    /// iPadOS foreground resume open fresh TCP connections instead of stalling on suspended sockets.
+    static func flushIdleConnections() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            URLSession.shared.flush {
+                continuation.resume()
+            }
+        }
+    }
+
     private func makeURL(_ path: String, query: [URLQueryItem] = []) throws -> URL {
         guard var comps = URLComponents(string: baseURLString + path) else {
             throw RevueAPIError(message: "Invalid server URL: \(baseURLString)")

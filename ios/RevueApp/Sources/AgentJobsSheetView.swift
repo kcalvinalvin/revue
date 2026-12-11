@@ -23,8 +23,8 @@ struct AgentJobsSheetView: View {
     let onAskNewQuestion: (@MainActor () -> Void)?
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var appLifecycle = AppForegroundObserver.shared
 
     @State private var comments: [LineComment] = []
     @State private var jobs: [AgentEditJob] = []
@@ -32,6 +32,7 @@ struct AgentJobsSheetView: View {
     @State private var selectedBackend: String = "agy"
     @State private var isLoading = false
     @State private var hasLoadedInitialData = false
+    @State private var lastFlushedForegroundGeneration: Int
     @State private var busyActionID: String?
     @State private var errorMessage: String?
     @State private var editingQueuedJobID: String?
@@ -75,6 +76,7 @@ struct AgentJobsSheetView: View {
         self.onOpenQuestion = onOpenQuestion
         self.onAskNewQuestion = onAskNewQuestion
         _selectedBackend = State(initialValue: initialBackend.isEmpty ? "agy" : initialBackend)
+        _lastFlushedForegroundGeneration = State(initialValue: AppForegroundObserver.shared.foregroundGeneration)
     }
 
     // MARK: - Derived State
@@ -260,15 +262,29 @@ struct AgentJobsSheetView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .task(id: scenePhase == .active) {
-                guard scenePhase == .active else { return }
-                let ok = await refreshData(silent: hasLoadedInitialData)
-                if ok && !Task.isCancelled {
-                    hasLoadedInitialData = true
+            .task(id: "\(appLifecycle.isForeground):\(appLifecycle.foregroundGeneration)") {
+                guard appLifecycle.isForeground else { return }
+                let currentGen = appLifecycle.foregroundGeneration
+                if currentGen != lastFlushedForegroundGeneration {
+                    lastFlushedForegroundGeneration = currentGen
+                    await RevueAPIClient.flushIdleConnections()
+                    guard !Task.isCancelled, appLifecycle.isForeground else { return }
+                }
+                let retryDelaysNs: [UInt64] = [350_000_000, 900_000_000]
+                for attempt in 0...retryDelaysNs.count {
+                    guard !Task.isCancelled, appLifecycle.isForeground else { return }
+                    let ok = await refreshData(silent: hasLoadedInitialData)
+                    if ok && !Task.isCancelled {
+                        hasLoadedInitialData = true
+                        return
+                    }
+                    if attempt < retryDelaysNs.count {
+                        try? await Task.sleep(nanoseconds: retryDelaysNs[attempt])
+                    }
                 }
             }
-            .task(id: "\(scenePhase == .active):\(hasRunningActivity)") {
-                guard scenePhase == .active && hasRunningActivity else { return }
+            .task(id: "\(appLifecycle.isForeground):\(appLifecycle.foregroundGeneration):\(hasRunningActivity)") {
+                guard appLifecycle.isForeground && hasRunningActivity else { return }
                 var consecutiveFailures = 0
                 while !Task.isCancelled {
                     let anyActive = hasActivelyRunningJob || runningQuestionCount > 0
@@ -279,7 +295,7 @@ struct AgentJobsSheetView: View {
                         maxNs: 12_000_000_000
                     )
                     try? await Task.sleep(nanoseconds: delayNs)
-                    guard !Task.isCancelled, scenePhase == .active, hasRunningActivity else { break }
+                    guard !Task.isCancelled, appLifecycle.isForeground, hasRunningActivity else { break }
                     let ok = await refreshData(silent: true)
                     consecutiveFailures = ok ? 0 : (consecutiveFailures + 1)
                 }

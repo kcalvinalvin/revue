@@ -11,6 +11,12 @@ struct AgentQuestionSheetView: View {
         case fix
     }
 
+    private struct PendingFollowUpRecovery: Equatable {
+        let questionId: String
+        let baseTurnCount: Int
+        let text: String
+    }
+
     let reviewId: String
     let anchor: LineCommentAnchor?
     let initialQuestion: AgentQuestion?
@@ -33,8 +39,9 @@ struct AgentQuestionSheetView: View {
     let onDismissed: (@MainActor () -> Void)?
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var appLifecycle = AppForegroundObserver.shared
+    @ObservedObject private var liveBridge: QuestionSheetLiveBridge
     @StateObject private var speech = SpeechDictationController()
 
     @State private var activeQuestion: AgentQuestion?
@@ -51,6 +58,8 @@ struct AgentQuestionSheetView: View {
     @State private var queueFeedbackMessage: String?
     @State private var copiedTurnID: String?
     @State private var pollGeneration: Int = 0
+    @State private var lastFlushedForegroundGeneration: Int
+    @State private var pendingFollowUpRecovery: PendingFollowUpRecovery?
     @State private var isQueueTrayExpanded: Bool = true
     @State private var editingQueueItemID: String?
     @State private var editingQueueDraftText: String = ""
@@ -96,6 +105,7 @@ struct AgentQuestionSheetView: View {
         initialQuestion: AgentQuestion? = nil,
         existingQuestions: [AgentQuestion] = [],
         initialEditJobs: [AgentEditJob] = [],
+        liveBridge: QuestionSheetLiveBridge? = nil,
         api: RevueAPIClient,
         availableBackends: [AgentBackendInfo],
         initialBackend: String,
@@ -132,9 +142,11 @@ struct AgentQuestionSheetView: View {
         self.onSwitchToFix = onSwitchToFix
         self.onActiveQuestionChanged = onActiveQuestionChanged
         self.onDismissed = onDismissed
+        _liveBridge = ObservedObject(wrappedValue: liveBridge ?? QuestionSheetLiveBridge())
         _activeQuestion = State(initialValue: initialQuestion)
         _localExistingQuestions = State(initialValue: existingQuestions)
         _localEditJobs = State(initialValue: initialEditJobs)
+        _lastFlushedForegroundGeneration = State(initialValue: AppForegroundObserver.shared.foregroundGeneration)
         let preferred = initialQuestion?.backend ?? initialBackend
         _selectedBackend = State(initialValue: preferred.isEmpty ? "agy" : preferred)
     }
@@ -294,16 +306,25 @@ struct AgentQuestionSheetView: View {
             }
             .onAppear {
                 onActiveQuestionChanged?(activeQuestion?.id)
+                if liveBridge.syncVersion > 0 {
+                    applyLiveBridgeSnapshot()
+                }
             }
             .onChange(of: activeQuestion?.id) { _, newID in
                 onActiveQuestionChanged?(newID)
+                if pendingFollowUpRecovery?.questionId != newID {
+                    pendingFollowUpRecovery = nil
+                }
+            }
+            .onChange(of: liveBridge.syncVersion) { _, _ in
+                applyLiveBridgeSnapshot()
             }
             .onDisappear {
                 speech.stopRecording()
                 onDismissed?()
             }
-            .task(id: "\(activeQuestion?.id ?? ""):\(pollGeneration):\(scenePhase == .active)") {
-                guard scenePhase == .active else { return }
+            .task(id: "\(activeQuestion?.id ?? ""):\(pollGeneration):\(appLifecycle.isForeground):\(appLifecycle.foregroundGeneration)") {
+                guard appLifecycle.isForeground else { return }
                 await syncAndPollActiveThread()
             }
         }
@@ -1878,6 +1899,7 @@ struct AgentQuestionSheetView: View {
     private func switchComposerToFix() {
         submitError = nil
         queueFeedbackMessage = nil
+        pendingFollowUpRecovery = nil
         withAnimation(.easeInOut(duration: 0.16)) {
             composerMode = .fix
         }
@@ -1967,8 +1989,10 @@ struct AgentQuestionSheetView: View {
         isSubmitting = true
         submitError = nil
         queueFeedbackMessage = nil
+        pendingFollowUpRecovery = nil
         let backend = selectedBackend
         let questionID = q.id
+        let previousTurnCount = q.turns.count
         Task {
             defer { isSubmitting = false }
             do {
@@ -1986,7 +2010,24 @@ struct AgentQuestionSheetView: View {
                 onQuestionUpdated(updated)
                 pollGeneration += 1
             } catch {
-                submitError = error.localizedDescription
+                // If the user switched apps immediately after tapping Send, revued may have
+                // accepted the follow-up while the HTTP response socket was interrupted.
+                if let latest = try? await api.getQuestion(reviewId: reviewId, questionId: questionID),
+                   latest.turns.count > previousTurnCount,
+                   latest.turns.dropFirst(previousTurnCount).contains(where: {
+                       $0.question.trimmingCharacters(in: .whitespacesAndNewlines) == text
+                   }) {
+                    followUpText = ""
+                    applyFetchedQuestion(latest)
+                    pollGeneration += 1
+                } else {
+                    pendingFollowUpRecovery = PendingFollowUpRecovery(
+                        questionId: questionID,
+                        baseTurnCount: previousTurnCount,
+                        text: text
+                    )
+                    submitError = error.localizedDescription
+                }
             }
         }
     }
@@ -2317,32 +2358,173 @@ struct AgentQuestionSheetView: View {
         }
     }
 
+    private func reconcilePendingFollowUpRecovery(with latest: AgentQuestion) {
+        guard let pending = pendingFollowUpRecovery,
+              pending.questionId == latest.id,
+              latest.turns.count > pending.baseTurnCount else {
+            return
+        }
+        let matched = latest.turns.dropFirst(pending.baseTurnCount).contains {
+            $0.question.trimmingCharacters(in: .whitespacesAndNewlines) == pending.text
+        }
+        guard matched else { return }
+        pendingFollowUpRecovery = nil
+        submitError = nil
+        if trimmedFollowUp == pending.text {
+            followUpText = ""
+        }
+    }
+
+    private func applyLiveBridgeSnapshot() {
+        let bridgedQuestionsByID = Dictionary(
+            liveBridge.questions.map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+
+        if let cur = activeQuestion,
+           let incoming = bridgedQuestionsByID[cur.id],
+           QuestionSyncMerge.shouldAdopt(current: cur, incoming: incoming) {
+            let becameRunning = !cur.isRunning && incoming.isRunning
+            activeQuestion = incoming
+            upsertLocalQuestion(incoming)
+            reconcilePendingFollowUpRecovery(with: incoming)
+            if becameRunning {
+                pollGeneration += 1
+            }
+        }
+
+        if !localExistingQuestions.isEmpty {
+            var updatedList = localExistingQuestions
+            var listChanged = false
+            for idx in updatedList.indices {
+                let existing = updatedList[idx]
+                if let incoming = bridgedQuestionsByID[existing.id],
+                   QuestionSyncMerge.shouldAdopt(current: existing, incoming: incoming) {
+                    updatedList[idx] = incoming
+                    listChanged = true
+                }
+            }
+            if listChanged {
+                localExistingQuestions = updatedList
+            }
+        }
+
+        if !liveBridge.editJobs.isEmpty && liveBridge.editJobs != localEditJobs {
+            let liveByID = Dictionary(liveBridge.editJobs.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            let dropsLocalJob = localEditJobs.contains(where: { liveByID[$0.id] == nil })
+            let regressesLocalJob = localEditJobs.contains { local in
+                guard let live = liveByID[local.id] else { return false }
+                if !local.isRunning && live.isRunning {
+                    return true
+                }
+                if let localTs = ReviewSessionContinuity.parseISO8601EpochSec(local.updatedAt),
+                   let liveTs = ReviewSessionContinuity.parseISO8601EpochSec(live.updatedAt),
+                   liveTs < localTs {
+                    return true
+                }
+                return false
+            }
+            if !dropsLocalJob && !regressesLocalJob {
+                let hadRunning = localEditJobs.contains(where: \.isRunning)
+                let nowRunning = liveBridge.editJobs.contains(where: \.isRunning)
+                localEditJobs = liveBridge.editJobs
+                if !hadRunning && nowRunning {
+                    pollGeneration += 1
+                }
+            }
+        }
+    }
+
+    private func applyFetchedQuestion(_ latest: AgentQuestion) {
+        guard activeQuestion?.id == latest.id else { return }
+        if latest != activeQuestion {
+            activeQuestion = latest
+            upsertLocalQuestion(latest)
+            onQuestionUpdated(latest)
+        }
+        reconcilePendingFollowUpRecovery(with: latest)
+    }
+
+    @discardableResult
+    private func applyFetchedEditJobs(_ latestJobs: [AgentEditJob]) -> Bool {
+        let previousByID = Dictionary(localEditJobs.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        if latestJobs != localEditJobs {
+            localEditJobs = latestJobs
+        }
+        var anyJobCompleted = false
+        for latestJob in latestJobs {
+            if let prevJob = previousByID[latestJob.id] {
+                if prevJob != latestJob {
+                    onEditJobMutated?(latestJob)
+                }
+                if !latestJob.isRunning && prevJob.isRunning {
+                    anyJobCompleted = true
+                }
+            } else if latestJob.isRunning {
+                onEditJobMutated?(latestJob)
+            }
+        }
+        return anyJobCompleted
+    }
+
     private func syncAndPollActiveThread() async {
         let client = api
         let revID = reviewId
 
-        if let initial = activeQuestion {
-            // Always perform an immediate fetch on appear / foreground resume so answers and
-            // linked fixes completed while Revue was backgrounded appear instantly.
-            let qID = initial.id
-            async let fetchedQ = try? client.getQuestion(reviewId: revID, questionId: qID)
-            async let fetchedJobs = try? client.listEditJobs(reviewId: revID)
-            let (latestQ, latestJobs) = await (fetchedQ, fetchedJobs)
-            guard !Task.isCancelled else { return }
+        let currentForegroundGen = appLifecycle.foregroundGeneration
+        if currentForegroundGen != lastFlushedForegroundGeneration {
+            lastFlushedForegroundGeneration = currentForegroundGen
+            await RevueAPIClient.flushIdleConnections()
+            guard !Task.isCancelled, appLifecycle.isForeground else { return }
+        }
 
-            if let latestJobs, latestJobs != localEditJobs {
-                localEditJobs = latestJobs
+        var initialJobsTask: Task<Void, Never>?
+        defer { initialJobsTask?.cancel() }
+
+        if let initial = activeQuestion {
+            // Perform an immediate question fetch on appear / foreground resume without blocking
+            // behind listEditJobs, retrying briefly if Tailscale/iOS sockets are still waking up.
+            let qID = initial.id
+            let jobsTask = Task { @MainActor in
+                guard let latestJobs = try? await client.listEditJobs(reviewId: revID),
+                      !Task.isCancelled else {
+                    return
+                }
+                let anyJobCompleted = applyFetchedEditJobs(latestJobs)
+                if anyJobCompleted,
+                   activeQuestion?.id == qID,
+                   let refreshedQ = try? await client.getQuestion(reviewId: revID, questionId: qID),
+                   !Task.isCancelled {
+                    applyFetchedQuestion(refreshedQ)
+                }
             }
-            if let latestQ, activeQuestion?.id == latestQ.id && latestQ != activeQuestion {
-                activeQuestion = latestQ
-                upsertLocalQuestion(latestQ)
-                onQuestionUpdated(latestQ)
+            initialJobsTask = jobsTask
+
+            let initialRetryDelaysNs: [UInt64] = [350_000_000, 900_000_000, 1_800_000_000]
+            for attempt in 0...initialRetryDelaysNs.count {
+                guard !Task.isCancelled, appLifecycle.isForeground else { return }
+                do {
+                    let latestQ = try await client.getQuestion(reviewId: revID, questionId: qID)
+                    guard !Task.isCancelled else { return }
+                    applyFetchedQuestion(latestQ)
+                    break
+                } catch {
+                    guard !Task.isCancelled, appLifecycle.isForeground else { return }
+                    if attempt < initialRetryDelaysNs.count {
+                        try? await Task.sleep(nanoseconds: initialRetryDelaysNs[attempt])
+                    }
+                }
+            }
+            guard !Task.isCancelled, appLifecycle.isForeground else { return }
+
+            let shouldEnterPollLoop = (activeQuestion?.isRunning == true) || localEditJobs.contains(where: \.isRunning)
+            if !shouldEnterPollLoop {
+                await jobsTask.value
+                initialJobsTask = nil
             }
         } else if localEditJobs.contains(where: \.isRunning) {
             if let latestJobs = try? await client.listEditJobs(reviewId: revID), !Task.isCancelled {
-                if latestJobs != localEditJobs {
-                    localEditJobs = latestJobs
-                }
+                _ = applyFetchedEditJobs(latestJobs)
             }
         } else {
             return
@@ -2350,6 +2532,7 @@ struct AgentQuestionSheetView: View {
 
         var consecutiveFailures = 0
         while !Task.isCancelled {
+            guard appLifecycle.isForeground else { return }
             let curQ = activeQuestion
             let hasInFlightJobs = localEditJobs.contains(where: \.isRunning)
             let qRunning = curQ?.isRunning ?? false
@@ -2363,50 +2546,31 @@ struct AgentQuestionSheetView: View {
                 maxNs: 12_000_000_000
             )
             try? await Task.sleep(nanoseconds: delayNs)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, appLifecycle.isForeground else { return }
 
             var hadFailureThisTick = false
             if let curQ {
                 do {
                     let latest = try await client.getQuestion(reviewId: revID, questionId: curQ.id)
                     guard !Task.isCancelled else { return }
-                    if activeQuestion?.id == latest.id && latest != activeQuestion {
-                        activeQuestion = latest
-                        upsertLocalQuestion(latest)
-                        onQuestionUpdated(latest)
-                    }
+                    applyFetchedQuestion(latest)
                 } catch {
                     hadFailureThisTick = true
                 }
             }
 
             if hasInFlightJobs || (activeQuestion?.isRunning == true) {
+                initialJobsTask?.cancel()
+                initialJobsTask = nil
                 do {
-                    let previousByID = Dictionary(localEditJobs.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
                     let latestJobs = try await client.listEditJobs(reviewId: revID)
                     guard !Task.isCancelled else { return }
-                    if latestJobs != localEditJobs {
-                        localEditJobs = latestJobs
-                    }
-                    var anyJobCompleted = false
-                    for latestJob in latestJobs {
-                        let prevJob = previousByID[latestJob.id]
-                        if prevJob != latestJob {
-                            onEditJobMutated?(latestJob)
-                        }
-                        if !latestJob.isRunning && (prevJob?.isRunning == true) {
-                            anyJobCompleted = true
-                        }
-                    }
+                    let anyJobCompleted = applyFetchedEditJobs(latestJobs)
                     if anyJobCompleted, let curQ = activeQuestion {
                         // Re-fetch the question after a job finishes so remapped targetSha & commitKey update immediately.
                         if let refreshedQ = try? await client.getQuestion(reviewId: revID, questionId: curQ.id),
-                           !Task.isCancelled,
-                           activeQuestion?.id == refreshedQ.id,
-                           refreshedQ != activeQuestion {
-                            activeQuestion = refreshedQ
-                            upsertLocalQuestion(refreshedQ)
-                            onQuestionUpdated(refreshedQ)
+                           !Task.isCancelled {
+                            applyFetchedQuestion(refreshedQ)
                         }
                     }
                 } catch {

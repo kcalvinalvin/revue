@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RevueCore
 import UIKit
@@ -73,5 +74,111 @@ enum RevueBackgroundTask {
         let token = Token(name: name)
         defer { token.end() }
         return try await operation()
+    }
+}
+
+/// Reliable UIKit-backed foreground/background lifecycle observer for SwiftUI views hosted inside
+/// UIKit-presented `UIHostingController` modals (where `@Environment(\.scenePhase)` is not
+/// reliably delivered across app switches or iPadOS Stage Manager / Split View focus changes).
+@MainActor
+final class AppForegroundObserver: ObservableObject {
+    static let shared = AppForegroundObserver()
+
+    @Published private(set) var state: AppForegroundSyncState
+    private var tokens: [NSObjectProtocol] = []
+
+    var isForeground: Bool { state.isForeground }
+    var foregroundGeneration: Int { state.foregroundGeneration }
+
+    private init() {
+        let initialForeground = UIApplication.shared.applicationState != .background
+        self.state = AppForegroundSyncState(isForeground: initialForeground)
+
+        let center = NotificationCenter.default
+        tokens.append(center.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                AppForegroundObserver.shared.handleWillResignActive()
+            }
+        })
+        tokens.append(center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                AppForegroundObserver.shared.handleDidEnterBackground()
+            }
+        })
+        tokens.append(center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                AppForegroundObserver.shared.handleWillEnterForeground()
+            }
+        })
+        tokens.append(center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                AppForegroundObserver.shared.handleDidBecomeActive()
+            }
+        })
+    }
+
+    private func handleWillResignActive() {
+        state.handleWillResignActive()
+    }
+
+    private func handleDidEnterBackground() {
+        state.handleDidEnterBackground()
+    }
+
+    private func handleWillEnterForeground() {
+        if state.handleWillEnterForeground() {
+            URLSession.shared.flush {}
+        }
+    }
+
+    private func handleDidBecomeActive() {
+        if state.handleDidBecomeActive() {
+            URLSession.shared.flush {}
+        }
+    }
+}
+
+/// Live one-way bridge allowing `ReviewShellViewController` to push freshly synced Q&A threads
+/// and edit jobs into an already-open `AgentQuestionSheetView` modal without dismissing it.
+@MainActor
+final class QuestionSheetLiveBridge: ObservableObject {
+    @Published private(set) var questions: [AgentQuestion]
+    @Published private(set) var editJobs: [AgentEditJob]
+    @Published private(set) var syncVersion: Int = 0
+
+    init(questions: [AgentQuestion] = [], editJobs: [AgentEditJob] = []) {
+        self.questions = questions
+        self.editJobs = editJobs
+    }
+
+    func publish(questions: [AgentQuestion], editJobs: [AgentEditJob]) {
+        var changed = false
+        if self.questions != questions {
+            self.questions = questions
+            changed = true
+        }
+        if self.editJobs != editJobs {
+            self.editJobs = editJobs
+            changed = true
+        }
+        if changed {
+            syncVersion += 1
+        }
     }
 }
