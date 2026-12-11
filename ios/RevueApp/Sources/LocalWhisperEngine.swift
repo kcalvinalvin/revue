@@ -544,7 +544,12 @@ final class LocalWhisperEngine: ObservableObject {
         idleUnloadTask = nil
         let target = prefs.localWhisperModel
         Task {
-            let onDisk = downloadedModels.contains(target) || (await worker.isModelDownloaded(target))
+            let onDisk: Bool
+            if downloadedModels.contains(target) {
+                onDisk = true
+            } else {
+                onDisk = await worker.isModelDownloaded(target)
+            }
             guard onDisk else { return }
             if !downloadedModels.contains(target) {
                 downloadedModels.insert(target)
@@ -650,7 +655,12 @@ final class LocalWhisperEngine: ObservableObject {
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
 
-        let onDisk = downloadedModels.contains(model) || (await worker.isModelDownloaded(model))
+        let onDisk: Bool
+        if downloadedModels.contains(model) {
+            onDisk = true
+        } else {
+            onDisk = await worker.isModelDownloaded(model)
+        }
         if onDisk && !downloadedModels.contains(model) {
             downloadedModels.insert(model)
         }
