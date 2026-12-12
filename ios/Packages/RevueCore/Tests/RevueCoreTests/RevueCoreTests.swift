@@ -4569,6 +4569,141 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(ReviewQueueHelper.compactRefLabel("origin/very-long-feature-branch-name"), "origin/very-lon...")
     }
 
+    func testFileBrowserModelsBreadcrumbsFilteringSortingAndMarkdownBlocks() throws {
+        // 1. Decode DirectoryListing + GitProjectInfo + FSEntry + FSFileContent JSON from revued
+        let listJSON = """
+        {
+          "roots": [{"name": "bitcoin-projects", "path": "/home/calvin/bitcoin-projects"}],
+          "rootPath": "/home/calvin/bitcoin-projects",
+          "path": "/home/calvin/bitcoin-projects/btcd3",
+          "parentPath": "/home/calvin/bitcoin-projects",
+          "relativePath": "btcd3",
+          "entries": [
+            {
+              "name": "fast-index-block-ids",
+              "path": "/home/calvin/bitcoin-projects/btcd3/fast-index-block-ids",
+              "relativePath": "btcd3/fast-index-block-ids",
+              "kind": "dir",
+              "modifiedAt": "2026-12-10T10:00:00Z",
+              "isGitRepo": true,
+              "gitBranch": "2026-10-26-addrindex-fast-builds",
+              "gitWorktree": true,
+              "reviewId": "rev_1234",
+              "registered": true
+            },
+            {
+              "name": "notes",
+              "path": "/home/calvin/bitcoin-projects/btcd3/notes",
+              "relativePath": "btcd3/notes",
+              "kind": "dir",
+              "modifiedAt": "2026-12-11T10:00:00Z"
+            },
+            {
+              "name": "shell.nix",
+              "path": "/home/calvin/bitcoin-projects/btcd3/shell.nix",
+              "relativePath": "btcd3/shell.nix",
+              "kind": "file",
+              "sizeBytes": 1536,
+              "modifiedAt": "2026-12-12T08:00:00Z",
+              "language": "nix"
+            }
+          ],
+          "totalEntries": 3
+        }
+        """
+        let listing = try JSONDecoder().decode(DirectoryListing.self, from: Data(listJSON.utf8))
+        XCTAssertEqual(listing.roots.count, 1)
+        XCTAssertEqual(listing.parentPath, "/home/calvin/bitcoin-projects")
+        XCTAssertEqual(listing.entries.count, 3)
+        XCTAssertTrue(listing.entries[0].isGitRepo)
+        XCTAssertTrue(listing.entries[0].gitWorktree)
+        XCTAssertTrue(listing.entries[0].registered)
+
+        // 2. Breadcrumb construction
+        let crumbs = FileBrowserHelper.breadcrumbs(
+            rootPath: "/home/calvin/bitcoin-projects",
+            rootName: "bitcoin-projects",
+            currentPath: "/home/calvin/bitcoin-projects/btcd3/fast-index-block-ids/blockchain"
+        )
+        XCTAssertEqual(crumbs.map(\.title), ["bitcoin-projects", "btcd3", "fast-index-block-ids", "blockchain"])
+        XCTAssertEqual(crumbs.last?.path, "/home/calvin/bitcoin-projects/btcd3/fast-index-block-ids/blockchain")
+        XCTAssertTrue(crumbs[0].isRoot)
+        XCTAssertFalse(crumbs[1].isRoot)
+
+        // 3. Filtering & Sorting
+        let gitOnly = FileBrowserHelper.filteredAndSorted(
+            entries: listing.entries,
+            filter: .gitProjects,
+            sort: .name,
+            searchQuery: ""
+        )
+        XCTAssertEqual(gitOnly.map(\.name), ["fast-index-block-ids"])
+
+        let byModified = FileBrowserHelper.filteredAndSorted(
+            entries: listing.entries,
+            filter: .all,
+            sort: .modified,
+            searchQuery: ""
+        )
+        XCTAssertEqual(byModified.map(\.name), ["shell.nix", "notes", "fast-index-block-ids"])
+
+        let byBranchQuery = FileBrowserHelper.filteredAndSorted(
+            entries: listing.entries,
+            filter: .all,
+            sort: .name,
+            searchQuery: "addrindex"
+        )
+        XCTAssertEqual(byBranchQuery.map(\.name), ["fast-index-block-ids"])
+
+        // 4. Byte formatting & symbol mapping
+        XCTAssertEqual(FileBrowserHelper.formatByteSize(0), "0 B")
+        XCTAssertEqual(FileBrowserHelper.formatByteSize(512), "512 B")
+        XCTAssertEqual(FileBrowserHelper.formatByteSize(1536), "1.5 KB")
+        XCTAssertEqual(FileBrowserHelper.formatByteSize(2 * 1024 * 1024), "2 MB")
+        XCTAssertEqual(FileBrowserHelper.symbolName(for: listing.entries[0]), "arrow.triangle.branch")
+        XCTAssertEqual(FileBrowserHelper.symbolName(for: listing.entries[1]), "folder.fill")
+        XCTAssertEqual(FileBrowserHelper.symbolName(for: listing.entries[2]), "curlybraces")
+
+        // 5. FSFileContent -> FileContent bridge & in-file line search
+        let file = FSFileContent(
+            path: "/home/calvin/bitcoin-projects/revue/README.md",
+            name: "README.md",
+            relativePath: "revue/README.md",
+            language: "markdown",
+            sizeBytes: 120,
+            isMarkdown: true,
+            totalLines: 3,
+            startLine: 1,
+            endLine: 3,
+            lines: [
+                DiffLine(kind: "context", oldNo: 1, newNo: 1, text: "# Revue", spans: nil),
+                DiffLine(kind: "context", oldNo: 2, newNo: 2, text: "Touch-first reader", spans: nil),
+                DiffLine(kind: "context", oldNo: 3, newNo: 3, text: "Revue Files tab", spans: nil),
+            ],
+            rawText: "# Title\n\nIntro paragraph\nsecond line.\n\n- Bullet A\n1. Step one\n\n> Quoted note\n\n```go\nfunc main() {}\n```\n\n---",
+            gitProject: GitProjectInfo(repoPath: "/home/calvin/bitcoin-projects/revue", repoName: "revue", branch: "main", headSha: "abcdef1234", shortHead: "abcdef1234")
+        )
+        let whole = file.asFileContent
+        XCTAssertEqual(whole.path, "revue/README.md")
+        XCTAssertEqual(whole.sha, "main")
+        XCTAssertEqual(whole.lines.count, 3)
+
+        let matches = FileBrowserHelper.matchingLineNumbers(in: file.lines, query: "revue")
+        XCTAssertEqual(matches, [1, 3])
+
+        // 6. Markdown block parser
+        let blocks = FileBrowserHelper.markdownBlocks(from: file.rawText ?? "")
+        XCTAssertEqual(blocks.map(\.kind), [
+            .heading(level: 1, text: "Title"),
+            .paragraph(text: "Intro paragraph second line."),
+            .bulletItem(text: "Bullet A"),
+            .numberedItem(prefix: "1.", text: "Step one"),
+            .blockquote(text: "Quoted note"),
+            .codeFence(language: "go", code: "func main() {}"),
+            .thematicBreak,
+        ])
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -4614,5 +4749,6 @@ final class RevueCoreTests: XCTestCase {
         ("testAppForegroundSyncStateCoalescesBackgroundAndStageManagerSwitches", testAppForegroundSyncStateCoalescesBackgroundAndStageManagerSwitches),
         ("testQuestionSyncMergeAdoptsFresherAndRejectsStaleSnapshots", testQuestionSyncMergeAdoptsFresherAndRejectsStaleSnapshots),
         ("testReviewQueueOrderingEnqueuingReorderingSettlingAndAutoResurface", testReviewQueueOrderingEnqueuingReorderingSettlingAndAutoResurface),
+        ("testFileBrowserModelsBreadcrumbsFilteringSortingAndMarkdownBlocks", testFileBrowserModelsBreadcrumbsFilteringSortingAndMarkdownBlocks),
     ]
 }

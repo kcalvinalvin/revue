@@ -66,6 +66,7 @@ struct InboxView: View {
     @State private var showSettings: Bool = false
     @State private var openReviewError: String? = nil
     @State private var preferencesVersion: Int = 0
+    @State private var activeReviewReloadNonce: Int = 0
 
     // Settings sheet draft state
     @State private var draftServerURL: String = ""
@@ -1406,7 +1407,7 @@ struct InboxView: View {
                 }
             )
             .clipped()
-            .id("\(serverURL):\(target.id)")
+            .id("\(serverURL):\(target.id):\(activeReviewReloadNonce)")
         } else {
             ReviewOverviewPane(
                 serverURL: serverURL,
@@ -1580,17 +1581,15 @@ struct InboxView: View {
 
     private func openRequestedReview(id reviewID: String) async {
         defer { requestedReviewID = nil }
-        if let existing = reviews.first(where: { $0.id == reviewID }) {
-            if ReviewQueueHelper.isSettled(existing, state: queueState) {
-                reopenReview(existing, enqueueAtTop: true)
-            }
-            selectReview(existing, collapseAfterSelect: false)
-            return
-        }
         let ok = await refreshInbox(silent: true)
         if let match = reviews.first(where: { $0.id == reviewID }) {
             if ReviewQueueHelper.isSettled(match, state: queueState) {
                 reopenReview(match, enqueueAtTop: true)
+            } else if !ReviewQueueHelper.isInQueue(match, state: queueState) {
+                enqueueReview(match, atTop: true)
+            }
+            if activeTarget?.id == match.id {
+                activeReviewReloadNonce += 1
             }
             selectReview(match, collapseAfterSelect: false)
         } else if ok {

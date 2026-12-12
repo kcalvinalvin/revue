@@ -149,6 +149,27 @@ func ExtractRange(ctx context.Context, repoDir, repoName, baseRef, headRef strin
 	}, nil
 }
 
+// ExtractSingleCommit builds a 1-commit ReviewFixture for a single revision (used as a fallback
+// when exploring a single-commit root repository with no parent commit).
+func ExtractSingleCommit(ctx context.Context, repoDir, repoName, ref string) (*ReviewFixture, error) {
+	headOut, err := runGit(ctx, repoDir, "rev-parse", "--verify", ref+"^{commit}")
+	if err != nil {
+		return nil, fmt.Errorf("resolve head %q: %w", ref, err)
+	}
+	headSHA := strings.TrimSpace(string(headOut))
+	c, err := extractCommit(ctx, repoDir, headSHA)
+	if err != nil {
+		return nil, fmt.Errorf("extract commit %s: %w", headSHA, err)
+	}
+	return &ReviewFixture{
+		SchemaVersion: 1,
+		RepoName:      repoName,
+		BaseSHA:       headSHA,
+		HeadSHA:       headSHA,
+		Commits:       []Commit{c},
+	}, nil
+}
+
 func extractCommit(ctx context.Context, repoDir, sha string) (Commit, error) {
 	metaOut, err := runGit(ctx, repoDir, "show", "-s", "--format=%H%x00%h%x00%an%x00%aI%x00%s%x00%b", sha)
 	if err != nil {

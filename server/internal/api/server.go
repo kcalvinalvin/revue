@@ -128,6 +128,12 @@ func NewServer(cfg Config) *Server {
 	// Standalone feature/task Work Queue sessions (new branches/worktrees, T3-Code style)
 	s.mux.HandleFunc("GET /v1/repos", s.handleListRepos)
 	s.mux.HandleFunc("GET /v1/repos/refs", s.handleListRepoRefs)
+
+	// Workspace filesystem & directory browser endpoints (scoped strictly to ScanRoots)
+	s.mux.HandleFunc("GET /v1/fs/list", s.handleListFS)
+	s.mux.HandleFunc("GET /v1/fs/file", s.handleReadFSFile)
+	s.mux.HandleFunc("GET /v1/fs/raw", s.handleReadFSRawFile)
+	s.mux.HandleFunc("GET /v1/fs/search", s.handleSearchFS)
 	s.mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
 	s.mux.HandleFunc("POST /v1/sessions", s.handleCreateSession)
 	s.mux.HandleFunc("POST /v1/sessions/queue/pause", s.handleSetSessionQueuePaused)
@@ -998,6 +1004,110 @@ func (s *Server) handleListRepoRefs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleListFS(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	rawPath := r.URL.Query().Get("path")
+	showHiddenRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("showHidden")))
+	showHidden := showHiddenRaw == "1" || showHiddenRaw == "true" || showHiddenRaw == "yes"
+
+	listing, err := s.cfg.Reviews.ListDirectory(r.Context(), rawPath, showHidden)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, listing)
+}
+
+func (s *Server) handleReadFSFile(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if rawPath == "" {
+		http.Error(w, "path query parameter is required", http.StatusBadRequest)
+		return
+	}
+	var startLine, endLine int
+	if rawStart := strings.TrimSpace(r.URL.Query().Get("start")); rawStart != "" {
+		n, err := strconv.Atoi(rawStart)
+		if err != nil || n < 1 {
+			http.Error(w, "invalid start query param: must be >= 1", http.StatusBadRequest)
+			return
+		}
+		startLine = n
+	}
+	if rawEnd := strings.TrimSpace(r.URL.Query().Get("end")); rawEnd != "" {
+		n, err := strconv.Atoi(rawEnd)
+		if err != nil || n < 1 {
+			http.Error(w, "invalid end query param: must be >= 1", http.StatusBadRequest)
+			return
+		}
+		endLine = n
+	}
+	if startLine > 0 && endLine > 0 && endLine < startLine {
+		http.Error(w, "invalid range: end must be >= start", http.StatusBadRequest)
+		return
+	}
+	fc, err := s.cfg.Reviews.ReadFSFile(r.Context(), rawPath, startLine, endLine)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, fc)
+}
+
+func (s *Server) handleReadFSRawFile(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if rawPath == "" {
+		http.Error(w, "path query parameter is required", http.StatusBadRequest)
+		return
+	}
+	data, mimeType, _, err := s.cfg.Reviews.ReadFSRawFile(r.Context(), rawPath)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleSearchFS(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	rawRoot := r.URL.Query().Get("root")
+	query := r.URL.Query().Get("q")
+	showHiddenRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("showHidden")))
+	showHidden := showHiddenRaw == "1" || showHiddenRaw == "true" || showHiddenRaw == "yes"
+	limit := 0
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 {
+			http.Error(w, "invalid limit query param: must be >= 1", http.StatusBadRequest)
+			return
+		}
+		limit = n
+	}
+	res, err := s.cfg.Reviews.SearchFS(r.Context(), rawRoot, query, showHidden, limit)
+	if err != nil {
+		writeReviewError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.AgentEdits == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"queuePaused": false, "sessions": []any{}})
@@ -1241,6 +1351,7 @@ func writeReviewError(w http.ResponseWriter, err error) {
 	case errors.Is(err, review.ErrReviewNotFound),
 		errors.Is(err, review.ErrCommentNotFound),
 		errors.Is(err, review.ErrRemoteNotFound),
+		errors.Is(err, review.ErrFSNotFound),
 		errors.Is(err, agentedit.ErrJobNotFound),
 		errors.Is(err, agentedit.ErrQuestionNotFound),
 		errors.Is(err, agentedit.ErrSessionNotFound),
@@ -1248,8 +1359,11 @@ func writeReviewError(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, review.ErrSensitiveRefused),
 		errors.Is(err, review.ErrRepoNotAllowed),
+		errors.Is(err, review.ErrFSPathNotAllowed),
 		errors.Is(err, outbound.ErrPushHostDenied):
 		http.Error(w, err.Error(), http.StatusForbidden)
+	case errors.Is(err, review.ErrFSFileTooLarge):
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 	case errors.Is(err, review.ErrGHUnavailable):
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 	case errors.Is(err, review.ErrHeadMoved),

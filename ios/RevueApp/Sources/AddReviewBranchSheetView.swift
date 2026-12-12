@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 struct AddReviewBranchSheetView: View {
     let api: RevueAPIClient
+    var initialRepoPath: String? = nil
     let onRegistered: @MainActor (RegisteredReviewEntry, Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -270,13 +271,33 @@ struct AddReviewBranchSheetView: View {
     private func loadRepos() async {
         isLoadingRepos = true
         defer { isLoadingRepos = false }
+        let preferredPath = initialRepoPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         do {
-            let fetched = try await api.listRepos()
+            var fetched = try await api.listRepos()
+            if !preferredPath.isEmpty {
+                if let match = fetched.first(where: { $0.path == preferredPath }) {
+                    repos = fetched
+                    selectRepo(match)
+                    return
+                }
+                // Repo may live deeper than ListRepos's depth-2 scan; resolve directly via /v1/repos/refs.
+                if let direct = try? await api.listRepoRefs(repoPath: preferredPath) {
+                    fetched.insert(direct.repo, at: 0)
+                    repos = fetched
+                    selectRepo(direct.repo)
+                    return
+                }
+            }
             repos = fetched
             if selectedRepo == nil, let first = fetched.first {
                 selectRepo(first)
             }
         } catch {
+            if !preferredPath.isEmpty, let direct = try? await api.listRepoRefs(repoPath: preferredPath) {
+                repos = [direct.repo]
+                selectRepo(direct.repo)
+                return
+            }
             errorMessage = error.localizedDescription
         }
     }

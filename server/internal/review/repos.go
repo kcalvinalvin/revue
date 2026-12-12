@@ -35,6 +35,96 @@ func stableRepoID(repoPath string) string {
 	return "repo_" + hex.EncodeToString(h[:8])
 }
 
+// isGitRepoDir reports whether dir is the root of a real git repository or git worktree.
+// Unlike a bare os.Stat(dir/.git), it rejects empty/stub .git directories (e.g. workspace container dirs)
+// by checking for .git/HEAD on directories and a "gitdir:" pointer on .git files.
+func isGitRepoDir(dir string) bool {
+	dotGit := filepath.Join(dir, ".git")
+	fi, err := os.Stat(dotGit)
+	if err != nil {
+		return false
+	}
+	if fi.IsDir() {
+		_, err := os.Stat(filepath.Join(dotGit, "HEAD"))
+		return err == nil
+	}
+	return readGitDirPointer(dotGit) != ""
+}
+
+// isGitWorktreeDir reports whether dir uses a .git file ("gitdir: ...") rather than a .git directory.
+func isGitWorktreeDir(dir string) bool {
+	dotGit := filepath.Join(dir, ".git")
+	fi, err := os.Stat(dotGit)
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	return readGitDirPointer(dotGit) != ""
+}
+
+func readGitDirPointer(dotGitFile string) string {
+	f, err := os.Open(dotGitFile)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	buf := make([]byte, 512)
+	n, _ := f.Read(buf)
+	line := strings.TrimSpace(string(buf[:n]))
+	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	if !strings.HasPrefix(line, "gitdir:") {
+		return ""
+	}
+	target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if target == "" {
+		return ""
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Clean(filepath.Join(filepath.Dir(dotGitFile), target))
+	}
+	return filepath.Clean(target)
+}
+
+// readGitBranchFast reads the checked-out branch name (or short detached HEAD) directly from
+// .git/HEAD (or the worktree's gitdir/HEAD) without spawning a git subprocess.
+func readGitBranchFast(repoDir string) string {
+	dotGit := filepath.Join(repoDir, ".git")
+	fi, err := os.Stat(dotGit)
+	if err != nil {
+		return ""
+	}
+	var headPath string
+	if fi.IsDir() {
+		headPath = filepath.Join(dotGit, "HEAD")
+	} else {
+		gitDir := readGitDirPointer(dotGit)
+		if gitDir == "" {
+			return ""
+		}
+		headPath = filepath.Join(gitDir, "HEAD")
+	}
+	raw, err := os.ReadFile(headPath)
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(line, "ref:") {
+		ref := strings.TrimSpace(strings.TrimPrefix(line, "ref:"))
+		if strings.HasPrefix(ref, "refs/heads/") {
+			return strings.TrimPrefix(ref, "refs/heads/")
+		}
+		return ref
+	}
+	if len(line) >= 7 {
+		if len(line) > 10 {
+			return "HEAD (" + line[:10] + ")"
+		}
+		return "HEAD (" + line + ")"
+	}
+	return ""
+}
+
 func isWithinDir(parent, child string) bool {
 	if parent == "" || child == "" {
 		return false
@@ -188,14 +278,14 @@ func (m *Manager) ListRepos(ctx context.Context) ([]RepoInfo, error) {
 			if m.isSensitiveResolved(p1) || m.isInsideStateDir(p1) {
 				continue
 			}
-			if _, err := os.Stat(filepath.Join(p1, ".git")); err == nil {
+			if isGitRepoDir(p1) {
 				if !seen[p1] {
 					seen[p1] = true
 					candidates = append(candidates, p1)
 				}
 				continue
 			}
-			// Scan one level deeper (e.g. utreexod/utreexod, bitcoin-core/bitcoin, rustreexo/rustreexo).
+			// Scan one level deeper (e.g. utreexod/utreexod, bitcoin-core/bitcoin, rustreexo/rustreexo, btcd3/*).
 			subDents, err := os.ReadDir(p1)
 			if err != nil {
 				continue
@@ -208,7 +298,7 @@ func (m *Manager) ListRepos(ctx context.Context) ([]RepoInfo, error) {
 				if m.isSensitiveResolved(p2) || m.isInsideStateDir(p2) {
 					continue
 				}
-				if _, err := os.Stat(filepath.Join(p2, ".git")); err == nil {
+				if isGitRepoDir(p2) {
 					if !seen[p2] {
 						seen[p2] = true
 						candidates = append(candidates, p2)
@@ -263,7 +353,7 @@ func (m *Manager) ResolveRepo(ctx context.Context, repoPath string) (RepoInfo, e
 	if !m.isAllowedRepoPath(clean, registered) {
 		return RepoInfo{}, ErrRepoNotAllowed
 	}
-	if _, err := os.Stat(filepath.Join(clean, ".git")); err != nil {
+	if !isGitRepoDir(clean) {
 		return RepoInfo{}, fmt.Errorf("not a git repository: %s", clean)
 	}
 	isReg := false

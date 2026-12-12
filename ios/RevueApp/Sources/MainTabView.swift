@@ -1,13 +1,15 @@
 import RevueCore
 import SwiftUI
 
-/// Root tab shell giving Revue two cohesive T3-Code-style split-pane workspaces:
+/// Root tab shell giving Revue three cohesive T3-Code-style split-pane workspaces:
 /// 1. Reviews — split-pane Review Queue sidebar + live code review reader
-/// 2. Queue — split-pane Work Queue for starting/queuing new feature sessions
+/// 2. Files — split-pane server directory & file browser with native code/Markdown/image viewing and one-tap Git project review
+/// 3. Queue — split-pane Work Queue for starting/queuing new feature sessions
 @MainActor
 struct MainTabView: View {
     private enum RootTab: Hashable {
         case reviews
+        case files
         case queue
     }
 
@@ -31,6 +33,19 @@ struct MainTabView: View {
                 Label("Reviews", systemImage: "doc.text.magnifyingglass")
             }
             .tag(RootTab.reviews)
+
+            FilesTabView(
+                serverURL: $serverURL,
+                isTabActive: selectedTab == .files,
+                onOpenReviewById: { reviewID in
+                    requestedReviewID = reviewID
+                    selectedTab = .reviews
+                }
+            )
+            .tabItem {
+                Label("Files", systemImage: "folder.fill")
+            }
+            .tag(RootTab.files)
 
             WorkQueueTabView(
                 serverURL: $serverURL,

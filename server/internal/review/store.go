@@ -212,8 +212,17 @@ func (m *Manager) RegisterNamed(ctx context.Context, repoPath, repoName, branch,
 		return RegisteredReview{}, err
 	}
 	absRepo = filepath.Clean(absRepo)
-	if m.isSensitive(absRepo) {
+	if m.isSensitiveResolved(absRepo) {
 		return RegisteredReview{}, ErrSensitiveRefused
+	}
+	if !isGitRepoDir(absRepo) {
+		if top, err := gitOut(ctx, absRepo, "rev-parse", "--show-toplevel"); err == nil && top != "" {
+			topClean := filepath.Clean(top)
+			if m.isSensitiveResolved(topClean) {
+				return RegisteredReview{}, ErrSensitiveRefused
+			}
+			absRepo = topClean
+		}
 	}
 	if branch == "" {
 		b, err := gitOut(ctx, absRepo, "rev-parse", "--abbrev-ref", "HEAD")
@@ -361,7 +370,7 @@ func (m *Manager) ListReviews(ctx context.Context) ([]ReviewSummary, error) {
 			if m.isSensitive(repoPath) {
 				continue
 			}
-			if _, err := os.Stat(filepath.Join(repoPath, ".git")); err != nil {
+			if !isGitRepoDir(repoPath) {
 				continue
 			}
 			branch, err := gitOut(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
@@ -462,7 +471,7 @@ func (m *Manager) resolveReviewWithFlag(ctx context.Context, id string) (Registe
 				continue
 			}
 			repoPath := filepath.Clean(filepath.Join(root, de.Name()))
-			if _, err := os.Stat(filepath.Join(repoPath, ".git")); err != nil {
+			if !isGitRepoDir(repoPath) {
 				continue
 			}
 			branch, err := gitOut(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
@@ -500,12 +509,20 @@ func (m *Manager) LoadReview(ctx context.Context, id string) (*ReviewDetail, err
 	if len(fix.Commits) == 0 {
 		fallbackBase, err := gitOut(ctx, reg.RepoPath, "rev-parse", "--verify", reg.Branch+"~5^{commit}")
 		if err != nil {
-			fallbackBase, _ = gitOut(ctx, reg.RepoPath, "rev-list", "--max-parents=0", reg.Branch)
-			fallbackBase = strings.Fields(fallbackBase)[0]
+			rootsRaw, _ := gitOut(ctx, reg.RepoPath, "rev-list", "--max-parents=0", reg.Branch)
+			if fields := strings.Fields(rootsRaw); len(fields) > 0 {
+				fallbackBase = fields[0]
+			}
 		}
 		if fallbackBase != "" && fallbackBase != fix.HeadSHA {
 			if alt, err := diff.ExtractRange(ctx, reg.RepoPath, reg.RepoName, fallbackBase, reg.Branch); err == nil {
 				fix = alt
+			}
+		}
+		// Single-commit repository (HEAD is the root commit): show that root commit directly.
+		if len(fix.Commits) == 0 && fix.HeadSHA != "" {
+			if single, err := diff.ExtractSingleCommit(ctx, reg.RepoPath, reg.RepoName, fix.HeadSHA); err == nil {
+				fix = single
 			}
 		}
 	}
@@ -1066,6 +1083,9 @@ func detectBaseRef(ctx context.Context, repoPath, branch string) string {
 	}
 	if prev, err := gitOut(ctx, repoPath, "rev-parse", "--verify", branch+"~1^{commit}"); err == nil && prev != "" {
 		return prev
+	}
+	if head, err := gitOut(ctx, repoPath, "rev-parse", "--verify", branch+"^{commit}"); err == nil && head != "" {
+		return head
 	}
 	return ""
 }

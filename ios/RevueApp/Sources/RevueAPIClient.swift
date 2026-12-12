@@ -690,6 +690,73 @@ final class RevueAPIClient: Sendable {
         return try await decode(RepoRefsResponse.self, from: req)
     }
 
+    // MARK: - Workspace Filesystem & Directory Browser
+
+    func listDirectory(path: String? = nil, showHidden: Bool = false) async throws -> DirectoryListing {
+        var query: [URLQueryItem] = []
+        if let path, !path.isEmpty {
+            query.append(URLQueryItem(name: "path", value: path))
+        }
+        if showHidden {
+            query.append(URLQueryItem(name: "showHidden", value: "true"))
+        }
+        let url = try makeURL("/v1/fs/list", query: query)
+        let req = URLRequest(url: url, timeoutInterval: 20)
+        return try await decode(DirectoryListing.self, from: req)
+    }
+
+    func readFSFile(
+        path: String,
+        startLine: Int? = nil,
+        endLine: Int? = nil
+    ) async throws -> FSFileContent {
+        var query = [URLQueryItem(name: "path", value: path)]
+        if let startLine, startLine >= 1 {
+            query.append(URLQueryItem(name: "start", value: String(startLine)))
+        }
+        if let endLine, endLine >= 1 {
+            query.append(URLQueryItem(name: "end", value: String(endLine)))
+        }
+        let url = try makeURL("/v1/fs/file", query: query)
+        let req = URLRequest(url: url, timeoutInterval: 25)
+        return try await decode(FSFileContent.self, from: req)
+    }
+
+    func readFSRawFile(path: String) async throws -> Data {
+        let url = try makeURL("/v1/fs/raw", query: [URLQueryItem(name: "path", value: path)])
+        let req = URLRequest(url: url, timeoutInterval: 30)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw RevueAPIError(message: "Invalid HTTP response")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let body = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw RevueAPIError(message: "HTTP \(http.statusCode): \(body)")
+        }
+        return data
+    }
+
+    func searchFS(
+        rootPath: String? = nil,
+        query: String,
+        showHidden: Bool = false,
+        limit: Int = 80
+    ) async throws -> FSSearchResponse {
+        var items = [URLQueryItem(name: "q", value: query)]
+        if let rootPath, !rootPath.isEmpty {
+            items.append(URLQueryItem(name: "root", value: rootPath))
+        }
+        if showHidden {
+            items.append(URLQueryItem(name: "showHidden", value: "true"))
+        }
+        if limit > 0 {
+            items.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        let url = try makeURL("/v1/fs/search", query: items)
+        let req = URLRequest(url: url, timeoutInterval: 15)
+        return try await decode(FSSearchResponse.self, from: req)
+    }
+
     func listWorkSessions() async throws -> WorkSessionsResponse {
         let req = URLRequest(url: try makeURL("/v1/sessions"), timeoutInterval: 15)
         return try await decode(WorkSessionsResponse.self, from: req)
