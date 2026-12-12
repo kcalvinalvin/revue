@@ -680,6 +680,7 @@ public struct FileContent: Codable, Equatable, Sendable {
     public let totalLines: Int?
     public let startLine: Int?
     public let endLine: Int?
+    public let sections: [Int: String]?
 
     public init(
         path: String,
@@ -688,7 +689,8 @@ public struct FileContent: Codable, Equatable, Sendable {
         lines: [DiffLine],
         totalLines: Int? = nil,
         startLine: Int? = nil,
-        endLine: Int? = nil
+        endLine: Int? = nil,
+        sections: [Int: String]? = nil
     ) {
         self.path = path
         self.sha = sha
@@ -697,6 +699,7 @@ public struct FileContent: Codable, Equatable, Sendable {
         self.totalLines = totalLines
         self.startLine = startLine
         self.endLine = endLine
+        self.sections = sections
     }
 
     public init(from decoder: Decoder) throws {
@@ -708,6 +711,7 @@ public struct FileContent: Codable, Equatable, Sendable {
         self.totalLines = try c.decodeIfPresent(Int.self, forKey: .totalLines)
         self.startLine = try c.decodeIfPresent(Int.self, forKey: .startLine)
         self.endLine = try c.decodeIfPresent(Int.self, forKey: .endLine)
+        self.sections = try c.decodeIfPresent([Int: String].self, forKey: .sections)
     }
 }
 

@@ -1451,8 +1451,18 @@ final class RevueCoreTests: XCTestCase {
         // - Inter-hunk gap: new 53..81 (29 hidden lines; old 51..79)
         // - Hunk 1: old 80..85 (6 lines) -> new 82..87 (6 lines)
         // - Trailing gap: new 88..100 (13 hidden lines; old 86..98)
+        let sections = [
+            1: "",
+            16: "func readBlock()",
+            41: "func fetchUndoBlock()",
+            68: "func writeBlock()",
+            79: "func storeUndoBlock()",
+        ]
         let fullLines: [DiffLine] = (1...100).map { n in
-            DiffLine(
+            if let section = sections[n + 1] {
+                return DiffLine(kind: "context", oldNo: n, newNo: n, text: section, spans: nil)
+            }
+            return DiffLine(
                 kind: "context",
                 oldNo: n,
                 newNo: n,
@@ -1474,7 +1484,8 @@ final class RevueCoreTests: XCTestCase {
                 lines: slice,
                 totalLines: 100,
                 startLine: slice.isEmpty ? nil : lo,
-                endLine: slice.isEmpty ? nil : hi
+                endLine: slice.isEmpty ? nil : hi,
+                sections: sections.filter { range.contains($0.key) }
             )
         }
 
@@ -1608,6 +1619,8 @@ final class RevueCoreTests: XCTestCase {
         )
         XCTAssertEqual(afterLead1.file.hunks[0].oldStart, 25)
         XCTAssertEqual(afterLead1.file.hunks[0].newStart, 25)
+        XCTAssertEqual(afterLead1.file.hunks[0].section, "func readBlock()")
+        XCTAssertEqual(afterLead1.file.hunks[1].section, "func storeUndoBlock()")
         XCTAssertEqual(afterLead1.file.hunks[0].newCount, 28)
         XCTAssertEqual(afterLead1.file.hunks[0].lines.first?.newNo, 25)
         XCTAssertEqual(afterLead1.file.hunks[0].lines.first?.oldNo, 25)
@@ -1629,6 +1642,7 @@ final class RevueCoreTests: XCTestCase {
         )
         XCTAssertEqual(afterLead2.file.hunks[0].oldStart, 1)
         XCTAssertEqual(afterLead2.file.hunks[0].newStart, 1)
+        XCTAssertNil(afterLead2.file.hunks[0].section)
         XCTAssertNil(afterLead2.hunkLeadingControls[0], "No control remains once leading context reaches line 1")
 
         // 3. Expand Gap 1 (inter-hunk, 29 hidden lines): tap 1 reveals 10 down (53..62) and 10 up (72..81), leaving 9
@@ -1653,6 +1667,7 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(afterMid1.file.hunks[1].lines.first?.oldNo, 70)
         XCTAssertEqual(afterMid1.file.hunks[1].oldStart, 70)
         XCTAssertEqual(afterMid1.file.hunks[1].newStart, 72)
+        XCTAssertEqual(afterMid1.file.hunks[1].section, "func writeBlock()")
         let midCtrl = try XCTUnwrap(afterMid1.hunkLeadingControls[1])
         XCTAssertEqual(midCtrl.target, ContextGapTarget(fileIndex: 0, gapIndex: 1))
         XCTAssertEqual(midCtrl.hiddenLines, 9)
@@ -1868,6 +1883,7 @@ final class RevueCoreTests: XCTestCase {
             contextExpansionEnabled: true
         )
         let mapMid = DisplayMap.build(expanded: expandedMid, metrics: metrics)
+        XCTAssertEqual(expandedMid.commit.files[0].hunks[1].section, "func second()")
         let oldGap1Idx = try XCTUnwrap(map0.hunkHeaderRowIndex(for: gap1Target))
         let newGap1Idx = try XCTUnwrap(mapMid.hunkHeaderRowIndex(for: gap1Target))
         let oldGap1Top = map0.rowTopY(oldGap1Idx)

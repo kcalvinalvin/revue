@@ -112,6 +112,7 @@ public struct FileContextExpansionState: Equatable, Sendable {
 public struct CachedFileLines: Equatable, Sendable {
     /// 1-based line number -> syntax-highlighted DiffLine.
     public var linesByNumber: [Int: DiffLine]
+    fileprivate var sectionsByNumber: [Int: String] = [:]
     /// Authoritative total line count of the file at this revision, if known.
     public var totalLines: Int?
 
@@ -121,10 +122,13 @@ public struct CachedFileLines: Equatable, Sendable {
     }
 
     public mutating func ingest(_ content: FileContent) {
+        var section: String?
         for (idx, line) in content.lines.enumerated() {
             let lineNo = line.newNo ?? line.oldNo ?? ((content.startLine ?? 1) + idx)
             guard lineNo >= 1 else { continue }
             linesByNumber[lineNo] = line
+            section = content.sections?[lineNo] ?? section
+            sectionsByNumber[lineNo] = section
         }
         if let total = content.totalLines, total >= 0 {
             totalLines = total
@@ -518,6 +522,13 @@ public enum DiffContextExpander {
         let effMargin = max(0, autoBridgeMargin)
         let knownTotal = cachedLines?.totalLines ?? expansion.knownTotalLines
 
+        func section(for hunk: DiffHunk, startingAt line: Int) -> String? {
+            guard line != hunk.newStart else { return hunk.section }
+            guard line > 1 else { return nil }
+            guard let section = cachedLines?.sectionsByNumber[line] else { return hunk.section }
+            return section.isEmpty ? nil : section
+        }
+
         func makeContextLine(newNo: Int, delta: Int, allowOldNo: Bool) -> DiffLine? {
             guard let cached = cachedLines?.linesByNumber[newNo] else { return nil }
             let oldNo: Int? = allowOldNo ? ((newNo - delta >= 1) ? (newNo - delta) : nil) : nil
@@ -614,7 +625,7 @@ public enum DiffContextExpander {
         var activeOldCount = first.oldCount + (firstAllowOld ? leadCount : 0)
         var activeNewStart = first.newStart - leadCount
         var activeNewCount = first.newCount + leadCount
-        var activeSection = first.section
+        var activeSection = section(for: first, startingAt: activeNewStart)
         var activeLines = leadingLines + first.lines
         var activeLeadingControl = makeControl(gapIndex: 0, direction: .up, hiddenLines: remainingLead)
 
@@ -684,7 +695,7 @@ public enum DiffContextExpander {
                     activeOldCount = cur.oldCount + (allowOld ? upCount : 0)
                     activeNewStart = cur.newStart - upCount
                     activeNewCount = cur.newCount + upCount
-                    activeSection = cur.section
+                    activeSection = section(for: cur, startingAt: activeNewStart)
                     activeLines = upLines + cur.lines
                     activeLeadingControl = makeControl(gapIndex: g, direction: .both, hiddenLines: remaining)
                 } else {
