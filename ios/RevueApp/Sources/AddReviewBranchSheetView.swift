@@ -11,21 +11,53 @@ struct AddReviewBranchSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
 
-    @State private var repos: [RepoInfo] = []
+    @State private var repos: [RepoInfo]
     @State private var isLoadingRepos = false
     @State private var selectedRepo: RepoInfo?
     @State private var repoSearchText: String = ""
 
-    @State private var availableRefs: [String] = []
+    @State private var availableRefs: [String]
     @State private var isLoadingRefs = false
-    @State private var selectedBranch: String = ""
+    @State private var selectedBranch: String
     @State private var customBranch: String = ""
-    @State private var selectedBaseRef: String = ""
+    @State private var selectedBaseRef: String
     @State private var compareRef: String = ""
     @State private var openImmediately: Bool = true
 
     @State private var isSubmitting = false
     @State private var errorMessage: String?
+
+    init(
+        api: RevueAPIClient,
+        initialRepoPath: String? = nil,
+        onRegistered: @escaping @MainActor (RegisteredReviewEntry, Bool) -> Void
+    ) {
+        self.api = api
+        self.initialRepoPath = initialRepoPath
+        self.onRegistered = onRegistered
+
+        let cachedRepos = LocalSnapshotCache.shared.loadRepos(for: api.baseURLString) ?? []
+        _repos = State(initialValue: cachedRepos)
+
+        let preferredPath = initialRepoPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let initialSelected: RepoInfo?
+        if !preferredPath.isEmpty {
+            initialSelected = cachedRepos.first(where: { $0.path == preferredPath })
+        } else {
+            initialSelected = cachedRepos.first
+        }
+
+        _selectedRepo = State(initialValue: initialSelected)
+        _selectedBranch = State(initialValue: initialSelected?.currentBranch ?? "")
+        if let initialSelected,
+           let cachedRefs = LocalSnapshotCache.shared.loadRepoRefs(for: api.baseURLString, repoPath: initialSelected.path) {
+            _availableRefs = State(initialValue: Self.mergedRefs(currentBranch: initialSelected.currentBranch, fetchedRefs: cachedRefs.refs))
+            _selectedBaseRef = State(initialValue: cachedRefs.defaultBaseRef)
+        } else {
+            _availableRefs = State(initialValue: [])
+            _selectedBaseRef = State(initialValue: initialSelected?.defaultBaseRef ?? "")
+        }
+    }
 
     private var filteredRepos: [RepoInfo] {
         let q = repoSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -93,7 +125,13 @@ struct AddReviewBranchSheetView: View {
                 }
             }
             .task {
-                await loadRepos()
+                if let preselected = selectedRepo {
+                    async let refsRefresh: Void = loadRefs(for: preselected)
+                    async let reposRefresh: Void = loadRepos()
+                    _ = await (refsRefresh, reposRefresh)
+                } else {
+                    await loadRepos()
+                }
             }
         }
         .preferredColorScheme(.dark)
@@ -148,7 +186,14 @@ struct AddReviewBranchSheetView: View {
                 }
             }
         } header: {
-            Text("Repository")
+            HStack(spacing: 6) {
+                Text("Repository")
+                if isLoadingRepos && !repos.isEmpty {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(T3QueuePalette.textSecondary)
+                }
+            }
         }
         .listRowBackground(T3QueuePalette.elevatedSurface)
     }
@@ -263,9 +308,24 @@ struct AddReviewBranchSheetView: View {
         selectedRepo = repo
         selectedBranch = repo.currentBranch
         customBranch = ""
+        availableRefs = []
         selectedBaseRef = repo.defaultBaseRef
         errorMessage = nil
         Task { await loadRefs(for: repo) }
+    }
+
+    private static func mergedRefs(currentBranch: String, fetchedRefs: [String]) -> [String] {
+        var seen = Set<String>()
+        var refs: [String] = []
+        if !currentBranch.isEmpty && seen.insert(currentBranch).inserted {
+            refs.append(currentBranch)
+        }
+        for ref in fetchedRefs {
+            if !ref.isEmpty && seen.insert(ref).inserted {
+                refs.append(ref)
+            }
+        }
+        return refs
     }
 
     private func loadRepos() async {
@@ -274,56 +334,75 @@ struct AddReviewBranchSheetView: View {
         let preferredPath = initialRepoPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         do {
             var fetched = try await api.listRepos()
+            LocalSnapshotCache.shared.saveRepos(fetched, for: api.baseURLString)
             if !preferredPath.isEmpty {
                 if let match = fetched.first(where: { $0.path == preferredPath }) {
                     repos = fetched
-                    selectRepo(match)
+                    if selectedRepo == nil {
+                        selectRepo(match)
+                    } else if selectedRepo?.path == match.path {
+                        selectedRepo = match
+                    }
                     return
                 }
                 // Repo may live deeper than ListRepos's depth-2 scan; resolve directly via /v1/repos/refs.
                 if let direct = try? await api.listRepoRefs(repoPath: preferredPath) {
+                    LocalSnapshotCache.shared.saveRepoRefs(direct, for: api.baseURLString, repoPath: preferredPath)
                     fetched.insert(direct.repo, at: 0)
                     repos = fetched
-                    selectRepo(direct.repo)
+                    if selectedRepo == nil {
+                        selectRepo(direct.repo)
+                    }
                     return
                 }
             }
             repos = fetched
-            if selectedRepo == nil, let first = fetched.first {
+            if let current = selectedRepo,
+               let updated = fetched.first(where: { $0.path == current.path }) {
+                selectedRepo = updated
+            } else if selectedRepo == nil, let first = fetched.first {
                 selectRepo(first)
             }
         } catch {
             if !preferredPath.isEmpty, let direct = try? await api.listRepoRefs(repoPath: preferredPath) {
+                LocalSnapshotCache.shared.saveRepoRefs(direct, for: api.baseURLString, repoPath: preferredPath)
                 repos = [direct.repo]
-                selectRepo(direct.repo)
+                if selectedRepo == nil {
+                    selectRepo(direct.repo)
+                }
                 return
             }
-            errorMessage = error.localizedDescription
+            if repos.isEmpty {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
     private func loadRefs(for repo: RepoInfo) async {
         let requestedPath = repo.path
-        isLoadingRefs = true
+        if let cached = LocalSnapshotCache.shared.loadRepoRefs(for: api.baseURLString, repoPath: requestedPath) {
+            availableRefs = Self.mergedRefs(currentBranch: repo.currentBranch, fetchedRefs: cached.refs)
+            if selectedBranch.isEmpty {
+                selectedBranch = repo.currentBranch
+            }
+            if selectedBaseRef.isEmpty {
+                selectedBaseRef = cached.defaultBaseRef
+            }
+        }
+        let showSpinner = availableRefs.isEmpty
+        if showSpinner {
+            isLoadingRefs = true
+        }
         defer {
-            if selectedRepo?.path == requestedPath {
+            if showSpinner && selectedRepo?.path == requestedPath {
                 isLoadingRefs = false
             }
         }
         do {
             let res = try await api.listRepoRefs(repoPath: requestedPath)
             guard selectedRepo?.path == requestedPath else { return }
-            var seen = Set<String>()
-            var refs: [String] = []
-            if !repo.currentBranch.isEmpty && seen.insert(repo.currentBranch).inserted {
-                refs.append(repo.currentBranch)
-            }
-            for ref in res.refs {
-                if !ref.isEmpty && seen.insert(ref).inserted {
-                    refs.append(ref)
-                }
-            }
-            availableRefs = refs
+            LocalSnapshotCache.shared.saveRepoRefs(res, for: api.baseURLString, repoPath: requestedPath)
+            availableRefs = Self.mergedRefs(currentBranch: repo.currentBranch, fetchedRefs: res.refs)
             if selectedBranch.isEmpty {
                 selectedBranch = repo.currentBranch
             }
@@ -332,7 +411,9 @@ struct AddReviewBranchSheetView: View {
             }
         } catch {
             guard selectedRepo?.path == requestedPath else { return }
-            availableRefs = Array(Set([repo.currentBranch, repo.defaultBaseRef].filter { !$0.isEmpty })).sorted()
+            if availableRefs.isEmpty {
+                availableRefs = Array(Set([repo.currentBranch, repo.defaultBaseRef].filter { !$0.isEmpty })).sorted()
+            }
         }
     }
 

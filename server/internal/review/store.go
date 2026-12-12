@@ -148,6 +148,8 @@ type Manager struct {
 
 	mu                sync.Mutex
 	pushMu            map[string]*sync.Mutex
+	commitKeyMu       sync.RWMutex
+	commitKeyCache    map[string]string
 	ghRunner          func(ctx context.Context, repoDir string, args ...string) ([]byte, error)
 	gitNetworkRunner  func(ctx context.Context, repoDir string, args ...string) (string, error)
 	ghUserCache       string
@@ -373,16 +375,16 @@ func (m *Manager) ListReviews(ctx context.Context) ([]ReviewSummary, error) {
 			if !isGitRepoDir(repoPath) {
 				continue
 			}
-			branch, err := gitOut(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
-			if err != nil || branch == "" {
-				continue
+			branch := readGitHeadBranch(repoPath)
+			if branch == "" {
+				var err error
+				branch, err = gitOut(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
+				if err != nil || branch == "" {
+					continue
+				}
 			}
 			id := StableReviewID(repoPath, branch)
 			if seen[id] {
-				continue
-			}
-			baseRef := detectBaseRef(ctx, repoPath, branch)
-			if baseRef == "" {
 				continue
 			}
 			seen[id] = true
@@ -395,7 +397,7 @@ func (m *Manager) ListReviews(ctx context.Context) ([]ReviewSummary, error) {
 					RepoName:  de.Name(),
 					RepoPath:  repoPath,
 					Branch:    branch,
-					BaseRef:   baseRef,
+					BaseRef:   "",
 					UpdatedAt: "",
 				},
 				isReg: false,
@@ -407,11 +409,13 @@ func (m *Manager) ListReviews(ctx context.Context) ([]ReviewSummary, error) {
 	pushRecords, _ := m.loadPushRecordsLocked()
 	m.mu.Unlock()
 
-	var out []ReviewSummary
-	for _, e := range entries {
+	results := make([]*ReviewSummary, len(entries))
+	workers := repoWorkerCount(len(entries))
+	summarizeOne := func(i int) {
+		e := entries[i]
 		sum, err := m.summarize(ctx, e.reg, e.isReg)
 		if err != nil {
-			continue
+			return
 		}
 		if pr, ok := pushRecords[sum.ID]; ok {
 			sum.LastPushedAt = pr.PushedAt
@@ -425,7 +429,43 @@ func (m *Manager) ListReviews(ctx context.Context) ([]ReviewSummary, error) {
 				sum.PRState = pr.PullRequest.State
 			}
 		}
-		out = append(out, sum)
+		results[i] = &sum
+	}
+
+	if workers == 1 {
+		for i := range entries {
+			summarizeOne(i)
+		}
+	} else {
+		jobs := make(chan int, len(entries))
+		for i := range entries {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					summarizeOne(i)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]ReviewSummary, 0, len(entries))
+	for _, sum := range results {
+		if sum != nil {
+			out = append(out, *sum)
+		}
 	}
 
 	// Registered reviews first, then most pending commits, then alphabetically.
@@ -474,9 +514,13 @@ func (m *Manager) resolveReviewWithFlag(ctx context.Context, id string) (Registe
 			if !isGitRepoDir(repoPath) {
 				continue
 			}
-			branch, err := gitOut(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
-			if err != nil || branch == "" {
-				continue
+			branch := readGitHeadBranch(repoPath)
+			if branch == "" {
+				var err error
+				branch, err = gitOut(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
+				if err != nil || branch == "" {
+					continue
+				}
 			}
 			if StableReviewID(repoPath, branch) == id {
 				if m.isSensitive(repoPath) {
@@ -533,7 +577,7 @@ func (m *Manager) LoadReview(ctx context.Context, id string) (*ReviewDetail, err
 	commits := make([]CommitWithState, 0, len(fix.Commits))
 	allApproved := len(fix.Commits) > 0
 	for _, c := range fix.Commits {
-		key, err := ComputeCommitKey(ctx, reg.RepoPath, c.SHA)
+		key, err := m.commitKey(ctx, reg.RepoPath, c.SHA)
 		if err != nil {
 			key = c.SHA
 		}
@@ -814,45 +858,102 @@ func ComputeCommitKey(ctx context.Context, repoDir, sha string) (string, error) 
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// commitKey returns the content-addressed commit key for (repoDir, sha), memoizing the
+// immutable result in memory so repeated list/open operations avoid re-running git diff-tree.
+func (m *Manager) commitKey(ctx context.Context, repoDir, sha string) (string, error) {
+	cacheKey := filepath.Clean(repoDir) + "\x00" + sha
+	m.commitKeyMu.RLock()
+	if cached, ok := m.commitKeyCache[cacheKey]; ok {
+		m.commitKeyMu.RUnlock()
+		return cached, nil
+	}
+	m.commitKeyMu.RUnlock()
+
+	key, err := ComputeCommitKey(ctx, repoDir, sha)
+	if err != nil {
+		return "", err
+	}
+
+	m.commitKeyMu.Lock()
+	if m.commitKeyCache == nil || len(m.commitKeyCache) >= 8192 {
+		m.commitKeyCache = make(map[string]string, 256)
+	}
+	m.commitKeyCache[cacheKey] = key
+	m.commitKeyMu.Unlock()
+	return key, nil
+}
+
 func (m *Manager) summarize(ctx context.Context, reg RegisteredReview, isReg bool) (ReviewSummary, error) {
-	headSHA, err := gitOut(ctx, reg.RepoPath, "rev-parse", "--verify", reg.Branch+"^{commit}")
+	headInfo, err := gitOut(ctx, reg.RepoPath, "-c", "log.showSignature=false", "show", "-s", "--no-notes", "--format=%H%n%cI", reg.Branch+"^{commit}", "--")
 	if err != nil {
 		return ReviewSummary{}, err
+	}
+	lines := strings.SplitN(headInfo, "\n", 2)
+	headSHA := strings.TrimSpace(lines[0])
+	if headSHA == "" {
+		return ReviewSummary{}, fmt.Errorf("empty head sha for %s", reg.Branch)
+	}
+	commitTS := ""
+	if len(lines) > 1 {
+		commitTS = strings.TrimSpace(lines[1])
 	}
 	shortHead := headSHA
 	if len(shortHead) > 10 {
 		shortHead = shortHead[:10]
 	}
-	revList, err := gitOut(ctx, reg.RepoPath, "rev-list", "--reverse", reg.BaseRef+".."+reg.Branch)
-	if err != nil {
-		revList = ""
-	}
-	shas := strings.Fields(revList)
 
-	records, _ := m.loadDecisions(reg.RepoPath)
-	eff := computeEffectiveDecisions(records)
+	baseRef := reg.BaseRef
+	if baseRef == "" {
+		baseRef = detectBaseRefWithHead(ctx, reg.RepoPath, reg.Branch, headSHA)
+		if baseRef == "" {
+			return ReviewSummary{}, fmt.Errorf("unable to detect base ref for %s", reg.Branch)
+		}
+	}
+
+	var shas []string
+	if baseRef != headSHA {
+		revList, err := gitOut(ctx, reg.RepoPath, "rev-list", "--reverse", baseRef+".."+reg.Branch)
+		if err == nil && revList != "" {
+			shas = strings.Fields(revList)
+		}
+	}
 
 	approved, rejected, pending := 0, 0, 0
-	for _, sha := range shas {
-		key, err := ComputeCommitKey(ctx, reg.RepoPath, sha)
-		if err != nil {
-			key = sha
-		}
-		switch eff.stateFor(key, sha) {
-		case "yes":
-			approved++
-		case "no":
-			rejected++
-		default:
-			pending++
+	if len(shas) > 0 {
+		records, _ := m.loadDecisions(reg.RepoPath)
+		eff := computeEffectiveDecisions(records)
+		if len(eff.yesByKey) == 0 && len(eff.noBySHA) == 0 {
+			pending = len(shas)
+		} else if len(eff.yesByKey) == 0 {
+			for _, sha := range shas {
+				if eff.noBySHA[sha] {
+					rejected++
+				} else {
+					pending++
+				}
+			}
+		} else {
+			for _, sha := range shas {
+				if eff.noBySHA[sha] {
+					rejected++
+					continue
+				}
+				key, err := m.commitKey(ctx, reg.RepoPath, sha)
+				if err != nil {
+					key = sha
+				}
+				if eff.yesByKey[key] {
+					approved++
+				} else {
+					pending++
+				}
+			}
 		}
 	}
 
 	updatedAt := reg.UpdatedAt
 	if updatedAt == "" {
-		if ts, err := gitOut(ctx, reg.RepoPath, "show", "-s", "--format=%cI", headSHA); err == nil {
-			updatedAt = ts
-		}
+		updatedAt = commitTS
 	}
 
 	return ReviewSummary{
@@ -860,7 +961,7 @@ func (m *Manager) summarize(ctx context.Context, reg RegisteredReview, isReg boo
 		RepoName:    reg.RepoName,
 		RepoPath:    reg.RepoPath,
 		Branch:      reg.Branch,
-		BaseRef:     reg.BaseRef,
+		BaseRef:     baseRef,
 		HeadSHA:     headSHA,
 		ShortHead:   shortHead,
 		CommitCount: len(shas),
@@ -1069,14 +1170,13 @@ func (m *Manager) appendDecisionLocked(repoPath string, rec DecisionRecord) erro
 }
 
 func detectBaseRef(ctx context.Context, repoPath, branch string) string {
-	candidates := []string{"origin/HEAD", "origin/master", "origin/main", "upstream/master", "upstream/main", "master", "main"}
-	for _, ref := range candidates {
-		if ref == branch {
-			continue
-		}
-		if base, err := gitOut(ctx, repoPath, "merge-base", ref, branch); err == nil && base != "" {
-			return base
-		}
+	return detectBaseRefWithHead(ctx, repoPath, branch, "")
+}
+
+func detectBaseRefWithHead(ctx context.Context, repoPath, branch, headSHA string) string {
+	refs := inspectStandardRefs(ctx, repoPath)
+	if base := detectUpstreamMergeBaseFromRefs(ctx, repoPath, branch, headSHA, refs); base != "" {
+		return base
 	}
 	if prev, err := gitOut(ctx, repoPath, "rev-parse", "--verify", branch+"~5^{commit}"); err == nil && prev != "" {
 		return prev
@@ -1084,8 +1184,42 @@ func detectBaseRef(ctx context.Context, repoPath, branch string) string {
 	if prev, err := gitOut(ctx, repoPath, "rev-parse", "--verify", branch+"~1^{commit}"); err == nil && prev != "" {
 		return prev
 	}
+	if headSHA != "" {
+		return headSHA
+	}
 	if head, err := gitOut(ctx, repoPath, "rev-parse", "--verify", branch+"^{commit}"); err == nil && head != "" {
 		return head
+	}
+	return ""
+}
+
+func detectUpstreamMergeBaseFromRefs(ctx context.Context, repoPath, branch, headSHA string, refs map[string]candidateRefInfo) string {
+	order := []struct {
+		full  string
+		short string
+	}{
+		{"refs/remotes/origin/HEAD", "origin/HEAD"},
+		{"refs/remotes/origin/master", "origin/master"},
+		{"refs/remotes/origin/main", "origin/main"},
+		{"refs/remotes/upstream/master", "upstream/master"},
+		{"refs/remotes/upstream/main", "upstream/main"},
+		{"refs/heads/master", "master"},
+		{"refs/heads/main", "main"},
+	}
+	for _, cand := range order {
+		if cand.short == branch {
+			continue
+		}
+		info, ok := refs[cand.full]
+		if !ok || info.objectName == "" {
+			continue
+		}
+		if headSHA != "" && info.objectName == headSHA {
+			return headSHA
+		}
+		if base, err := gitOut(ctx, repoPath, "merge-base", info.objectName, branch); err == nil && base != "" {
+			return base
+		}
 	}
 	return ""
 }

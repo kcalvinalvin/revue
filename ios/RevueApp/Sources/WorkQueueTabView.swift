@@ -25,11 +25,11 @@ struct WorkQueueTabView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     // Server data
-    @State private var queuePaused: Bool = false
-    @State private var sessions: [WorkSession] = []
-    @State private var repos: [RepoInfo] = []
-    @State private var availableBackends: [AgentBackendInfo] = []
-    @State private var defaultBackend: String = "agy"
+    @State private var queuePaused: Bool
+    @State private var sessions: [WorkSession]
+    @State private var repos: [RepoInfo]
+    @State private var availableBackends: [AgentBackendInfo]
+    @State private var defaultBackend: String
 
     // Layout & sidebar navigation
     @State private var selection: QueueSelection = .newThread
@@ -51,19 +51,68 @@ struct WorkQueueTabView: View {
     @State private var hasLoadedInitialData: Bool = false
 
     // Inline "New thread" draft state (kept at parent level so the sidebar Unsent row stays live)
-    @State private var draftSelectedRepo: RepoInfo? = nil
+    @State private var draftSelectedRepo: RepoInfo?
     @State private var draftWorkspaceMode: String = "worktree"
-    @State private var draftAvailableRefs: [String] = []
-    @State private var draftSelectedBaseRef: String = ""
+    @State private var draftAvailableRefs: [String]
+    @State private var draftSelectedBaseRef: String
     @State private var isLoadingDraftRefs: Bool = false
     @State private var draftBranchName: String = ""
     @State private var draftTitleText: String = ""
     @State private var draftPromptText: String = ""
-    @State private var draftBackend: String = "agy"
-    @State private var hasInitializedDraftBackend: Bool = false
+    @State private var draftBackend: String
+    @State private var hasInitializedDraftBackend: Bool
     @State private var draftStartMode: String = "queue"
     @State private var isSubmittingDraft: Bool = false
     @State private var draftSubmitError: String? = nil
+
+    init(
+        serverURL: Binding<String>,
+        activeBadgeCount: Binding<Int>,
+        isTabActive: Bool = true,
+        onOpenReviewById: @escaping @MainActor (String) -> Void
+    ) {
+        _serverURL = serverURL
+        _activeBadgeCount = activeBadgeCount
+        self.isTabActive = isTabActive
+        self.onOpenReviewById = onOpenReviewById
+
+        let initialURL = serverURL.wrappedValue
+        let cachedSessions = LocalSnapshotCache.shared.loadWorkSessions(for: initialURL)
+        let cachedRepos = LocalSnapshotCache.shared.loadRepos(for: initialURL) ?? []
+        let cachedBackends = LocalSnapshotCache.shared.loadAgentBackends(for: initialURL)
+
+        _queuePaused = State(initialValue: cachedSessions?.queuePaused ?? false)
+        _sessions = State(initialValue: cachedSessions?.sessions ?? [])
+        _repos = State(initialValue: cachedRepos)
+        _availableBackends = State(initialValue: cachedBackends?.backends ?? [])
+        let resolvedDefaultBackend = cachedBackends?.defaultBackend ?? "agy"
+        _defaultBackend = State(initialValue: resolvedDefaultBackend)
+
+        let lastPath = UserDefaults.standard.string(forKey: Self.lastRepoPathKey)
+        let initialRepo = cachedRepos.first(where: { $0.path == lastPath }) ?? cachedRepos.first
+        _draftSelectedRepo = State(initialValue: initialRepo)
+
+        if let initialRepo,
+           let cachedRefs = LocalSnapshotCache.shared.loadRepoRefs(for: initialURL, repoPath: initialRepo.path) {
+            _draftAvailableRefs = State(initialValue: cachedRefs.refs)
+            _draftSelectedBaseRef = State(initialValue: cachedRefs.defaultBaseRef)
+        } else {
+            _draftAvailableRefs = State(initialValue: [])
+            _draftSelectedBaseRef = State(initialValue: initialRepo?.defaultBaseRef ?? "")
+        }
+
+        let savedPrefBackend = ReaderPreferencesStore.load().preferredAgentBackend
+        if let savedPrefBackend, !savedPrefBackend.isEmpty {
+            _draftBackend = State(initialValue: savedPrefBackend)
+            _hasInitializedDraftBackend = State(initialValue: true)
+        } else if let cachedBackends {
+            _draftBackend = State(initialValue: cachedBackends.defaultBackend.isEmpty ? "agy" : cachedBackends.defaultBackend)
+            _hasInitializedDraftBackend = State(initialValue: true)
+        } else {
+            _draftBackend = State(initialValue: "agy")
+            _hasInitializedDraftBackend = State(initialValue: false)
+        }
+    }
 
     // Sheets & confirmations
     @State private var showRepoPickerSheet: Bool = false
@@ -232,10 +281,36 @@ struct WorkQueueTabView: View {
             } message: {
                 Text("Removing the worktree also unregisters the branch from Reviews. Keeping the git branch preserves its commits in your repository.")
             }
+            .onChange(of: serverURL) { _, newURL in
+                hasLoadedInitialData = false
+                errorMessage = nil
+                selection = .newThread
+                let cachedSessions = LocalSnapshotCache.shared.loadWorkSessions(for: newURL)
+                let cachedRepos = LocalSnapshotCache.shared.loadRepos(for: newURL) ?? []
+                let cachedBackends = LocalSnapshotCache.shared.loadAgentBackends(for: newURL)
+                queuePaused = cachedSessions?.queuePaused ?? false
+                sessions = cachedSessions?.sessions ?? []
+                repos = cachedRepos
+                availableBackends = cachedBackends?.backends ?? []
+                defaultBackend = cachedBackends?.defaultBackend ?? "agy"
+                let lastPath = UserDefaults.standard.string(forKey: Self.lastRepoPathKey)
+                let preferred = cachedRepos.first(where: { $0.path == lastPath }) ?? cachedRepos.first
+                draftSelectedRepo = preferred
+                if let preferred,
+                   let cachedRefs = LocalSnapshotCache.shared.loadRepoRefs(for: newURL, repoPath: preferred.path) {
+                    draftAvailableRefs = cachedRefs.refs
+                    draftSelectedBaseRef = cachedRefs.defaultBaseRef
+                } else {
+                    draftAvailableRefs = []
+                    draftSelectedBaseRef = preferred?.defaultBaseRef ?? ""
+                }
+                updateBadgeCount()
+            }
             .task(id: "\(serverURL):\(isTabActive && scenePhase == .active)") {
                 guard isTabActive && scenePhase == .active else { return }
+                let requestedURL = serverURL
                 let ok = await refreshAll(silent: hasLoadedInitialData)
-                if ok && !Task.isCancelled {
+                if ok && !Task.isCancelled && serverURL == requestedURL {
                     hasLoadedInitialData = true
                 }
             }
@@ -350,6 +425,12 @@ struct WorkQueueTabView: View {
                 Text("Queue")
                     .font(.system(size: 18, weight: .regular))
                     .foregroundStyle(T3QueuePalette.textSecondary)
+
+                if isLoading && (!sessions.isEmpty || !repos.isEmpty) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(T3QueuePalette.textSecondary)
+                }
 
                 if queuePaused {
                     Button {
@@ -1338,6 +1419,7 @@ struct WorkQueueTabView: View {
                 if selection == .session(deletedID) {
                     selection = .newThread
                 }
+                persistCachedSessions()
                 updateBadgeCount()
             },
             onOpenReview: { reviewID in
@@ -1357,6 +1439,7 @@ struct WorkQueueTabView: View {
             onSelect: { repo in
                 draftSelectedRepo = repo
                 UserDefaults.standard.set(repo.path, forKey: Self.lastRepoPathKey)
+                draftAvailableRefs = []
                 draftSelectedBaseRef = repo.defaultBaseRef
                 Task { await loadDraftRefs(for: repo) }
             },
@@ -1420,6 +1503,13 @@ struct WorkQueueTabView: View {
         }
     }
 
+    private func persistCachedSessions() {
+        LocalSnapshotCache.shared.saveWorkSessions(
+            WorkSessionsResponse(queuePaused: queuePaused, sessions: sessions),
+            for: serverURL
+        )
+    }
+
     private func upsertSession(_ updated: WorkSession) {
         sessionsVersion += 1
         if let idx = sessions.firstIndex(where: { $0.id == updated.id }) {
@@ -1427,6 +1517,7 @@ struct WorkQueueTabView: View {
         } else {
             sessions.insert(updated, at: 0)
         }
+        persistCachedSessions()
         updateBadgeCount()
     }
 
@@ -1441,8 +1532,9 @@ struct WorkQueueTabView: View {
             isLoadingRepos = false
         }
 
+        let requestedURL = serverURL
         let startVersion = sessionsVersion
-        let client = api
+        let client = RevueAPIClient(baseURLString: requestedURL)
         async let fetchedSessions = client.listWorkSessions()
         async let fetchedRepos = try? client.listRepos()
         async let fetchedBackends = try? client.listAgentBackends()
@@ -1452,13 +1544,21 @@ struct WorkQueueTabView: View {
             let repoList = await fetchedRepos
             let backendRes = await fetchedBackends
 
+            guard !Task.isCancelled, serverURL == requestedURL else { return false }
+
             if let repoList {
-                repos = repoList
-                await syncDraftSelectedRepoIfNeeded(from: repoList)
+                LocalSnapshotCache.shared.saveRepos(repoList, for: requestedURL)
+                if repos != repoList {
+                    repos = repoList
+                }
+                await syncDraftSelectedRepoIfNeeded(from: repoList, forceRefreshRefs: !hasLoadedInitialData)
             }
 
             if let backendRes {
-                availableBackends = backendRes.backends
+                LocalSnapshotCache.shared.saveAgentBackends(backendRes, for: requestedURL)
+                if availableBackends != backendRes.backends {
+                    availableBackends = backendRes.backends
+                }
                 defaultBackend = backendRes.defaultBackend
                 if !hasInitializedDraftBackend {
                     draftBackend = preferredInitialBackend
@@ -1468,8 +1568,11 @@ struct WorkQueueTabView: View {
 
             // Do not overwrite newer local mutations (e.g. a just-created session) with an older snapshot.
             if sessionsVersion == startVersion {
+                LocalSnapshotCache.shared.saveWorkSessions(sessRes, for: requestedURL)
                 queuePaused = sessRes.queuePaused
-                sessions = sessRes.sessions
+                if sessions != sessRes.sessions {
+                    sessions = sessRes.sessions
+                }
                 if case let .session(sid) = selection,
                    !sessions.contains(where: { $0.id == sid }) {
                     selection = .newThread
@@ -1482,8 +1585,13 @@ struct WorkQueueTabView: View {
             }
             return true
         } catch {
+            guard !Task.isCancelled, serverURL == requestedURL else { return false }
             if !silent {
-                errorMessage = "Offline or unreachable: \(error.localizedDescription)"
+                if sessions.isEmpty && repos.isEmpty {
+                    errorMessage = "Offline or unreachable: \(error.localizedDescription)"
+                } else {
+                    errorMessage = "Showing cached queue — offline: \(error.localizedDescription)"
+                }
             }
             return false
         }
@@ -1492,8 +1600,11 @@ struct WorkQueueTabView: View {
     private func loadReposOnly() async {
         isLoadingRepos = true
         defer { isLoadingRepos = false }
+        let requestedURL = serverURL
         do {
-            let fetched = try await api.listRepos()
+            let fetched = try await RevueAPIClient(baseURLString: requestedURL).listRepos()
+            guard serverURL == requestedURL else { return }
+            LocalSnapshotCache.shared.saveRepos(fetched, for: requestedURL)
             repos = fetched
             await syncDraftSelectedRepoIfNeeded(from: fetched)
         } catch {
@@ -1501,12 +1612,13 @@ struct WorkQueueTabView: View {
         }
     }
 
-    private func syncDraftSelectedRepoIfNeeded(from fetchedRepos: [RepoInfo]) async {
+    private func syncDraftSelectedRepoIfNeeded(from fetchedRepos: [RepoInfo], forceRefreshRefs: Bool = false) async {
         guard !fetchedRepos.isEmpty else { return }
         if let current = draftSelectedRepo,
            let refreshed = fetchedRepos.first(where: { $0.path == current.path }) {
+            let headChanged = refreshed.shortHead != current.shortHead
             draftSelectedRepo = refreshed
-            if draftAvailableRefs.isEmpty {
+            if draftAvailableRefs.isEmpty || forceRefreshRefs || headChanged {
                 await loadDraftRefs(for: refreshed)
             }
             return
@@ -1522,22 +1634,37 @@ struct WorkQueueTabView: View {
 
     private func loadDraftRefs(for repo: RepoInfo) async {
         let requestedPath = repo.path
-        isLoadingDraftRefs = true
+        let requestedURL = serverURL
+        if let cached = LocalSnapshotCache.shared.loadRepoRefs(for: requestedURL, repoPath: requestedPath) {
+            if draftAvailableRefs != cached.refs {
+                draftAvailableRefs = cached.refs
+            }
+            if draftSelectedBaseRef.isEmpty || !cached.refs.contains(draftSelectedBaseRef) {
+                draftSelectedBaseRef = cached.defaultBaseRef
+            }
+        }
+        let showSpinner = draftAvailableRefs.isEmpty
+        if showSpinner {
+            isLoadingDraftRefs = true
+        }
         defer {
-            if draftSelectedRepo?.path == requestedPath {
+            if showSpinner && draftSelectedRepo?.path == requestedPath {
                 isLoadingDraftRefs = false
             }
         }
         do {
-            let res = try await api.listRepoRefs(repoPath: requestedPath)
-            guard draftSelectedRepo?.path == requestedPath else { return }
+            let res = try await RevueAPIClient(baseURLString: requestedURL).listRepoRefs(repoPath: requestedPath)
+            guard serverURL == requestedURL, draftSelectedRepo?.path == requestedPath else { return }
+            LocalSnapshotCache.shared.saveRepoRefs(res, for: requestedURL, repoPath: requestedPath)
             draftAvailableRefs = res.refs
             if draftSelectedBaseRef.isEmpty || !res.refs.contains(draftSelectedBaseRef) {
                 draftSelectedBaseRef = res.defaultBaseRef
             }
         } catch {
-            guard draftSelectedRepo?.path == requestedPath else { return }
-            draftAvailableRefs = [repo.defaultBaseRef]
+            guard serverURL == requestedURL, draftSelectedRepo?.path == requestedPath else { return }
+            if draftAvailableRefs.isEmpty {
+                draftAvailableRefs = [repo.defaultBaseRef]
+            }
             if draftSelectedBaseRef.isEmpty {
                 draftSelectedBaseRef = repo.defaultBaseRef
             }
@@ -1546,10 +1673,12 @@ struct WorkQueueTabView: View {
 
     @discardableResult
     private func refreshSessions(silent: Bool = true) async -> Bool {
+        let requestedURL = serverURL
         let startVersion = sessionsVersion
         do {
-            let res = try await api.listWorkSessions()
-            guard sessionsVersion == startVersion else { return true }
+            let res = try await RevueAPIClient(baseURLString: requestedURL).listWorkSessions()
+            guard !Task.isCancelled, serverURL == requestedURL, sessionsVersion == startVersion else { return true }
+            LocalSnapshotCache.shared.saveWorkSessions(res, for: requestedURL)
             if queuePaused != res.queuePaused {
                 queuePaused = res.queuePaused
             }
@@ -1566,6 +1695,7 @@ struct WorkQueueTabView: View {
             }
             return true
         } catch {
+            guard serverURL == requestedURL else { return false }
             if !silent {
                 errorMessage = error.localizedDescription
             }
@@ -1633,6 +1763,7 @@ struct WorkQueueTabView: View {
                 sessionsVersion += 1
                 queuePaused = res.queuePaused
                 sessions = res.sessions
+                persistCachedSessions()
                 updateBadgeCount()
             } catch {
                 errorMessage = error.localizedDescription
@@ -1684,6 +1815,7 @@ struct WorkQueueTabView: View {
                 sessionsVersion += 1
                 queuePaused = res.queuePaused
                 sessions = res.sessions
+                persistCachedSessions()
                 updateBadgeCount()
             } catch {
                 errorMessage = error.localizedDescription
@@ -1748,6 +1880,7 @@ struct WorkQueueTabView: View {
                 if selection == .session(sess.id) {
                     selection = .newThread
                 }
+                persistCachedSessions()
                 updateBadgeCount()
             } catch {
                 errorMessage = error.localizedDescription

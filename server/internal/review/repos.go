@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 )
 
 var (
@@ -84,6 +86,118 @@ func readGitDirPointer(dotGitFile string) string {
 		target = filepath.Clean(filepath.Join(filepath.Dir(dotGitFile), target))
 	}
 	return filepath.Clean(target)
+}
+
+// readGitHeadBranch returns the checked-out branch name or "HEAD" when detached,
+// matching `git rev-parse --abbrev-ref HEAD` without spawning a git subprocess.
+// Returns "" if .git/HEAD cannot be parsed cleanly (caller should fall back to git).
+func readGitHeadBranch(repoDir string) string {
+	dotGit := filepath.Join(repoDir, ".git")
+	fi, err := os.Stat(dotGit)
+	if err != nil {
+		return ""
+	}
+	var headPath string
+	if fi.IsDir() {
+		headPath = filepath.Join(dotGit, "HEAD")
+	} else {
+		gitDir := readGitDirPointer(dotGit)
+		if gitDir == "" {
+			return ""
+		}
+		headPath = filepath.Join(gitDir, "HEAD")
+	}
+	raw, err := os.ReadFile(headPath)
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(line, "ref:") {
+		ref := strings.TrimSpace(strings.TrimPrefix(line, "ref:"))
+		if strings.HasPrefix(ref, "refs/heads/") {
+			return strings.TrimPrefix(ref, "refs/heads/")
+		}
+		return ""
+	}
+	if isHexSHA(line) {
+		return "HEAD"
+	}
+	return ""
+}
+
+func isHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func repoWorkerCount(n int) int {
+	if n <= 1 {
+		return 1
+	}
+	w := runtime.GOMAXPROCS(0)
+	if w < 4 {
+		w = 4
+	}
+	if w > 8 {
+		w = 8
+	}
+	if w > n {
+		w = n
+	}
+	return w
+}
+
+type candidateRefInfo struct {
+	refName    string
+	symref     string
+	objectName string
+}
+
+// inspectStandardRefs resolves the common default/upstream refs in a single git call
+// instead of spawning up to 7-8 sequential git subprocesses per repository.
+func inspectStandardRefs(ctx context.Context, repoPath string) map[string]candidateRefInfo {
+	out, err := gitOut(ctx, repoPath,
+		"for-each-ref",
+		"--format=%(refname)\t%(symref:short)\t%(objectname)\t%(objecttype)",
+		"refs/remotes/origin/HEAD",
+		"refs/remotes/origin/master",
+		"refs/remotes/origin/main",
+		"refs/remotes/upstream/master",
+		"refs/remotes/upstream/main",
+		"refs/heads/master",
+		"refs/heads/main",
+	)
+	if err != nil || out == "" {
+		return nil
+	}
+	res := make(map[string]candidateRefInfo, 8)
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 4)
+		if len(parts) < 4 {
+			continue
+		}
+		if strings.TrimSpace(parts[3]) != "commit" {
+			continue
+		}
+		info := candidateRefInfo{
+			refName:    parts[0],
+			symref:     strings.TrimSpace(parts[1]),
+			objectName: strings.TrimSpace(parts[2]),
+		}
+		res[info.refName] = info
+	}
+	return res
 }
 
 // readGitBranchFast reads the checked-out branch name (or short detached HEAD) directly from
@@ -308,13 +422,49 @@ func (m *Manager) ListRepos(ctx context.Context) ([]RepoInfo, error) {
 		}
 	}
 
-	out := make([]RepoInfo, 0, len(candidates))
-	for _, repoPath := range candidates {
-		info, err := m.inspectRepo(ctx, repoPath, regPaths[repoPath])
-		if err != nil {
-			continue
+	results := make([]*RepoInfo, len(candidates))
+	workers := repoWorkerCount(len(candidates))
+	if workers == 1 {
+		for i, repoPath := range candidates {
+			if info, err := m.inspectRepo(ctx, repoPath, regPaths[repoPath]); err == nil {
+				cp := info
+				results[i] = &cp
+			}
 		}
-		out = append(out, info)
+	} else {
+		jobs := make(chan int, len(candidates))
+		for i := range candidates {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					repoPath := candidates[i]
+					if info, err := m.inspectRepo(ctx, repoPath, regPaths[repoPath]); err == nil {
+						cp := info
+						results[i] = &cp
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]RepoInfo, 0, len(candidates))
+	for _, info := range results {
+		if info != nil {
+			out = append(out, *info)
+		}
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -403,19 +553,34 @@ func (m *Manager) ListRepoBaseRefs(ctx context.Context, repoPath string) (RepoIn
 }
 
 func (m *Manager) inspectRepo(ctx context.Context, repoPath string, registered bool) (RepoInfo, error) {
-	headSHA, err := gitOut(ctx, repoPath, "rev-parse", "--verify", "HEAD^{commit}")
-	if err != nil || headSHA == "" {
-		return RepoInfo{}, fmt.Errorf("unborn or invalid repo %s", repoPath)
+	branch := readGitHeadBranch(repoPath)
+	refs := inspectStandardRefs(ctx, repoPath)
+
+	var headSHA string
+	if branch == "main" || branch == "master" {
+		if info, ok := refs["refs/heads/"+branch]; ok && info.objectName != "" {
+			headSHA = info.objectName
+		}
+	}
+	if headSHA == "" {
+		var err error
+		headSHA, err = gitOut(ctx, repoPath, "rev-parse", "--verify", "HEAD^{commit}")
+		if err != nil || headSHA == "" {
+			return RepoInfo{}, fmt.Errorf("unborn or invalid repo %s", repoPath)
+		}
+	}
+	if branch == "" {
+		var err error
+		branch, err = gitOut(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
+		if err != nil || branch == "" {
+			branch = "HEAD"
+		}
 	}
 	shortHead := headSHA
 	if len(shortHead) > 10 {
 		shortHead = shortHead[:10]
 	}
-	branch, err := gitOut(ctx, repoPath, "rev-parse", "--abbrev-ref", "HEAD")
-	if err != nil || branch == "" {
-		branch = "HEAD"
-	}
-	defaultBase := detectDefaultBaseRef(ctx, repoPath, branch)
+	defaultBase := detectDefaultBaseRefFromRefs(refs, branch)
 	return RepoInfo{
 		ID:             stableRepoID(repoPath),
 		Name:           filepath.Base(repoPath),
@@ -430,18 +595,27 @@ func (m *Manager) inspectRepo(ctx context.Context, repoPath string, registered b
 
 // detectDefaultBaseRef picks the cleanest human-readable base ref for starting a new feature branch.
 func detectDefaultBaseRef(ctx context.Context, repoPath, currentBranch string) string {
-	if sym, err := gitOut(ctx, repoPath, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); err == nil {
-		sym = strings.TrimSpace(sym)
-		if sym != "" && sym != "origin/HEAD" {
-			if _, vErr := gitOut(ctx, repoPath, "rev-parse", "--verify", sym+"^{commit}"); vErr == nil {
-				return sym
-			}
-		}
+	return detectDefaultBaseRefFromRefs(inspectStandardRefs(ctx, repoPath), currentBranch)
+}
+
+func detectDefaultBaseRefFromRefs(refs map[string]candidateRefInfo, currentBranch string) string {
+	if info, ok := refs["refs/remotes/origin/HEAD"]; ok && info.symref != "" && info.symref != "origin/HEAD" && info.objectName != "" {
+		return info.symref
 	}
-	candidates := []string{"origin/main", "origin/master", "upstream/main", "upstream/master", "main", "master"}
-	for _, ref := range candidates {
-		if _, err := gitOut(ctx, repoPath, "rev-parse", "--verify", ref+"^{commit}"); err == nil {
-			return ref
+	order := []struct {
+		full  string
+		short string
+	}{
+		{"refs/remotes/origin/main", "origin/main"},
+		{"refs/remotes/origin/master", "origin/master"},
+		{"refs/remotes/upstream/main", "upstream/main"},
+		{"refs/remotes/upstream/master", "upstream/master"},
+		{"refs/heads/main", "main"},
+		{"refs/heads/master", "master"},
+	}
+	for _, cand := range order {
+		if info, ok := refs[cand.full]; ok && info.objectName != "" {
+			return cand.short
 		}
 	}
 	if currentBranch != "" && currentBranch != "HEAD" {

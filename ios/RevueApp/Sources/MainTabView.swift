@@ -16,10 +16,18 @@ struct MainTabView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedTab: RootTab = .reviews
-    @State private var serverURL: String = UserDefaults.standard.string(forKey: RevueAPIClient.serverURLDefaultsKey) ?? RevueAPIClient.defaultServerURL
-    @State private var queueBadgeCount: Int = 0
+    @State private var serverURL: String
+    @State private var queueBadgeCount: Int
     @State private var reviewsRefreshTick: Int = 0
     @State private var requestedReviewID: String? = nil
+
+    init() {
+        let initialURL = UserDefaults.standard.string(forKey: RevueAPIClient.serverURLDefaultsKey) ?? RevueAPIClient.defaultServerURL
+        _serverURL = State(initialValue: initialURL)
+        let cachedBadge = LocalSnapshotCache.shared.loadWorkSessions(for: initialURL)
+            .map { WorkSessionQueueHelper.activeBadgeCount(from: $0.sessions) } ?? 0
+        _queueBadgeCount = State(initialValue: cachedBadge)
+    }
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -69,6 +77,10 @@ struct MainTabView: View {
                 reviewsRefreshTick += 1
             }
         }
+        .onChange(of: serverURL) { _, newURL in
+            queueBadgeCount = LocalSnapshotCache.shared.loadWorkSessions(for: newURL)
+                .map { WorkSessionQueueHelper.activeBadgeCount(from: $0.sessions) } ?? 0
+        }
         .task(id: "\(serverURL):\(scenePhase == .active):\(selectedTab == .reviews)") {
             guard scenePhase == .active, selectedTab == .reviews else { return }
             let initialOK = await refreshQueueBadge()
@@ -93,8 +105,11 @@ struct MainTabView: View {
 
     @discardableResult
     private func refreshQueueBadge() async -> Bool {
-        let client = RevueAPIClient(baseURLString: serverURL)
+        let requestedURL = serverURL
+        let client = RevueAPIClient(baseURLString: requestedURL)
         if let res = try? await client.listWorkSessions() {
+            LocalSnapshotCache.shared.saveWorkSessions(res, for: requestedURL)
+            guard serverURL == requestedURL else { return false }
             let nextCount = WorkSessionQueueHelper.activeBadgeCount(from: res.sessions)
             if queueBadgeCount != nextCount {
                 queueBadgeCount = nextCount

@@ -37,12 +37,31 @@ struct FilesTabView: View {
     let onOpenReviewById: @MainActor (String) -> Void
 
     // Directory listing state
-    @State private var listing: DirectoryListing? = nil
-    @State private var currentPath: String = ""
+    @State private var listing: DirectoryListing?
+    @State private var currentPath: String
     @State private var showHiddenFiles: Bool = false
     @State private var isLoadingDirectory: Bool = false
     @State private var directoryError: String? = nil
     @State private var hasLoadedInitialDirectory: Bool = false
+
+    init(
+        serverURL: Binding<String>,
+        isTabActive: Bool = true,
+        onOpenReviewById: @escaping @MainActor (String) -> Void
+    ) {
+        _serverURL = serverURL
+        self.isTabActive = isTabActive
+        self.onOpenReviewById = onOpenReviewById
+        let initialURL = serverURL.wrappedValue
+        let savedPath = UserDefaults.standard.string(forKey: Self.lastDirectoryPathDefaultsKeyPrefix + initialURL) ?? ""
+        let cached = LocalSnapshotCache.shared.loadDirectoryListing(
+            for: initialURL,
+            path: savedPath,
+            showHidden: false
+        )
+        _listing = State(initialValue: cached)
+        _currentPath = State(initialValue: cached?.path ?? savedPath)
+    }
 
     // Selected file state
     @State private var selectedFilePath: String? = nil
@@ -175,13 +194,19 @@ struct FilesTabView: View {
                     hasLoadedInitialDirectory = true
                 }
             }
-            .onChange(of: serverURL) { _, _ in
+            .onChange(of: serverURL) { _, newURL in
                 directoryTask?.cancel()
                 fileTask?.cancel()
                 recursiveSearchTask?.cancel()
                 hasLoadedInitialDirectory = false
-                listing = nil
-                currentPath = ""
+                let savedPath = UserDefaults.standard.string(forKey: Self.lastDirectoryPathDefaultsKeyPrefix + newURL) ?? ""
+                let cached = LocalSnapshotCache.shared.loadDirectoryListing(
+                    for: newURL,
+                    path: savedPath,
+                    showHidden: showHiddenFiles
+                )
+                listing = cached
+                currentPath = cached?.path ?? savedPath
                 selectedFilePath = nil
                 openFile = nil
                 fileError = nil
@@ -311,6 +336,12 @@ struct FilesTabView: View {
                 .minimumScaleFactor(0.84)
             }
             .buttonStyle(.plain)
+
+            if isLoadingDirectory && listing != nil {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(T3QueuePalette.textSecondary)
+            }
 
             Spacer(minLength: 4)
 
@@ -1743,6 +1774,7 @@ struct FilesTabView: View {
     }
 
     private func navigateToDirectory(_ path: String, clearFile: Bool) {
+        hasLoadedInitialDirectory = true
         if clearFile {
             clearSelectedFile()
         }
@@ -1781,6 +1813,20 @@ struct FilesTabView: View {
     ) async {
         directoryRequestID += 1
         let reqID = directoryRequestID
+        let requestedURL = serverURL
+        let requestedShowHidden = showHiddenFiles
+
+        if let cached = LocalSnapshotCache.shared.loadDirectoryListing(
+            for: requestedURL,
+            path: path,
+            showHidden: requestedShowHidden
+        ) {
+            if listing != cached {
+                listing = cached
+            }
+            currentPath = cached.path
+        }
+
         if !silent {
             isLoadingDirectory = true
         }
@@ -1790,35 +1836,67 @@ struct FilesTabView: View {
             }
         }
 
+        let client = RevueAPIClient(baseURLString: requestedURL)
         do {
-            let fetched = try await api.listDirectory(
+            let fetched = try await client.listDirectory(
                 path: path.isEmpty ? nil : path,
-                showHidden: showHiddenFiles
+                showHidden: requestedShowHidden
             )
-            guard !Task.isCancelled, directoryRequestID == reqID else { return }
-            listing = fetched
+            guard !Task.isCancelled, directoryRequestID == reqID, serverURL == requestedURL else { return }
+            LocalSnapshotCache.shared.saveDirectoryListing(
+                fetched,
+                for: requestedURL,
+                requestedPath: path,
+                showHidden: requestedShowHidden
+            )
+            if listing != fetched {
+                listing = fetched
+            }
             currentPath = fetched.path
             directoryError = nil
             saveDirectoryPath(fetched.path)
         } catch {
-            guard !Task.isCancelled, directoryRequestID == reqID else { return }
+            guard !Task.isCancelled, directoryRequestID == reqID, serverURL == requestedURL else { return }
             if fallbackToRootOnFailure && !path.isEmpty {
                 do {
-                    let rootFetched = try await api.listDirectory(path: nil, showHidden: showHiddenFiles)
-                    guard !Task.isCancelled, directoryRequestID == reqID else { return }
-                    listing = rootFetched
+                    let rootFetched = try await client.listDirectory(path: nil, showHidden: requestedShowHidden)
+                    guard !Task.isCancelled, directoryRequestID == reqID, serverURL == requestedURL else { return }
+                    LocalSnapshotCache.shared.removeDirectoryListing(
+                        for: requestedURL,
+                        path: path,
+                        showHidden: requestedShowHidden
+                    )
+                    LocalSnapshotCache.shared.saveDirectoryListing(
+                        rootFetched,
+                        for: requestedURL,
+                        requestedPath: "",
+                        showHidden: requestedShowHidden
+                    )
+                    if listing != rootFetched {
+                        listing = rootFetched
+                    }
                     currentPath = rootFetched.path
                     directoryError = nil
                     saveDirectoryPath(rootFetched.path)
                     return
                 } catch {
-                    guard !Task.isCancelled, directoryRequestID == reqID else { return }
-                    directoryError = error.localizedDescription
+                    guard !Task.isCancelled, directoryRequestID == reqID, serverURL == requestedURL else { return }
+                    if !silent {
+                        if listing != nil {
+                            directoryError = "Showing cached folder — offline: \(error.localizedDescription)"
+                        } else {
+                            directoryError = error.localizedDescription
+                        }
+                    }
                     return
                 }
             }
             if !silent {
-                directoryError = error.localizedDescription
+                if listing != nil {
+                    directoryError = "Showing cached folder — offline: \(error.localizedDescription)"
+                } else {
+                    directoryError = error.localizedDescription
+                }
             }
         }
     }

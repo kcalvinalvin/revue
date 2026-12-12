@@ -296,16 +296,7 @@ func (m *Manager) findEnclosingGitRepo(path, rootPath string) string {
 // detectUpstreamMergeBase finds a merge-base against standard remote/default branches without
 // falling back to synthetic ~5/~1 offsets, so local-only repos on their default branch report 0 ahead.
 func detectUpstreamMergeBase(ctx context.Context, repoPath, branch string) string {
-	candidates := []string{"origin/HEAD", "origin/master", "origin/main", "upstream/master", "upstream/main", "master", "main"}
-	for _, ref := range candidates {
-		if ref == branch {
-			continue
-		}
-		if base, err := gitOut(ctx, repoPath, "merge-base", ref, branch); err == nil && base != "" {
-			return base
-		}
-	}
-	return ""
+	return detectUpstreamMergeBaseFromRefs(ctx, repoPath, branch, "", inspectStandardRefs(ctx, repoPath))
 }
 
 func (m *Manager) inspectGitProject(ctx context.Context, repoRoot string, regByID map[string]RegisteredReview) *GitProjectInfo {
@@ -317,21 +308,33 @@ func (m *Manager) inspectGitProject(ctx context.Context, repoRoot string, regByI
 	gitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	headSHA, err := gitOut(gitCtx, clean, "rev-parse", "--verify", "HEAD^{commit}")
-	if err != nil || headSHA == "" {
-		branch := readGitBranchFast(clean)
-		if branch == "" {
-			branch = "main"
+	branch := readGitHeadBranch(clean)
+	refs := inspectStandardRefs(gitCtx, clean)
+
+	var headSHA string
+	if branch == "main" || branch == "master" {
+		if info, ok := refs["refs/heads/"+branch]; ok && info.objectName != "" {
+			headSHA = info.objectName
 		}
-		return &GitProjectInfo{
-			RepoPath:       clean,
-			RepoName:       filepath.Base(clean),
-			DisplayName:    displayName,
-			Branch:         branch,
-			DefaultBaseRef: branch,
-			IsWorktree:     isWorktree,
-			Unborn:         true,
-			HasReadme:      readme,
+	}
+	if headSHA == "" {
+		var err error
+		headSHA, err = gitOut(gitCtx, clean, "rev-parse", "--verify", "HEAD^{commit}")
+		if err != nil || headSHA == "" {
+			fastBranch := readGitBranchFast(clean)
+			if fastBranch == "" {
+				fastBranch = "main"
+			}
+			return &GitProjectInfo{
+				RepoPath:       clean,
+				RepoName:       filepath.Base(clean),
+				DisplayName:    displayName,
+				Branch:         fastBranch,
+				DefaultBaseRef: fastBranch,
+				IsWorktree:     isWorktree,
+				Unborn:         true,
+				HasReadme:      readme,
+			}
 		}
 	}
 
@@ -339,11 +342,14 @@ func (m *Manager) inspectGitProject(ctx context.Context, repoRoot string, regByI
 	if len(shortHead) > 10 {
 		shortHead = shortHead[:10]
 	}
-	branch, err := gitOut(gitCtx, clean, "rev-parse", "--abbrev-ref", "HEAD")
-	if err != nil || branch == "" {
-		branch = "HEAD"
+	if branch == "" {
+		var err error
+		branch, err = gitOut(gitCtx, clean, "rev-parse", "--abbrev-ref", "HEAD")
+		if err != nil || branch == "" {
+			branch = "HEAD"
+		}
 	}
-	defaultBase := detectDefaultBaseRef(gitCtx, clean, branch)
+	defaultBase := detectDefaultBaseRefFromRefs(refs, branch)
 	reviewID := StableReviewID(clean, branch)
 	regEntry, isReg := regByID[reviewID]
 
@@ -351,7 +357,7 @@ func (m *Manager) inspectGitProject(ctx context.Context, repoRoot string, regByI
 	if isReg && strings.TrimSpace(regEntry.BaseRef) != "" {
 		compareBase = strings.TrimSpace(regEntry.BaseRef)
 	} else {
-		compareBase = detectUpstreamMergeBase(gitCtx, clean, branch)
+		compareBase = detectUpstreamMergeBaseFromRefs(gitCtx, clean, branch, headSHA, refs)
 	}
 
 	commitCount := 0

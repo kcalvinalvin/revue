@@ -100,10 +100,24 @@ struct ReviewOverviewPane: View {
             }
             .accessibilityLabel("Add Branch to Review Queue")
 
-            T3CircleIconButton(systemImage: "arrow.clockwise", size: 34) {
-                onRefresh()
+            if isLoading {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(T3QueuePalette.textSecondary)
+                    .frame(width: 34, height: 34)
+                    .background(T3QueuePalette.elevatedSurface)
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle()
+                            .stroke(T3QueuePalette.border, lineWidth: 1)
+                    )
+                    .accessibilityLabel("Refreshing Reviews")
+            } else {
+                T3CircleIconButton(systemImage: "arrow.clockwise", size: 34) {
+                    onRefresh()
+                }
+                .accessibilityLabel("Refresh Reviews")
             }
-            .accessibilityLabel("Refresh Reviews")
 
             T3CircleIconButton(systemImage: "gearshape", size: 34) {
                 onOpenSettings()

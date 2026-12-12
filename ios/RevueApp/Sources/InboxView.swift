@@ -40,11 +40,29 @@ struct InboxView: View {
     var refreshTick: Int = 0
 
     // Server & persistent queue state
-    @State private var reviews: [ReviewSummary] = []
-    @State private var queueState: ReviewQueueState = ReviewQueueState()
+    @State private var reviews: [ReviewSummary]
+    @State private var queueState: ReviewQueueState
     @State private var hasLoadedInitialData: Bool = false
     @State private var isLoading: Bool = false
+    @State private var activeVisibleRefreshCount: Int = 0
+    @State private var refreshRequestID: Int = 0
+    @State private var appliedRefreshRequestID: Int = 0
     @State private var errorMessage: String? = nil
+
+    init(
+        serverURL: Binding<String>,
+        requestedReviewID: Binding<String?>,
+        isTabActive: Bool = true,
+        refreshTick: Int = 0
+    ) {
+        _serverURL = serverURL
+        _requestedReviewID = requestedReviewID
+        self.isTabActive = isTabActive
+        self.refreshTick = refreshTick
+        let initialURL = serverURL.wrappedValue
+        _reviews = State(initialValue: LocalSnapshotCache.shared.loadReviews(for: initialURL) ?? [])
+        _queueState = State(initialValue: ReviewQueueStore.load(for: initialURL))
+    }
 
     // Selection & split-pane sidebar state
     @State private var activeTarget: SelectedReviewTarget? = nil
@@ -246,13 +264,24 @@ struct InboxView: View {
                 Text(openReviewError ?? "")
             }
             .task(id: serverURL) {
-                queueState = ReviewQueueStore.load(for: serverURL)
+                let currentURL = serverURL
+                queueState = ReviewQueueStore.load(for: currentURL)
                 let prefs = ReaderPreferencesStore.load()
                 savedDefaultFontSizePt = prefs.defaultFontSizePt
                 savedDictationBackendMode = prefs.dictationBackendMode
                 savedLocalWhisperModel = prefs.localWhisperModel
+
+                if let cached = LocalSnapshotCache.shared.loadReviews(for: currentURL) {
+                    if reviews != cached {
+                        reviews = cached
+                    }
+                    restoreSavedSessionIfNeeded(from: cached, isCached: true)
+                } else if !hasLoadedInitialData {
+                    reviews = []
+                }
+
                 let ok = await refreshInbox(silent: hasLoadedInitialData)
-                if ok && !Task.isCancelled {
+                if ok && !Task.isCancelled && serverURL == currentURL {
                     hasLoadedInitialData = true
                 }
             }
@@ -372,6 +401,7 @@ struct InboxView: View {
     private var sidebarHeader: some View {
         HStack(spacing: 6) {
             Button {
+                hasAttemptedSessionRestore = true
                 ReviewSessionStore.clear()
                 activeTarget = nil
             } label: {
@@ -387,6 +417,12 @@ struct InboxView: View {
                 .minimumScaleFactor(0.84)
             }
             .buttonStyle(.plain)
+
+            if isLoading && !reviews.isEmpty {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(T3QueuePalette.textSecondary)
+            }
 
             Spacer(minLength: 4)
 
@@ -1452,6 +1488,7 @@ struct InboxView: View {
     }
 
     private func selectReview(_ rev: ReviewSummary, collapseAfterSelect: Bool) {
+        hasAttemptedSessionRestore = true
         pendingRestoreCommitSha = nil
         pendingRestoreQuestionId = nil
         activeTarget = .live(rev)
@@ -1463,6 +1500,7 @@ struct InboxView: View {
     }
 
     private func openBundledBTCD(collapseAfterSelect: Bool) {
+        hasAttemptedSessionRestore = true
         pendingRestoreCommitSha = nil
         pendingRestoreQuestionId = nil
         activeTarget = .bundledBTCD
@@ -1603,29 +1641,52 @@ struct InboxView: View {
 
     @discardableResult
     private func refreshInbox(silent: Bool = false) async -> Bool {
+        refreshRequestID += 1
+        let reqID = refreshRequestID
+        let requestedURL = serverURL
         if !silent {
+            activeVisibleRefreshCount += 1
             isLoading = true
         }
-        defer { isLoading = false }
-        let client = api
+        defer {
+            if !silent {
+                activeVisibleRefreshCount = max(0, activeVisibleRefreshCount - 1)
+                isLoading = activeVisibleRefreshCount > 0
+            }
+        }
+        let client = RevueAPIClient(baseURLString: requestedURL)
         do {
             let list = try await client.listReviews()
-            if reviews != list {
-                reviews = list
+            guard !Task.isCancelled, serverURL == requestedURL else {
+                return false
             }
-            if case let .live(openSummary) = activeTarget,
-               !list.contains(where: { $0.id == openSummary.id }) {
-                ReviewSessionStore.clear()
-                activeTarget = nil
+            if reqID > appliedRefreshRequestID {
+                appliedRefreshRequestID = reqID
+                LocalSnapshotCache.shared.saveReviews(list, for: requestedURL)
+                if reviews != list {
+                    reviews = list
+                }
+                if case let .live(openSummary) = activeTarget,
+                   !list.contains(where: { $0.id == openSummary.id }) {
+                    ReviewSessionStore.clear()
+                    activeTarget = nil
+                }
+                if errorMessage != nil {
+                    errorMessage = nil
+                }
+                restoreSavedSessionIfNeeded(from: list, isCached: false)
             }
-            if errorMessage != nil {
-                errorMessage = nil
-            }
-            restoreSavedSessionIfNeeded(from: list)
             return true
         } catch {
-            if !silent {
-                errorMessage = "Offline or unreachable: \(error.localizedDescription)"
+            guard !Task.isCancelled, serverURL == requestedURL else {
+                return false
+            }
+            if !silent && reqID >= appliedRefreshRequestID {
+                if reviews.isEmpty {
+                    errorMessage = "Offline or unreachable: \(error.localizedDescription)"
+                } else {
+                    errorMessage = "Showing cached list — offline: \(error.localizedDescription)"
+                }
             }
             return false
         }
@@ -1657,18 +1718,24 @@ struct InboxView: View {
         }
     }
 
-    private func restoreSavedSessionIfNeeded(from list: [ReviewSummary]) {
+    private func restoreSavedSessionIfNeeded(from list: [ReviewSummary], isCached: Bool = false) {
         guard !hasAttemptedSessionRestore, activeTarget == nil, requestedReviewID == nil else { return }
-        hasAttemptedSessionRestore = true
         guard let snap = ReviewSessionStore.load(),
               ReviewSessionContinuity.isRestorable(
                   snapshot: snap,
                   currentServerURL: serverURL,
                   nowEpochSec: Date().timeIntervalSince1970
-              ),
-              let match = list.first(where: { $0.id == snap.reviewId }) else {
+              ) else {
+            hasAttemptedSessionRestore = true
             return
         }
+        guard let match = list.first(where: { $0.id == snap.reviewId }) else {
+            if !isCached {
+                hasAttemptedSessionRestore = true
+            }
+            return
+        }
+        hasAttemptedSessionRestore = true
         pendingRestoreCommitSha = snap.commitSha
         pendingRestoreQuestionId = snap.activeQuestionId
         activeTarget = .live(match)
@@ -1927,8 +1994,11 @@ struct InboxView: View {
             pendingRestoreCommitSha = nil
             pendingRestoreQuestionId = nil
             hasAttemptedSessionRestore = false
+            hasLoadedInitialData = false
+            appliedRefreshRequestID = refreshRequestID
+            errorMessage = nil
             queueState = ReviewQueueStore.load(for: serverURL)
-            Task { await refreshInbox() }
+            reviews = LocalSnapshotCache.shared.loadReviews(for: serverURL) ?? []
         }
     }
 

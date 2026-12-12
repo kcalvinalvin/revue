@@ -4704,6 +4704,149 @@ final class RevueCoreTests: XCTestCase {
         ])
     }
 
+    func testLocalSnapshotCachePersistenceServerIsolationExpiryAndDirectoryPruning() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("revue-cache-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let now: Double = 1_765_000_000
+        let serverA = "https://nixos.example.ts.net:9443/"
+        let serverANorm = "HTTPS://NIXOS.EXAMPLE.TS.NET:9443"
+        let serverB = "https://other.example.ts.net:9443"
+
+        let cache1 = LocalSnapshotCache(
+            baseDirectory: tmpDir,
+            maxCachedDirectories: 3,
+            maxCachedRepoRefs: 2,
+            maxSnapshotAgeSec: 3600
+        )
+
+        // 1. Reviews persistence across cold restarts (new cache instance reading disk) + URL normalization
+        let rev1 = ReviewSummary(
+            id: "rev_1",
+            repoName: "btcd",
+            repoPath: "/repos/btcd",
+            branch: "feat/cache",
+            baseRef: "master",
+            headSha: "aaa111222333",
+            shortHead: "aaa1112223",
+            commitCount: 3,
+            approved: 1,
+            rejected: 0,
+            pending: 2,
+            registered: true,
+            updatedAt: "2026-12-12T00:00:00Z"
+        )
+        cache1.saveReviews([rev1], for: serverA, nowEpochSec: now)
+
+        let coldCache = LocalSnapshotCache(
+            baseDirectory: tmpDir,
+            maxCachedDirectories: 3,
+            maxCachedRepoRefs: 2,
+            maxSnapshotAgeSec: 3600
+        )
+        XCTAssertEqual(coldCache.loadReviews(for: serverANorm, nowEpochSec: now + 60), [rev1])
+        XCTAssertNil(coldCache.loadReviews(for: serverB, nowEpochSec: now + 60))
+        // Expired snapshot returns nil and cleans up
+        XCTAssertNil(coldCache.loadReviews(for: serverA, nowEpochSec: now + 3601))
+        XCTAssertNil(coldCache.loadReviews(for: serverA, nowEpochSec: now + 10))
+
+        // 2. Repos, Work Sessions, Backends, and Repo Refs persistence
+        let repo = RepoInfo(
+            id: "repo_1",
+            name: "revue",
+            displayName: "revue",
+            path: "/repos/revue",
+            currentBranch: "main",
+            defaultBaseRef: "origin/main",
+            shortHead: "1234567890",
+            registered: true
+        )
+        cache1.saveRepos([repo], for: serverA, nowEpochSec: now)
+        let sessionsResp = WorkSessionsResponse(
+            queuePaused: true,
+            sessions: [
+                WorkSession(
+                    id: "sess_1",
+                    title: "Cache locally",
+                    repoPath: "/repos/revue",
+                    repoName: "revue",
+                    status: "queued",
+                    createdAt: "2026-12-12T00:00:00Z",
+                    updatedAt: "2026-12-12T00:01:00Z"
+                ),
+            ]
+        )
+        cache1.saveWorkSessions(sessionsResp, for: serverA, nowEpochSec: now)
+        let backendsResp = AgentBackendsResponse(
+            defaultBackend: "agy",
+            backends: [
+                AgentBackendInfo(id: "agy", name: "Antigravity", binary: "agy", available: true, isDefault: true),
+            ]
+        )
+        cache1.saveAgentBackends(backendsResp, for: serverA, nowEpochSec: now)
+
+        let refsA = RepoRefsResponse(repo: repo, defaultBaseRef: "origin/main", refs: ["origin/main", "main"])
+        let repoB = RepoInfo(id: "repo_2", name: "btcd", displayName: "btcd", path: "/repos/btcd", currentBranch: "master", defaultBaseRef: "origin/master", shortHead: "abcdef0123")
+        let repoC = RepoInfo(id: "repo_3", name: "utreexo", displayName: "utreexo", path: "/repos/utreexo", currentBranch: "main", defaultBaseRef: "origin/main", shortHead: "fedcba9876")
+        cache1.saveRepoRefs(refsA, for: serverA, repoPath: "/repos/revue", nowEpochSec: now)
+        cache1.saveRepoRefs(RepoRefsResponse(repo: repoB, defaultBaseRef: "origin/master", refs: ["origin/master"]), for: serverA, repoPath: "/repos/btcd", nowEpochSec: now + 10)
+        cache1.saveRepoRefs(RepoRefsResponse(repo: repoC, defaultBaseRef: "origin/main", refs: ["origin/main"]), for: serverA, repoPath: "/repos/utreexo", nowEpochSec: now + 20)
+
+        let coldCache2 = LocalSnapshotCache(
+            baseDirectory: tmpDir,
+            maxCachedDirectories: 3,
+            maxCachedRepoRefs: 2,
+            maxSnapshotAgeSec: 3600
+        )
+        XCTAssertEqual(coldCache2.loadRepos(for: serverA, nowEpochSec: now + 30), [repo])
+        XCTAssertEqual(coldCache2.loadWorkSessions(for: serverA, nowEpochSec: now + 30), sessionsResp)
+        XCTAssertEqual(coldCache2.loadAgentBackends(for: serverA, nowEpochSec: now + 30), backendsResp)
+        // Oldest repo refs (/repos/revue) evicted by cap=2; newest two retained
+        XCTAssertNil(coldCache2.loadRepoRefs(for: serverA, repoPath: "/repos/revue", nowEpochSec: now + 30))
+        XCTAssertEqual(coldCache2.loadRepoRefs(for: serverA, repoPath: "/repos/btcd", nowEpochSec: now + 30)?.defaultBaseRef, "origin/master")
+        XCTAssertEqual(coldCache2.loadRepoRefs(for: serverA, repoPath: "/repos/utreexo", nowEpochSec: now + 30)?.defaultBaseRef, "origin/main")
+
+        // 3. Directory listings: default-root alias, showHidden isolation, LRU pruning, and removal
+        let rootListing = DirectoryListing(
+            roots: [BrowseRoot(name: "projects", path: "/projects")],
+            rootPath: "/projects",
+            path: "/projects",
+            entries: [FSEntry(name: "revue", path: "/projects/revue", kind: "dir", isGitRepo: true, gitBranch: "main")],
+            totalEntries: 1
+        )
+        cache1.saveDirectoryListing(rootListing, for: serverA, requestedPath: "", showHidden: false, nowEpochSec: now)
+        XCTAssertEqual(coldCache2.loadDirectoryListing(for: serverA, path: "", showHidden: false, nowEpochSec: now + 5), rootListing)
+        XCTAssertEqual(coldCache2.loadDirectoryListing(for: serverA, path: "/projects/", showHidden: false, nowEpochSec: now + 5), rootListing)
+        XCTAssertNil(coldCache2.loadDirectoryListing(for: serverA, path: "/projects", showHidden: true, nowEpochSec: now + 5))
+
+        // Saving additional directories prunes oldest beyond maxCachedDirectories=3
+        let d2 = DirectoryListing(rootPath: "/projects", path: "/projects/a", totalEntries: 0)
+        let d3 = DirectoryListing(rootPath: "/projects", path: "/projects/b", totalEntries: 0)
+        cache1.saveDirectoryListing(d2, for: serverA, showHidden: false, nowEpochSec: now + 10)
+        cache1.saveDirectoryListing(d3, for: serverA, showHidden: false, nowEpochSec: now + 20)
+        let coldCache3 = LocalSnapshotCache(baseDirectory: tmpDir, maxCachedDirectories: 3, maxSnapshotAgeSec: 3600)
+        XCTAssertEqual(coldCache3.loadDirectoryListing(for: serverA, path: "/projects/a", showHidden: false, nowEpochSec: now + 25), d2)
+        XCTAssertEqual(coldCache3.loadDirectoryListing(for: serverA, path: "/projects/b", showHidden: false, nowEpochSec: now + 25), d3)
+        // Explicit removal works cleanly
+        coldCache3.removeDirectoryListing(for: serverA, path: "/projects/a", showHidden: false)
+        XCTAssertNil(coldCache3.loadDirectoryListing(for: serverA, path: "/projects/a", showHidden: false, nowEpochSec: now + 25))
+
+        // 4. Corrupt JSON on disk is silently dropped instead of crashing
+        let serverHash = LocalSnapshotCache.stableHashHex(ReviewSessionContinuity.normalizeServerURL(serverB))
+        let corruptURL = tmpDir.appendingPathComponent(serverHash, isDirectory: true).appendingPathComponent("reviews.json")
+        try FileManager.default.createDirectory(at: corruptURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{not-valid-json".utf8).write(to: corruptURL)
+        XCTAssertNil(coldCache3.loadReviews(for: serverB, nowEpochSec: now + 25))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: corruptURL.path))
+
+        // 5. Clear server isolation
+        cache1.saveReviews([rev1], for: serverB, nowEpochSec: now)
+        cache1.clear(for: serverA)
+        XCTAssertNil(cache1.loadRepos(for: serverA, nowEpochSec: now + 30))
+        XCTAssertEqual(cache1.loadReviews(for: serverB, nowEpochSec: now + 30), [rev1])
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -4750,5 +4893,6 @@ final class RevueCoreTests: XCTestCase {
         ("testQuestionSyncMergeAdoptsFresherAndRejectsStaleSnapshots", testQuestionSyncMergeAdoptsFresherAndRejectsStaleSnapshots),
         ("testReviewQueueOrderingEnqueuingReorderingSettlingAndAutoResurface", testReviewQueueOrderingEnqueuingReorderingSettlingAndAutoResurface),
         ("testFileBrowserModelsBreadcrumbsFilteringSortingAndMarkdownBlocks", testFileBrowserModelsBreadcrumbsFilteringSortingAndMarkdownBlocks),
+        ("testLocalSnapshotCachePersistenceServerIsolationExpiryAndDirectoryPruning", testLocalSnapshotCachePersistenceServerIsolationExpiryAndDirectoryPruning),
     ]
 }
