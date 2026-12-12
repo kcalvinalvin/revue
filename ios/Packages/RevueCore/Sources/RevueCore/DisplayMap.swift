@@ -59,12 +59,14 @@ public enum RowDisclosure: Equatable, Sendable {
 
 public struct FileSection: Equatable, Sendable {
     public let fileIndex: Int
+    public let path: String
     public let headerRowIndex: Int
     public let endRowIndexExclusive: Int
     public let collapsible: Bool
 
-    public init(fileIndex: Int, headerRowIndex: Int, endRowIndexExclusive: Int, collapsible: Bool) {
+    public init(fileIndex: Int, path: String, headerRowIndex: Int, endRowIndexExclusive: Int, collapsible: Bool) {
         self.fileIndex = fileIndex
+        self.path = path
         self.headerRowIndex = headerRowIndex
         self.endRowIndexExclusive = endRowIndexExclusive
         self.collapsible = collapsible
@@ -257,6 +259,7 @@ public struct DisplayMap: Sendable {
     }
 
     public var totalHeightPt: Double { prefixY.last ?? 0 }
+    public var contentHeightPt: Double { totalHeightPt + 160 }
 
     public static func build(
         expanded: ExpandedCommitResult,
@@ -444,6 +447,7 @@ public struct DisplayMap: Sendable {
 
             fileSections.append(FileSection(
                 fileIndex: fi,
+                path: file.path,
                 headerRowIndex: headerRowIdx,
                 endRowIndexExclusive: rows.count,
                 collapsible: isCollapsible
@@ -683,6 +687,7 @@ public struct DisplayMap: Sendable {
             if let fi = activeFileIndex, let headerIdx = activeSectionHeaderIdx {
                 fileSections.append(FileSection(
                     fileIndex: fi,
+                    path: rangeDiffFileMeta[fi].displayPath,
                     headerRowIndex: headerIdx,
                     endRowIndexExclusive: rows.count,
                     collapsible: activeSectionCollapsible
@@ -1187,6 +1192,69 @@ public struct DisplayMap: Sendable {
             }
             return max(0, min(maxScroll, oldScrollY))
         }
+    }
+
+    /// File and hunk indices can change when an agent rewrites a commit.
+    public static func scrollYAfterReviewReload(
+        oldMap: DisplayMap,
+        newMap: DisplayMap,
+        oldScrollY: Double,
+        readingLineY: Double,
+        viewportHeight: Double
+    ) -> Double {
+        let maxScroll = max(0, newMap.contentHeightPt - viewportHeight)
+        let fallback = max(0, min(maxScroll, oldScrollY))
+        guard let index = oldMap.exactRowIndex(atY: oldScrollY + readingLineY),
+              let fi = oldMap.fileIndex(forRowIndex: index),
+              let file = oldMap.fileSections.first(where: { $0.fileIndex == fi }) else { return fallback }
+
+        guard let newFile = newMap.fileSections.filter({ $0.path == file.path }).min(by: {
+            abs($0.fileIndex - fi) < abs($1.fileIndex - fi)
+        }) else { return fallback }
+
+        func pinnedScroll(from oldIndex: Int, to newIndex: Int) -> Double {
+            let screenY = oldMap.rowTopY(oldIndex) - oldScrollY
+            return max(0, min(maxScroll, newMap.rowTopY(newIndex) - screenY))
+        }
+
+        if index == file.headerRowIndex {
+            return pinnedScroll(from: index, to: newFile.headerRowIndex)
+        }
+        let visible = oldMap.visibleRowRange(minY: oldScrollY, maxY: oldScrollY + viewportHeight)
+        let oldRows = oldMap.rows[file.headerRowIndex..<file.endRowIndexExclusive]
+        let newRows = newMap.rows[newFile.headerRowIndex..<newFile.endRowIndexExclusive]
+        let visibleRows = visible.clamped(to: oldRows.indices)
+        let visibleText = Set(oldRows[visibleRows].map(\.text))
+        var oldCounts: [String: Int] = [:]
+        for row in oldRows where visibleText.contains(row.text) {
+            oldCounts[row.text, default: 0] += 1
+        }
+        let byText = Dictionary(grouping: newRows.filter { visibleText.contains($0.text) }, by: \.text)
+
+        // An edit can leave just one occurrence of a repeated line elsewhere
+        // in the file. Prefer nearby code that is unique in both revisions.
+        var nearest: Double?
+        for i in visibleRows.sorted(by: { abs($0 - index) < abs($1 - index) }) {
+            let row = oldRows[i]
+            guard case let .code(_, _, _, kind) = row.kind, !row.text.isEmpty,
+                  let matches = byText[row.text] else { continue }
+            let sameSide = matches.filter {
+                guard case let .code(_, _, _, otherKind) = $0.kind else { return false }
+                return (kind == "del") == (otherKind == "del")
+            }
+            if oldCounts[row.text] == 1 && sameSide.count == 1 {
+                return pinnedScroll(from: i, to: sameSide[0].index)
+            }
+            if nearest == nil, let line = row.newNo ?? row.oldNo,
+               let match = sameSide.min(by: {
+                   abs(($0.newNo ?? $0.oldNo ?? 0) - line) < abs(($1.newNo ?? $1.oldNo ?? 0) - line)
+               }) {
+                nearest = pinnedScroll(from: i, to: match.index)
+            }
+        }
+        if let nearest { return nearest }
+        let offset = min(index - file.headerRowIndex, newRows.count - 1)
+        return pinnedScroll(from: index, to: newFile.headerRowIndex + offset)
     }
 
     /// Captures the logical line sitting at the reading line so a font-size relayout keeps it pinned.

@@ -635,8 +635,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         self.questionedRows = questionedRows
         self.selectedRowIndex = selectedRowIndex
 
-        let totalHeight = CGFloat(map.totalHeightPt)
-        let targetContentSize = CGSize(width: bounds.width, height: max(bounds.height, totalHeight + 160))
+        let targetContentSize = CGSize(width: bounds.width, height: max(bounds.height, CGFloat(map.contentHeightPt)))
         if abs(contentSize.width - targetContentSize.width) > 0.5 || abs(contentSize.height - targetContentSize.height) > 0.5 {
             contentSize = targetContentSize
         }
@@ -718,7 +717,7 @@ final class CodeCanvasView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     override func layoutSubviews() {
         super.layoutSubviews()
         if let map = displayMap, bounds.width > 0 {
-            let targetHeight = max(bounds.height, CGFloat(map.totalHeightPt) + 160)
+            let targetHeight = max(bounds.height, CGFloat(map.contentHeightPt))
             if abs(contentSize.width - bounds.width) > 0.5 || abs(contentSize.height - targetHeight) > 0.5 {
                 contentSize = CGSize(width: bounds.width, height: targetHeight)
             }

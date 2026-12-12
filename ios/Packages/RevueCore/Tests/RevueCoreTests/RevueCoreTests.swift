@@ -1237,6 +1237,47 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertGreaterThan(f2Top, f1Top)
     }
 
+    func testReviewReloadPreservesVisibleCode() throws {
+        func file(_ path: String, _ text: [String]) -> DiffFile {
+            let lines = text.enumerated().map { i, line in
+                DiffLine(kind: "add", oldNo: nil, newNo: i + 1, text: line, spans: nil)
+            }
+            return DiffFile(
+                path: path, oldPath: nil, change: "added", language: "go", notes: nil, added: lines.count, deleted: 0,
+                hunks: [DiffHunk(oldStart: 0, oldCount: 0, newStart: 1, newCount: lines.count, section: nil, lines: lines)]
+            )
+        }
+        let metrics = GridMetrics(codeWidthPt: 640, fontSizePt: 15, tabWidth: 4)
+        var lines = (1...40).map { "line \($0)" }
+        lines[1] = "return nil"
+        lines[24] = "return nil"
+        let before = Commit(sha: "a", shortSha: "a", subject: "Before", body: "", author: "", authoredAt: "",
+                            files: [file("b.go", lines)])
+        let oldMap = DisplayMap.build(commit: before, metrics: metrics)
+        let row = try XCTUnwrap(oldMap.rowIndex(inFile: 0, forNewLineNo: 20))
+        let oldY = oldMap.rowTopY(row) - 97.5
+
+        var updated = ["inserted"] + lines
+        updated[25] = "edited"
+        let after = Commit(sha: "b", shortSha: "b", subject: "After", body: "", author: "", authoredAt: "",
+                           files: [file("a.go", lines), file("b.go", updated)])
+        let newMap = DisplayMap.build(commit: after, metrics: metrics)
+        let newRow = try XCTUnwrap(newMap.rowIndex(inFile: 1, forNewLineNo: 21))
+        for readingLine in [row, row + 5] {
+            let restored = DisplayMap.scrollYAfterReviewReload(
+                oldMap: oldMap, newMap: newMap, oldScrollY: oldY,
+                readingLineY: oldMap.rowTopY(readingLine) - oldY + 2, viewportHeight: 300
+            )
+            XCTAssertEqual(newMap.rowTopY(newRow) - restored, 97.5, accuracy: 0.01)
+        }
+
+        let bottom = DisplayMap.scrollYAfterReviewReload(
+            oldMap: oldMap, newMap: newMap, oldScrollY: oldMap.contentHeightPt - 300,
+            readingLineY: 100, viewportHeight: 300
+        )
+        XCTAssertEqual(bottom, newMap.contentHeightPt - 300, accuracy: 0.01)
+    }
+
     func testRangeDiffPerFileCollapseAndStickyHeader() throws {
         let rangeDiff = """
          1:  aaaaaaa !  1:  bbbbbbb reworked commit
@@ -2660,6 +2701,12 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(session.currentEntry?.commit.sha, "22222222bbbb")
         XCTAssertEqual(session.setFullCommitView(true, for: reworkedEntry, preservingScrollY: 120.0, hasBranchCommit: hasBranch), 0.0)
         XCTAssertTrue(session.isShowingFullCommit(for: reworkedEntry, hasBranchCommit: true))
+        var refreshed = session
+        refreshed.setShowUnchanged(false)
+        refreshed.refresh(resp, selectedCommitSHA: unchangedEntry.commit.sha)
+        XCTAssertEqual(refreshed.mode, .perCommit)
+        XCTAssertEqual(refreshed.currentEntry, unchangedEntry)
+        XCTAssertTrue(refreshed.isShowingFullCommit(for: unchangedEntry, hasBranchCommit: true))
         XCTAssertEqual(session.setFullCommitView(false, for: reworkedEntry, preservingScrollY: 420.0, hasBranchCommit: hasBranch), 120.0)
         XCTAssertFalse(session.isShowingFullCommit(for: reworkedEntry, hasBranchCommit: true))
 
@@ -3205,6 +3252,15 @@ final class RevueCoreTests: XCTestCase {
                 recentEditJobs: [edit1]
             )
         )
+
+        func commit(_ sha: String, key: String) -> CommitWithState {
+            CommitWithState(sha: sha, shortSha: sha, subject: "", body: "", author: "", authoredAt: "",
+                            files: [], commitKey: key, decision: "undecided")
+        }
+        let commits = [commit("sha_final", key: "edited"), commit("rebased", key: "tip")]
+        XCTAssertEqual(ReviewSessionContinuity.resolveRestoredCommitIndex(
+            commits: commits, previous: commit("sha_tip", key: "tip"), recentEditJobs: [edit2, edit1]
+        ), 1)
 
         // 5. Recent completion banner window check.
         let nowEpoch = try XCTUnwrap(ReviewSessionContinuity.parseISO8601EpochSec("2026-12-09T07:00:00Z"))
@@ -4869,6 +4925,7 @@ final class RevueCoreTests: XCTestCase {
         ("testCollapseAndExpandFileDiffRowsAndDisclosure", testCollapseAndExpandFileDiffRowsAndDisclosure),
         ("testCollapseAllExpandAllAndPerScopePersistence", testCollapseAllExpandAllAndPerScopePersistence),
         ("testStickyFileHeaderLayoutAndScrollAnchoringOnCollapse", testStickyFileHeaderLayoutAndScrollAnchoringOnCollapse),
+        ("testReviewReloadPreservesVisibleCode", testReviewReloadPreservesVisibleCode),
         ("testRangeDiffPerFileCollapseAndStickyHeader", testRangeDiffPerFileCollapseAndStickyHeader),
         ("testAgentEditModelsDecodeNullFieldsAndAnchorExtraction", testAgentEditModelsDecodeNullFieldsAndAnchorExtraction),
         ("testDiffContextExpansionLeadingInterHunkMergeAndTrailingEOF", testDiffContextExpansionLeadingInterHunkMergeAndTrailingEOF),

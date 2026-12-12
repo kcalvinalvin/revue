@@ -88,6 +88,22 @@ public enum ReviewSessionContinuity {
         return nil
     }
 
+    public static func resolveRestoredCommitIndex(
+        commits: [CommitWithState],
+        previous: CommitWithState,
+        recentEditJobs: [AgentEditJob]
+    ) -> Int? {
+        if let index = resolveRestoredCommitIndex(
+            commitSHAs: commits.map(\.sha),
+            savedCommitSha: previous.sha,
+            recentEditJobs: recentEditJobs
+        ) {
+            return index
+        }
+        // Rebasing descendants can change their SHAs without a job targeting them.
+        return commits.firstIndex { $0.commitKey == previous.commitKey }
+    }
+
     /// Parses an RFC3339 / ISO8601 timestamp string (with or without fractional seconds
     /// and with `Z` or `±HH:MM` offset) into Unix epoch seconds using pure Swift integer math.
     public static func parseISO8601EpochSec(_ raw: String?) -> Double? {

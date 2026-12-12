@@ -670,14 +670,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
            let newHead = latestSucceeded.newHeadSha,
            !newHead.isEmpty,
            newHead != prevHeadSha {
-            let focusComment = latestSucceeded.comments.first
-            let isWholeCommit = focusComment?.isCommitLevel == true
-            await reloadReviewAfterBranchMutation(
-                targetCommitSha: latestSucceeded.newCommitSha,
-                focusFilePath: isWholeCommit ? nil : focusComment?.filePath,
-                focusLine: isWholeCommit ? nil : focusComment?.line,
-                focusIsCommitMessage: focusComment?.isCommitMessage ?? (latestSucceeded.backend == "direct")
-            )
+            await reloadReviewAfterBranchMutation()
         }
     }
 
@@ -6602,14 +6595,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         syncOpenQuestionSheetBridge()
 
         if job.status == "succeeded" {
-            let focusComment = job.comments.first
-            let isWholeCommit = focusComment?.isCommitLevel == true
-            await reloadReviewAfterBranchMutation(
-                targetCommitSha: job.newCommitSha,
-                focusFilePath: isWholeCommit ? nil : focusComment?.filePath,
-                focusLine: isWholeCommit ? nil : focusComment?.line,
-                focusIsCommitMessage: focusComment?.isCommitMessage ?? (job.backend == "direct")
-            )
+            await reloadReviewAfterBranchMutation(focusing: job.backend == "direct" ? job : nil)
         } else {
             refreshAllUI()
         }
@@ -6635,14 +6621,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             bannerDismissedJobID = nil
             Task { [weak self] in
                 guard let self else { return }
-                let focusComment = job.comments.first
-                let isWholeCommit = focusComment?.isCommitLevel == true
-                await self.reloadReviewAfterBranchMutation(
-                    targetCommitSha: job.targetSha,
-                    focusFilePath: isWholeCommit ? nil : focusComment?.filePath,
-                    focusLine: isWholeCommit ? nil : focusComment?.line,
-                    focusIsCommitMessage: focusComment?.isCommitMessage ?? (job.backend == "direct")
-                )
+                await self.reloadReviewAfterBranchMutation(focusing: job)
                 if let reviewID = self.liveReviewID {
                     if let comments = try? await self.api.listComments(reviewId: reviewID) {
                         self.reviewComments = comments
@@ -6684,39 +6663,128 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
     }
 
-    private func reloadReviewAfterBranchMutation(
-        targetCommitSha: String?,
-        focusFilePath: String?,
-        focusLine: Int?,
-        focusIsCommitMessage: Bool = false
-    ) async {
-        guard let reviewID = liveReviewID else { return }
+    private func reloadReviewAfterBranchMutation(focusing job: AgentEditJob? = nil) async {
+        guard let reviewID = liveReviewID, let previous = liveDetail else { return }
         do {
             let detail = try await api.loadReview(id: reviewID)
-            liveDetail = detail
-            fixture = detail.asFixture
-            activeComparison = nil
-            diveStack.removeAll()
+            let token = compareRequestToken
+            var comparison: ReviewCompareResponse?
+            if job == nil, let cmp = activeComparison, cmp.response.headSha != detail.headSha {
+                comparison = try? await api.compareReview(
+                    reviewId: reviewID, against: cmp.response.againstRef, direct: cmp.directOnly
+                )
+            }
+            guard !Task.isCancelled, liveDetail?.headSha == previous.headSha, !detail.commits.isEmpty else { return }
 
-            let keepFontSize = state.fontSizePt
-            let keepCollapsed = state.collapsedFilesByScope
-            var newState = ReviewState(commitCount: max(1, detail.commits.count), tunables: tunables)
-            newState.fontSizePt = keepFontSize
-            newState.collapsedFilesByScope = keepCollapsed
+            func restoredIndex(_ index: Int) -> Int {
+                let fallback = min(index, detail.commits.count - 1)
+                guard previous.commits.indices.contains(index) else { return fallback }
+                return ReviewSessionContinuity.resolveRestoredCommitIndex(
+                    commits: detail.commits,
+                    previous: previous.commits[index],
+                    recentEditJobs: recentEditJobs
+                ) ?? fallback
+            }
+
+            // Expanded context belongs to a specific file revision.
+            var expandedFile: FileContent?
+            if job == nil, let ctx = currentDiffContext(), let map = displayMap,
+               let row = map.rowIndex(atY: Double(codeCanvas.contentOffset.y) + layoutMetrics.readingLineY),
+               let fi = map.fileIndex(forRowIndex: row),
+               contextExpansionsByScope[ctx.scopeKey]?[fi]?.hasRevealedContext == true,
+               let index = branchCommitIndex(forSHA: ctx.fileSHA) {
+                let sha = detail.commits[restoredIndex(index)].sha
+                if sha != ctx.fileSHA {
+                    expandedFile = try? await api.readFile(
+                        reviewId: reviewID, sha: sha, path: ctx.rawCommit.files[fi].path
+                    )
+                    guard !Task.isCancelled, liveDetail?.headSha == previous.headSha else { return }
+                }
+            }
+
+            // The reader can navigate while the refresh is in flight.
+            let oldMap = displayMap
+            let oldPane = state.pane
+            let oldScrollY = Double(codeCanvas.contentOffset.y)
+            var newState = ReviewState(commitCount: detail.commits.count, tunables: tunables)
+            newState.fontSizePt = state.fontSizePt
+            newState.collapsedFilesByScope = state.collapsedFilesByScope
             for (i, c) in detail.commits.enumerated() {
                 if let d = CommitDecision(rawValue: c.decision) {
                     newState.decisions[i] = d
                 }
             }
-            if let targetSha = targetCommitSha,
-               let matchIdx = detail.commits.firstIndex(where: { $0.sha == targetSha }) {
-                newState.commitIndex = matchIdx
-            } else {
-                newState.commitIndex = min(state.commitIndex, max(0, detail.commits.count - 1))
+            newState.commitIndex = restoredIndex(state.commitIndex)
+            if let job {
+                activeComparison = nil
+                diveStack.removeAll()
+                let targetSha = job.status == "reverted" ? job.targetSha : job.newCommitSha
+                if let index = detail.commits.firstIndex(where: { $0.sha == targetSha }) {
+                    newState.commitIndex = index
+                }
+            } else if var cmp = activeComparison, let comparison,
+                      token == compareRequestToken, comparison.headSha == detail.headSha {
+                cmp.priorBranchCommitIndex = restoredIndex(cmp.priorBranchCommitIndex)
+                var selectedSHA = cmp.currentEntry?.commit.sha
+                if let sha = selectedSHA, let index = branchCommitIndex(forSHA: sha) {
+                    selectedSHA = detail.commits[restoredIndex(index)].sha
+                }
+                cmp.refresh(comparison, selectedCommitSHA: selectedSHA)
+                activeComparison = cmp
             }
+            liveDetail = detail
+            fixture = detail.asFixture
             state = newState
-            rebuildDisplayMap()
+            defer {
+                onReviewMutated?()
+                persistSessionContinuity()
+            }
 
+            if job == nil, let oldMap {
+                let context = currentDiffContext()
+                if !diveStack.isEmpty || oldMap.commitSHA == context?.scopeKey {
+                    state.pane = oldPane
+                    state.scrollY = oldScrollY
+                    refreshAllUI()
+                    return
+                }
+                if let context, !oldMap.collapsedFiles.isEmpty || expandedFile != nil {
+                    var oldIndices: [String: Int] = [:]
+                    for section in oldMap.fileSections {
+                        oldIndices[section.path] = section.fileIndex
+                    }
+                    var collapsed: Set<Int> = []
+                    for (index, file) in context.rawCommit.files.enumerated() {
+                        guard let oldIndex = oldIndices[file.path] else { continue }
+                        if oldMap.collapsedFiles.contains(oldIndex) {
+                            collapsed.insert(index)
+                        }
+                        if let expandedFile, expandedFile.sha == context.fileSHA, expandedFile.path == file.path,
+                           let expansion = contextExpansionsByScope[oldMap.commitSHA]?[oldIndex] {
+                            let key = FileCacheKey(sha: context.fileSHA, path: file.path)
+                            fileLinesCache[key, default: CachedFileLines()].ingest(expandedFile)
+                            contextExpansionsByScope[context.scopeKey, default: [:]][index] = expansion
+                        }
+                    }
+                    state.collapsedFilesByScope[context.scopeKey] = collapsed
+                }
+                triggerLivePeekIfNeeded()
+                rebuildDisplayMap()
+                if let newMap = displayMap {
+                    state.scrollY = DisplayMap.scrollYAfterReviewReload(
+                        oldMap: oldMap, newMap: newMap, oldScrollY: oldScrollY,
+                        readingLineY: layoutMetrics.readingLineY, viewportHeight: layoutMetrics.codeRect.height
+                    )
+                }
+                refreshAllUI(targetScrollY: state.scrollY == oldScrollY ? nil : state.scrollY)
+                return
+            }
+
+            rebuildDisplayMap()
+            let focusComment = job?.comments.first
+            let focusFilePath = focusComment?.isCommitLevel == true ? nil : focusComment?.filePath
+            let focusLine = focusComment?.line
+            let focusIsCommitMessage = focusComment?.isCommitMessage ?? (job?.backend == "direct")
             var targetY: Double = 0
             if let map = displayMap, focusIsCommitMessage {
                 if let desiredLine = focusLine,
@@ -6752,8 +6820,6 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             }
             state.scrollY = targetY
             refreshAllUI(targetScrollY: targetY)
-            onReviewMutated?()
-            persistSessionContinuity()
         } catch {
             refreshAllUI()
         }

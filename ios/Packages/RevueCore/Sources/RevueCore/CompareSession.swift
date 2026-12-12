@@ -408,6 +408,27 @@ public struct CompareSessionState: Equatable, Sendable {
         return selectEntry(at: target, preservingScrollY: currentScrollY, hasBranchCommit: hasBranchCommit)
     }
 
+    public mutating func refresh(_ updated: ReviewCompareResponse, selectedCommitSHA: String?) {
+        let previous = currentEntry
+        response = updated
+        if !availableModes.contains(mode) {
+            mode = Self.defaultInitialMode(for: response)
+        }
+        if mode == .perCommit, canFilterUnchanged,
+           response.entries.contains(where: { $0.commit.sha == selectedCommitSHA && $0.status == "unchanged" }) {
+            showUnchanged = true
+        }
+        guard let previous,
+              let index = visibleEntries.firstIndex(where: { $0.commit.sha == selectedCommitSHA }) else {
+            clampEntryIndex()
+            return
+        }
+        entryIndex = index
+        if let selectedCommitSHA, fullCommitViewSHAs.contains(previous.commit.sha) {
+            fullCommitViewSHAs.insert(selectedCommitSHA)
+        }
+    }
+
     /// Toggles whether unchanged commits appear in `visibleEntries`.
     /// Preserves the currently selected commit (if still visible) and never changes `mode`.
     public mutating func setShowUnchanged(_ show: Bool) {
