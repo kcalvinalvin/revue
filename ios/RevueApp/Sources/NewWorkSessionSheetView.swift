@@ -18,6 +18,8 @@ struct T3NewThreadPane: View {
     let activeCount: Int
     let queuedCount: Int
     let isSidebarVisible: Bool
+    var isVisibleInTab: Bool = true
+    var queueBadgeCount: Int = 0
 
     @Binding var selectedRepo: RepoInfo?
     @Binding var workspaceMode: String
@@ -33,6 +35,7 @@ struct T3NewThreadPane: View {
     let isSubmitting: Bool
     let submitError: String?
     let onToggleSidebar: @MainActor () -> Void
+    var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
     let onOpenRepoPicker: @MainActor () -> Void
     let onOpenBranchOptions: @MainActor () -> Void
     let onRefreshRepos: @MainActor () -> Void
@@ -114,20 +117,27 @@ struct T3NewThreadPane: View {
         .onDisappear {
             speech.stopRecording()
         }
+        .onChange(of: isVisibleInTab) { _, visible in
+            if !visible {
+                speech.stopRecording()
+                isPromptFocused = false
+            }
+        }
     }
 
     // MARK: - Top Header Bar
 
     private var topHeaderBar: some View {
         HStack(spacing: 12) {
-            T3CircleIconButton(
-                systemImage: "sidebar.left",
-                size: 36,
-                isActive: false
-            ) {
-                onToggleSidebar()
-            }
-            .accessibilityLabel(isSidebarVisible ? "Hide Sidebar" : "Show Sidebar")
+            T3SidebarToggleButton(
+                isSidebarVisible: isSidebarVisible,
+                showActiveHighlight: false,
+                activeTab: .queue,
+                queueBadgeCount: queueBadgeCount,
+                accessibilityLabel: isSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
+                onToggleSidebar: onToggleSidebar,
+                onSelectWorkspaceTab: onSelectWorkspaceTab
+            )
             .accessibilityIdentifier("revue.workQueue.sidebarToggle")
 
             Text("New thread")

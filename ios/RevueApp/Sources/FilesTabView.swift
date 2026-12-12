@@ -33,6 +33,9 @@ struct FilesTabView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @Binding var serverURL: String
+    @Binding var isSidebarVisible: Bool
+    var queueBadgeCount: Int = 0
+    let onSelectTab: @MainActor (RevueWorkspaceTab) -> Void
     var isTabActive: Bool = true
     let onOpenReviewById: @MainActor (String) -> Void
 
@@ -46,10 +49,16 @@ struct FilesTabView: View {
 
     init(
         serverURL: Binding<String>,
+        isSidebarVisible: Binding<Bool>,
+        queueBadgeCount: Int = 0,
+        onSelectTab: @escaping @MainActor (RevueWorkspaceTab) -> Void,
         isTabActive: Bool = true,
         onOpenReviewById: @escaping @MainActor (String) -> Void
     ) {
         _serverURL = serverURL
+        _isSidebarVisible = isSidebarVisible
+        self.queueBadgeCount = queueBadgeCount
+        self.onSelectTab = onSelectTab
         self.isTabActive = isTabActive
         self.onOpenReviewById = onOpenReviewById
         let initialURL = serverURL.wrappedValue
@@ -77,7 +86,6 @@ struct FilesTabView: View {
     @State private var fileTask: Task<Void, Never>? = nil
 
     // Split-pane, filter, sort & search state
-    @State private var isSidebarVisible: Bool = true
     @State private var selectedFilter: FileBrowserFilter = .all
     @State private var selectedSort: FileBrowserSort = .name
     @State private var isSearchVisible: Bool = false
@@ -227,14 +235,19 @@ struct FilesTabView: View {
                     Task { await loadDirectory(path: currentPath, fallbackToRootOnFailure: false, silent: true) }
                 }
             }
+            .onChange(of: isTabActive) { _, active in
+                if !active {
+                    isSearchFocused = false
+                }
+            }
     }
 
     // MARK: - Responsive Split-Pane Shell
 
     private var splitShell: some View {
         GeometryReader { geo in
-            let isWide = geo.size.width >= 640
-            let sidebarWidth = min(max(geo.size.width * 0.36, 272), 336)
+            let isWide = geo.size.width >= T3SplitLayout.wideThreshold
+            let sidebarWidth = T3SplitLayout.sidebarWidth(for: geo.size.width)
 
             Group {
                 if isWide {
@@ -268,7 +281,7 @@ struct FilesTabView: View {
                                 }
 
                             sidebarPane(collapseAfterFileSelect: true)
-                                .frame(width: min(geo.size.width * 0.85, 316))
+                                .frame(width: T3SplitLayout.compactDrawerWidth(for: geo.size.width))
                                 .overlay(alignment: .trailing) {
                                     Rectangle()
                                         .fill(T3QueuePalette.hairline)
@@ -291,6 +304,12 @@ struct FilesTabView: View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
                 sidebarHeader
+
+                T3WorkspaceSwitcherPill(
+                    selectedTab: .files,
+                    queueBadgeCount: queueBadgeCount,
+                    onSelectTab: onSelectTab
+                )
 
                 if isSearchVisible || !searchText.isEmpty {
                     sidebarSearchBar
@@ -324,16 +343,10 @@ struct FilesTabView: View {
             Button {
                 navigateToDirectory(listing?.rootPath ?? "", clearFile: true)
             } label: {
-                HStack(spacing: 5) {
-                    Text("Revue")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(T3QueuePalette.textPrimary)
-                    Text("Files")
-                        .font(.system(size: 18, weight: .regular))
-                        .foregroundStyle(T3QueuePalette.textSecondary)
-                }
-                .lineLimit(1)
-                .minimumScaleFactor(0.84)
+                Text("Revue")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(T3QueuePalette.textPrimary)
+                    .lineLimit(1)
             }
             .buttonStyle(.plain)
 
@@ -384,7 +397,7 @@ struct FilesTabView: View {
         }
         .padding(.horizontal, 14)
         .padding(.top, 10)
-        .padding(.bottom, 9)
+        .padding(.bottom, 8)
     }
 
     private var sidebarSearchBar: some View {
@@ -1093,7 +1106,9 @@ struct FilesTabView: View {
                 isLoadingMoreLines: isLoadingMoreLines,
                 isSidebarVisible: isSidebarVisible,
                 isReviewActionBusy: openFile.gitProject.map { busyReviewRepoPath == $0.repoPath } ?? false,
+                queueBadgeCount: queueBadgeCount,
                 onToggleSidebar: toggleSidebar,
+                onSelectWorkspaceTab: onSelectTab,
                 onRefresh: {
                     Task { await reloadOpenFile() }
                 },
@@ -1224,14 +1239,15 @@ struct FilesTabView: View {
 
     private func overviewTopHeaderBar(title: String) -> some View {
         HStack(spacing: 10) {
-            T3CircleIconButton(
-                systemImage: "sidebar.left",
-                size: 36,
-                isActive: isSidebarVisible
-            ) {
-                toggleSidebar()
-            }
-            .accessibilityLabel(isSidebarVisible ? "Hide Files Sidebar" : "Show Files Sidebar")
+            T3SidebarToggleButton(
+                isSidebarVisible: isSidebarVisible,
+                showActiveHighlight: true,
+                activeTab: .files,
+                queueBadgeCount: queueBadgeCount,
+                accessibilityLabel: isSidebarVisible ? "Hide Files Sidebar" : "Show Files Sidebar",
+                onToggleSidebar: toggleSidebar,
+                onSelectWorkspaceTab: onSelectTab
+            )
             .accessibilityIdentifier("revue.files.overviewSidebarButton")
 
             HStack(spacing: 6) {

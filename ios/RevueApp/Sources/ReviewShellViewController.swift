@@ -82,11 +82,13 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private var isSplitSidebarVisible: Bool
     private var isEmbeddedTabActive: Bool
     private var onToggleSplitSidebar: (@MainActor () -> Void)?
+    private var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)?
     private var onSelectReviewById: (@MainActor (String) -> Void)?
     private var onNextInQueue: (@MainActor () -> Void)?
     private var onMarkDoneAndNext: (@MainActor () -> Void)?
     private var onReviewMutated: (@MainActor () -> Void)?
     private var embeddedQueueItems: [EmbeddedQueueMenuItem] = []
+    private var queueBadgeCount: Int = 0
     private var appliedPreferencesVersion: Int = 0
     private var lastQueueMenuSignature: String = ""
 
@@ -291,8 +293,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         isSplitSidebarVisible: Bool = false,
         isTabActive: Bool = true,
         queueItems: [EmbeddedQueueMenuItem] = [],
+        queueBadgeCount: Int = 0,
         preferencesVersion: Int = 0,
         onToggleSplitSidebar: (@MainActor () -> Void)? = nil,
+        onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil,
         onSelectReviewById: (@MainActor (String) -> Void)? = nil,
         onNextInQueue: (@MainActor () -> Void)? = nil,
         onMarkDoneAndNext: (@MainActor () -> Void)? = nil,
@@ -309,8 +313,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         self.isSplitSidebarVisible = isSplitSidebarVisible
         self.isEmbeddedTabActive = isTabActive
         self.embeddedQueueItems = queueItems
+        self.queueBadgeCount = queueBadgeCount
         self.appliedPreferencesVersion = preferencesVersion
         self.onToggleSplitSidebar = onToggleSplitSidebar
+        self.onSelectWorkspaceTab = onSelectWorkspaceTab
         self.onSelectReviewById = onSelectReviewById
         self.onNextInQueue = onNextInQueue
         self.onMarkDoneAndNext = onMarkDoneAndNext
@@ -394,14 +400,18 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         isSidebarVisible: Bool,
         isTabActive: Bool,
         queueItems: [EmbeddedQueueMenuItem],
+        queueBadgeCount: Int = 0,
         preferencesVersion: Int,
         onToggleSidebar: (@MainActor () -> Void)?,
+        onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil,
         onSelectReviewById: (@MainActor (String) -> Void)?,
         onNextInQueue: (@MainActor () -> Void)?,
         onMarkDoneAndNext: (@MainActor () -> Void)?,
         onReviewMutated: (@MainActor () -> Void)?
     ) {
+        let workspaceChanged = (self.onSelectWorkspaceTab == nil) != (onSelectWorkspaceTab == nil)
         self.onToggleSplitSidebar = onToggleSidebar
+        self.onSelectWorkspaceTab = onSelectWorkspaceTab
         self.onSelectReviewById = onSelectReviewById
         self.onNextInQueue = onNextInQueue
         self.onMarkDoneAndNext = onMarkDoneAndNext
@@ -413,7 +423,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         if self.isEmbeddedTabActive != isTabActive {
             self.isEmbeddedTabActive = isTabActive
+            if isViewLoaded && embeddedInSplitView {
+                view.isHidden = !isTabActive
+                view.isUserInteractionEnabled = isTabActive
+            }
             if isTabActive {
+                if isViewLoaded {
+                    requestFrameRelayout()
+                }
                 if isViewLoaded && liveDetail != nil {
                     scheduleForegroundSync()
                 }
@@ -427,8 +444,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 foregroundSyncTask = nil
             }
         }
-        if self.embeddedQueueItems != queueItems {
-            self.embeddedQueueItems = queueItems
+        let queueChanged = (self.embeddedQueueItems != queueItems)
+            || (self.queueBadgeCount != queueBadgeCount)
+            || workspaceChanged
+        self.embeddedQueueItems = queueItems
+        self.queueBadgeCount = queueBadgeCount
+        if queueChanged || lastQueueMenuSignature.isEmpty {
             updateSplitSidebarQuickMenu()
         }
         if preferencesVersion != appliedPreferencesVersion {
@@ -514,6 +535,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     override func viewDidLoad() {
         super.viewDidLoad()
         buildUI()
+        if embeddedInSplitView {
+            view.isHidden = !isEmbeddedTabActive
+            view.isUserInteractionEnabled = isEmbeddedTabActive
+        }
         foregroundSyncState = AppForegroundSyncState(isForeground: UIApplication.shared.applicationState != .background)
         NotificationCenter.default.addObserver(
             self,
@@ -3841,13 +3866,31 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private func updateSplitSidebarQuickMenu() {
         guard embeddedInSplitView else { return }
         let isLiveReview = (target.liveSummary != nil)
+        let hasWorkspaceSwitcher = (onSelectWorkspaceTab != nil)
         let sig = embeddedQueueItems
             .map { "\($0.id)|\($0.position)|\($0.isCurrent)|\($0.hasActiveAgents)|\($0.repoName)|\($0.branch)" }
-            .joined(separator: ";") + "|live=\(isLiveReview)"
+            .joined(separator: ";") + "|live=\(isLiveReview)|ws=\(hasWorkspaceSwitcher)|q=\(queueBadgeCount)"
         guard sig != lastQueueMenuSignature else { return }
         lastQueueMenuSignature = sig
 
         var sections: [UIMenuElement] = []
+
+        if hasWorkspaceSwitcher {
+            let workspaceActions: [UIAction] = RevueWorkspaceTab.allCases.map { tab in
+                let title = (tab == .queue && queueBadgeCount > 0)
+                    ? "\(tab.title) (\(queueBadgeCount))"
+                    : tab.title
+                let isCurrent = (tab == .reviews)
+                return UIAction(
+                    title: title,
+                    image: UIImage(systemName: tab.systemImage),
+                    state: isCurrent ? .on : .off
+                ) { [weak self] _ in
+                    self?.onSelectWorkspaceTab?(tab)
+                }
+            }
+            sections.append(UIMenu(title: "Workspaces", options: .displayInline, children: workspaceActions))
+        }
 
         var navActions: [UIAction] = []
         if embeddedQueueItems.count > 1 || (embeddedQueueItems.count == 1 && !embeddedQueueItems[0].isCurrent) {
@@ -4015,6 +4058,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if embeddedInSplitView && !isEmbeddedTabActive {
+            return false
+        }
         if gestureRecognizer === leftEdgePanGesture {
             return !preferences.showThumbRail && !isNavigatorOpen && !edgeAuditEnabled && state.screen == .code
         }

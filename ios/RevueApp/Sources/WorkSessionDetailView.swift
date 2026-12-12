@@ -14,11 +14,13 @@ struct WorkSessionDetailView: View {
     var embeddedInSplitView: Bool = true
     var isSidebarVisible: Bool = true
     var isVisibleInTab: Bool = true
+    var queueBadgeCount: Int = 0
     var isQueuePaused: Bool = false
     var isQueueActionBusy: Bool = false
     var canMoveQueueUp: Bool = false
     var canMoveQueueDown: Bool = false
     var onToggleSidebar: (@MainActor () -> Void)? = nil
+    var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
     var onMoveQueueUp: (@MainActor () -> Void)? = nil
     var onMoveQueueDown: (@MainActor () -> Void)? = nil
     var onEditQueuedSession: (@MainActor (WorkSession) -> Void)? = nil
@@ -64,11 +66,13 @@ struct WorkSessionDetailView: View {
         embeddedInSplitView: Bool = true,
         isSidebarVisible: Bool = true,
         isVisibleInTab: Bool = true,
+        queueBadgeCount: Int = 0,
         isQueuePaused: Bool = false,
         isQueueActionBusy: Bool = false,
         canMoveQueueUp: Bool = false,
         canMoveQueueDown: Bool = false,
         onToggleSidebar: (@MainActor () -> Void)? = nil,
+        onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil,
         onMoveQueueUp: (@MainActor () -> Void)? = nil,
         onMoveQueueDown: (@MainActor () -> Void)? = nil,
         onEditQueuedSession: (@MainActor (WorkSession) -> Void)? = nil,
@@ -83,11 +87,13 @@ struct WorkSessionDetailView: View {
         self.embeddedInSplitView = embeddedInSplitView
         self.isSidebarVisible = isSidebarVisible
         self.isVisibleInTab = isVisibleInTab
+        self.queueBadgeCount = queueBadgeCount
         self.isQueuePaused = isQueuePaused
         self.isQueueActionBusy = isQueueActionBusy
         self.canMoveQueueUp = canMoveQueueUp
         self.canMoveQueueDown = canMoveQueueDown
         self.onToggleSidebar = onToggleSidebar
+        self.onSelectWorkspaceTab = onSelectWorkspaceTab
         self.onMoveQueueUp = onMoveQueueUp
         self.onMoveQueueDown = onMoveQueueDown
         self.onEditQueuedSession = onEditQueuedSession
@@ -159,6 +165,12 @@ struct WorkSessionDetailView: View {
         .onDisappear {
             speech.stopRecording()
         }
+        .onChange(of: isVisibleInTab) { _, visible in
+            if !visible {
+                speech.stopRecording()
+                isComposerFocused = false
+            }
+        }
         .task(id: "\(session.id):\(appLifecycle.foregroundGeneration):\(pollGeneration):\(isVisibleInTab && appLifecycle.isForeground):\(session.isQueued && !isQueuePaused)") {
             guard isVisibleInTab && appLifecycle.isForeground else { return }
             await syncAndPollSession()
@@ -171,14 +183,15 @@ struct WorkSessionDetailView: View {
     private var topHeaderBar: some View {
         HStack(spacing: 10) {
             if let onToggleSidebar {
-                T3CircleIconButton(
-                    systemImage: "sidebar.left",
-                    size: 36,
-                    isActive: false
-                ) {
-                    onToggleSidebar()
-                }
-                .accessibilityLabel(isSidebarVisible ? "Hide Sidebar" : "Show Sidebar")
+                T3SidebarToggleButton(
+                    isSidebarVisible: isSidebarVisible,
+                    showActiveHighlight: false,
+                    activeTab: .queue,
+                    queueBadgeCount: queueBadgeCount,
+                    accessibilityLabel: isSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
+                    onToggleSidebar: onToggleSidebar,
+                    onSelectWorkspaceTab: onSelectWorkspaceTab
+                )
             }
 
             VStack(alignment: .leading, spacing: 1) {

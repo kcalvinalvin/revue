@@ -19,6 +19,8 @@ struct WorkQueueTabView: View {
 
     @Binding var serverURL: String
     @Binding var activeBadgeCount: Int
+    @Binding var isSidebarVisible: Bool
+    let onSelectTab: @MainActor (RevueWorkspaceTab) -> Void
     var isTabActive: Bool = true
     let onOpenReviewById: @MainActor (String) -> Void
 
@@ -33,7 +35,6 @@ struct WorkQueueTabView: View {
 
     // Layout & sidebar navigation
     @State private var selection: QueueSelection = .newThread
-    @State private var isSidebarVisible: Bool = true
     @State private var selectedFilter: WorkSessionFilter = .all
     @State private var selectedRepoPathFilter: String? = nil
     @State private var selectedBackendFilter: String? = nil
@@ -68,11 +69,15 @@ struct WorkQueueTabView: View {
     init(
         serverURL: Binding<String>,
         activeBadgeCount: Binding<Int>,
+        isSidebarVisible: Binding<Bool>,
+        onSelectTab: @escaping @MainActor (RevueWorkspaceTab) -> Void,
         isTabActive: Bool = true,
         onOpenReviewById: @escaping @MainActor (String) -> Void
     ) {
         _serverURL = serverURL
         _activeBadgeCount = activeBadgeCount
+        _isSidebarVisible = isSidebarVisible
+        self.onSelectTab = onSelectTab
         self.isTabActive = isTabActive
         self.onOpenReviewById = onOpenReviewById
 
@@ -330,12 +335,17 @@ struct WorkQueueTabView: View {
                     consecutiveFailures = ok ? 0 : (consecutiveFailures + 1)
                 }
             }
+            .onChange(of: isTabActive) { _, active in
+                if !active {
+                    isSearchFocused = false
+                }
+            }
     }
 
     private var splitShell: some View {
         GeometryReader { geo in
-            let isWide = geo.size.width >= 640
-            let sidebarWidth = min(max(geo.size.width * 0.375, 276), 340)
+            let isWide = geo.size.width >= T3SplitLayout.wideThreshold
+            let sidebarWidth = T3SplitLayout.sidebarWidth(for: geo.size.width)
 
             Group {
                 if isWide {
@@ -369,7 +379,7 @@ struct WorkQueueTabView: View {
                                 }
 
                             sidebarPane(collapseAfterSelect: true)
-                                .frame(width: min(geo.size.width * 0.84, 312))
+                                .frame(width: T3SplitLayout.compactDrawerWidth(for: geo.size.width))
                                 .overlay(alignment: .trailing) {
                                     Rectangle()
                                         .fill(T3QueuePalette.hairline)
@@ -392,6 +402,12 @@ struct WorkQueueTabView: View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
                 sidebarHeader(collapseAfterSelect: collapseAfterSelect)
+
+                T3WorkspaceSwitcherPill(
+                    selectedTab: .queue,
+                    queueBadgeCount: activeBadgeCount,
+                    onSelectTab: onSelectTab
+                )
 
                 if isSearchVisible || !searchText.isEmpty {
                     sidebarSearchBar
@@ -418,13 +434,10 @@ struct WorkQueueTabView: View {
 
     private func sidebarHeader(collapseAfterSelect: Bool) -> some View {
         HStack(spacing: 6) {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Text("Revue")
                     .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(T3QueuePalette.textPrimary)
-                Text("Queue")
-                    .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(T3QueuePalette.textSecondary)
 
                 if isLoading && (!sessions.isEmpty || !repos.isEmpty) {
                     ProgressView()
@@ -493,7 +506,7 @@ struct WorkQueueTabView: View {
         }
         .padding(.horizontal, 14)
         .padding(.top, 10)
-        .padding(.bottom, 10)
+        .padding(.bottom, 8)
     }
 
     private var sidebarSearchBar: some View {
@@ -1328,6 +1341,8 @@ struct WorkQueueTabView: View {
             activeCount: totalRunningCount,
             queuedCount: totalQueuedCount,
             isSidebarVisible: isSidebarVisible,
+            isVisibleInTab: isTabActive,
+            queueBadgeCount: activeBadgeCount,
             selectedRepo: $draftSelectedRepo,
             workspaceMode: $draftWorkspaceMode,
             availableRefs: $draftAvailableRefs,
@@ -1345,6 +1360,7 @@ struct WorkQueueTabView: View {
                     isSidebarVisible.toggle()
                 }
             },
+            onSelectWorkspaceTab: onSelectTab,
             onOpenRepoPicker: {
                 showRepoPickerSheet = true
             },
@@ -1396,6 +1412,7 @@ struct WorkQueueTabView: View {
             embeddedInSplitView: true,
             isSidebarVisible: isSidebarVisible,
             isVisibleInTab: isTabActive,
+            queueBadgeCount: activeBadgeCount,
             isQueuePaused: queuePaused,
             isQueueActionBusy: busySessionID != nil,
             canMoveQueueUp: canUp,
@@ -1405,6 +1422,7 @@ struct WorkQueueTabView: View {
                     isSidebarVisible.toggle()
                 }
             },
+            onSelectWorkspaceTab: onSelectTab,
             onMoveQueueUp: moveUpHandler,
             onMoveQueueDown: moveDownHandler,
             onEditQueuedSession: { target in

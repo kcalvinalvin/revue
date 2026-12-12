@@ -1,21 +1,15 @@
 import RevueCore
 import SwiftUI
+import UIKit
 
-/// Root tab shell giving Revue three cohesive T3-Code-style split-pane workspaces:
-/// 1. Reviews — split-pane Review Queue sidebar + live code review reader
-/// 2. Files — split-pane server directory & file browser with native code/Markdown/image viewing and one-tap Git project review
-/// 3. Queue — split-pane Work Queue for starting/queuing new feature sessions
 @MainActor
 struct MainTabView: View {
-    private enum RootTab: Hashable {
-        case reviews
-        case files
-        case queue
-    }
-
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var selectedTab: RootTab = .reviews
+    @State private var selectedTab: RevueWorkspaceTab = .reviews
+    // Keep visited workspaces mounted to preserve reader position and drafts.
+    @State private var mountedTabs: Set<RevueWorkspaceTab> = [.reviews]
+    @State private var isSidebarVisible: Bool = true
     @State private var serverURL: String
     @State private var queueBadgeCount: Int
     @State private var reviewsRefreshTick: Int = 0
@@ -30,46 +24,19 @@ struct MainTabView: View {
     }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
-            InboxView(
-                serverURL: $serverURL,
-                requestedReviewID: $requestedReviewID,
-                isTabActive: selectedTab == .reviews,
-                refreshTick: reviewsRefreshTick
-            )
-            .tabItem {
-                Label("Reviews", systemImage: "doc.text.magnifyingglass")
-            }
-            .tag(RootTab.reviews)
-
-            FilesTabView(
-                serverURL: $serverURL,
-                isTabActive: selectedTab == .files,
-                onOpenReviewById: { reviewID in
-                    requestedReviewID = reviewID
-                    selectedTab = .reviews
+        ZStack {
+            ForEach(RevueWorkspaceTab.allCases) { tab in
+                if mountedTabs.contains(tab) {
+                    workspace(tab)
+                        .opacity(selectedTab == tab ? 1 : 0)
+                        .allowsHitTesting(selectedTab == tab)
+                        .accessibilityHidden(selectedTab != tab)
+                        .zIndex(selectedTab == tab ? 1 : 0)
                 }
-            )
-            .tabItem {
-                Label("Files", systemImage: "folder.fill")
             }
-            .tag(RootTab.files)
-
-            WorkQueueTabView(
-                serverURL: $serverURL,
-                activeBadgeCount: $queueBadgeCount,
-                isTabActive: selectedTab == .queue,
-                onOpenReviewById: { reviewID in
-                    requestedReviewID = reviewID
-                    selectedTab = .reviews
-                }
-            )
-            .tabItem {
-                Label("Queue", systemImage: "square.stack.3d.up.fill")
-            }
-            .badge(queueBadgeCount)
-            .tag(RootTab.queue)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(T3QueuePalette.canvasBackground.ignoresSafeArea())
         .tint(T3QueuePalette.accentBlue)
         .preferredColorScheme(.dark)
         .onChange(of: selectedTab) { _, newTab in
@@ -81,8 +48,8 @@ struct MainTabView: View {
             queueBadgeCount = LocalSnapshotCache.shared.loadWorkSessions(for: newURL)
                 .map { WorkSessionQueueHelper.activeBadgeCount(from: $0.sessions) } ?? 0
         }
-        .task(id: "\(serverURL):\(scenePhase == .active):\(selectedTab == .reviews)") {
-            guard scenePhase == .active, selectedTab == .reviews else { return }
+        .task(id: "\(serverURL):\(scenePhase == .active):\(selectedTab.rawValue)") {
+            guard scenePhase == .active, selectedTab != .queue else { return }
             let initialOK = await refreshQueueBadge()
             var consecutiveFailures = initialOK ? 0 : 1
             while !Task.isCancelled && queueBadgeCount > 0 {
@@ -92,7 +59,7 @@ struct MainTabView: View {
                     maxNs: 30_000_000_000
                 )
                 try? await Task.sleep(nanoseconds: delayNs)
-                guard !Task.isCancelled, scenePhase == .active, selectedTab == .reviews else {
+                guard !Task.isCancelled, scenePhase == .active, selectedTab != .queue else {
                     break
                 }
                 if queueBadgeCount > 0 {
@@ -103,13 +70,64 @@ struct MainTabView: View {
         }
     }
 
+    @ViewBuilder
+    private func workspace(_ tab: RevueWorkspaceTab) -> some View {
+        switch tab {
+        case .reviews:
+            InboxView(
+                serverURL: $serverURL,
+                requestedReviewID: $requestedReviewID,
+                isSidebarVisible: $isSidebarVisible,
+                queueBadgeCount: queueBadgeCount,
+                onSelectTab: selectTab,
+                isTabActive: selectedTab == .reviews,
+                refreshTick: reviewsRefreshTick
+            )
+        case .files:
+            FilesTabView(
+                serverURL: $serverURL,
+                isSidebarVisible: $isSidebarVisible,
+                queueBadgeCount: queueBadgeCount,
+                onSelectTab: selectTab,
+                isTabActive: selectedTab == .files,
+                onOpenReviewById: openReview
+            )
+        case .queue:
+            WorkQueueTabView(
+                serverURL: $serverURL,
+                activeBadgeCount: $queueBadgeCount,
+                isSidebarVisible: $isSidebarVisible,
+                onSelectTab: selectTab,
+                isTabActive: selectedTab == .queue,
+                onOpenReviewById: openReview
+            )
+        }
+    }
+
+    private func openReview(_ reviewID: String) {
+        requestedReviewID = reviewID
+        selectTab(.reviews)
+    }
+
+    private func selectTab(_ nextTab: RevueWorkspaceTab) {
+        guard selectedTab != nextTab else { return }
+        mountedTabs.insert(nextTab)
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
+        selectedTab = nextTab
+    }
+
     @discardableResult
     private func refreshQueueBadge() async -> Bool {
         let requestedURL = serverURL
         let client = RevueAPIClient(baseURLString: requestedURL)
         if let res = try? await client.listWorkSessions() {
+            guard !Task.isCancelled, serverURL == requestedURL else { return false }
             LocalSnapshotCache.shared.saveWorkSessions(res, for: requestedURL)
-            guard serverURL == requestedURL else { return false }
             let nextCount = WorkSessionQueueHelper.activeBadgeCount(from: res.sessions)
             if queueBadgeCount != nextCount {
                 queueBadgeCount = nextCount

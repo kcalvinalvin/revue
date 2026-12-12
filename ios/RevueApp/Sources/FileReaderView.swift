@@ -14,6 +14,7 @@ final class FileCodeCanvasViewController: UIViewController, CodeCanvasDelegate {
     private var findHighlightedLineNo: Int?
     private var tappedLineNo: Int?
     private var lastScrollRequestToken: Int = 0
+    private var isTabActive: Bool
     private var onPinchFontDelta: (@MainActor (Int) -> Void)?
 
     private var displayMap: DisplayMap?
@@ -31,6 +32,7 @@ final class FileCodeCanvasViewController: UIViewController, CodeCanvasDelegate {
         themeName: String,
         highlightedLineNo: Int?,
         scrollRequestToken: Int,
+        isTabActive: Bool = true,
         onPinchFontDelta: (@MainActor (Int) -> Void)?
     ) {
         self.file = file
@@ -38,6 +40,7 @@ final class FileCodeCanvasViewController: UIViewController, CodeCanvasDelegate {
         self.themeName = themeName
         self.findHighlightedLineNo = highlightedLineNo
         self.lastScrollRequestToken = scrollRequestToken
+        self.isTabActive = isTabActive
         self.onPinchFontDelta = onPinchFontDelta
         super.init(nibName: nil, bundle: nil)
     }
@@ -50,6 +53,8 @@ final class FileCodeCanvasViewController: UIViewController, CodeCanvasDelegate {
         super.viewDidLoad()
         let palette = ThemePalette.forName(themeName)
         view.backgroundColor = palette.background
+        view.isHidden = !isTabActive
+        view.isUserInteractionEnabled = isTabActive
 
         codeCanvas.canvasDelegate = self
         codeCanvas.frame = view.bounds
@@ -78,6 +83,7 @@ final class FileCodeCanvasViewController: UIViewController, CodeCanvasDelegate {
         themeName: String,
         highlightedLineNo: Int?,
         scrollRequestToken: Int,
+        isTabActive: Bool = true,
         onPinchFontDelta: (@MainActor (Int) -> Void)?
     ) {
         let pathChanged = (self.file.path != file.path)
@@ -88,12 +94,14 @@ final class FileCodeCanvasViewController: UIViewController, CodeCanvasDelegate {
         let themeChanged = (self.themeName != themeName)
         let highlightChanged = (self.findHighlightedLineNo != highlightedLineNo)
         let shouldJump = (scrollRequestToken != lastScrollRequestToken)
+        let tabActiveChanged = (self.isTabActive != isTabActive)
 
         self.file = file
         self.fontSizePt = fontSizePt
         self.themeName = themeName
         self.findHighlightedLineNo = highlightedLineNo
         self.lastScrollRequestToken = scrollRequestToken
+        self.isTabActive = isTabActive
         self.onPinchFontDelta = onPinchFontDelta
 
         if pathChanged {
@@ -104,6 +112,14 @@ final class FileCodeCanvasViewController: UIViewController, CodeCanvasDelegate {
         }
 
         guard isViewLoaded else { return }
+
+        if tabActiveChanged {
+            view.isHidden = !isTabActive
+            view.isUserInteractionEnabled = isTabActive
+            if isTabActive {
+                view.setNeedsLayout()
+            }
+        }
 
         if themeChanged {
             view.backgroundColor = ThemePalette.forName(themeName).background
@@ -275,6 +291,7 @@ private struct FileCodeCanvasRepresentable: UIViewControllerRepresentable {
     let themeName: String
     let highlightedLineNo: Int?
     let scrollRequestToken: Int
+    let isTabActive: Bool
     let onPinchFontDelta: @MainActor (Int) -> Void
 
     func makeUIViewController(context: Context) -> FileCodeCanvasViewController {
@@ -284,6 +301,7 @@ private struct FileCodeCanvasRepresentable: UIViewControllerRepresentable {
             themeName: themeName,
             highlightedLineNo: highlightedLineNo,
             scrollRequestToken: scrollRequestToken,
+            isTabActive: isTabActive,
             onPinchFontDelta: onPinchFontDelta
         )
     }
@@ -295,6 +313,7 @@ private struct FileCodeCanvasRepresentable: UIViewControllerRepresentable {
             themeName: themeName,
             highlightedLineNo: highlightedLineNo,
             scrollRequestToken: scrollRequestToken,
+            isTabActive: isTabActive,
             onPinchFontDelta: onPinchFontDelta
         )
     }
@@ -610,8 +629,10 @@ struct FileReaderPane: View {
     let isLoadingMoreLines: Bool
     let isSidebarVisible: Bool
     let isReviewActionBusy: Bool
+    var queueBadgeCount: Int = 0
 
     let onToggleSidebar: @MainActor () -> Void
+    var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
     let onRefresh: @MainActor () -> Void
     let onLoadMoreLines: @MainActor () -> Void
     let onRevealContainingFolder: @MainActor () -> Void
@@ -673,6 +694,8 @@ struct FileReaderPane: View {
         .onChange(of: isTabActive) { _, active in
             if active {
                 syncSavedPreferences()
+            } else {
+                isFindFocused = false
             }
         }
         .onAppear {
@@ -685,14 +708,15 @@ struct FileReaderPane: View {
 
     private var topHeaderBar: some View {
         HStack(spacing: 9) {
-            T3CircleIconButton(
-                systemImage: "sidebar.left",
-                size: 36,
-                isActive: isSidebarVisible
-            ) {
-                onToggleSidebar()
-            }
-            .accessibilityLabel(isSidebarVisible ? "Hide Files Sidebar" : "Show Files Sidebar")
+            T3SidebarToggleButton(
+                isSidebarVisible: isSidebarVisible,
+                showActiveHighlight: true,
+                activeTab: .files,
+                queueBadgeCount: queueBadgeCount,
+                accessibilityLabel: isSidebarVisible ? "Hide Files Sidebar" : "Show Files Sidebar",
+                onToggleSidebar: onToggleSidebar,
+                onSelectWorkspaceTab: onSelectWorkspaceTab
+            )
             .accessibilityIdentifier("revue.files.readerSidebarButton")
 
             VStack(alignment: .leading, spacing: 1.5) {
@@ -1080,6 +1104,7 @@ struct FileReaderPane: View {
                 themeName: themeName,
                 highlightedLineNo: highlightedLineNo,
                 scrollRequestToken: scrollRequestToken,
+                isTabActive: isTabActive,
                 onPinchFontDelta: { delta in
                     adjustFontSize(delta: delta)
                 }

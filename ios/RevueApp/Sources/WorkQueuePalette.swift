@@ -191,3 +191,150 @@ struct T3FilterChipLabel: View {
         )
     }
 }
+
+enum RevueWorkspaceTab: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case reviews
+    case files
+    case queue
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .reviews: return "Reviews"
+        case .files: return "Files"
+        case .queue: return "Queue"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .reviews: return "doc.text.magnifyingglass"
+        case .files: return "folder.fill"
+        case .queue: return "square.stack.3d.up.fill"
+        }
+    }
+}
+
+enum T3SplitLayout {
+    static let wideThreshold: CGFloat = 640
+
+    static func sidebarWidth(for totalWidth: CGFloat) -> CGFloat {
+        min(max(totalWidth * 0.36, 272), 332)
+    }
+
+    static func compactDrawerWidth(for totalWidth: CGFloat) -> CGFloat {
+        min(totalWidth * 0.84, 314)
+    }
+}
+
+@MainActor
+struct T3WorkspaceSwitcherPill: View {
+    let selectedTab: RevueWorkspaceTab
+    var queueBadgeCount: Int = 0
+    let onSelectTab: @MainActor (RevueWorkspaceTab) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(RevueWorkspaceTab.allCases) { tab in
+                segmentButton(for: tab)
+            }
+        }
+        .padding(3)
+        .background(T3QueuePalette.secondarySurface)
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(T3QueuePalette.border, lineWidth: 1)
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    private func segmentButton(for tab: RevueWorkspaceTab) -> some View {
+        let isSelected = (selectedTab == tab)
+        let badge = (tab == .queue) ? queueBadgeCount : 0
+        return Button {
+            onSelectTab(tab)
+        } label: {
+            HStack(spacing: 4) {
+                Text(tab.title)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? T3QueuePalette.accentBlue : T3QueuePalette.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                if badge > 0 {
+                    Text("\(badge)")
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.black.opacity(0.92))
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(T3QueuePalette.accentBlue)
+                        .clipShape(Capsule())
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 28)
+            .background(
+                Capsule()
+                    .fill(isSelected ? T3QueuePalette.accentBlue.opacity(0.16) : Color.clear)
+            )
+            .overlay(
+                Capsule()
+                    .stroke(isSelected ? T3QueuePalette.accentBlue.opacity(0.42) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(badge > 0 ? "\(tab.title), \(badge) active" : tab.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("revue.workspaceTab.\(tab.rawValue)")
+    }
+}
+
+@MainActor
+struct T3SidebarToggleButton: View {
+    let isSidebarVisible: Bool
+    var showActiveHighlight: Bool = true
+    var activeTab: RevueWorkspaceTab = .reviews
+    var queueBadgeCount: Int = 0
+    let accessibilityLabel: String
+    let onToggleSidebar: @MainActor () -> Void
+    var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
+
+    var body: some View {
+        let button = T3CircleIconButton(
+            systemImage: "sidebar.left",
+            size: 36,
+            isActive: showActiveHighlight && isSidebarVisible
+        ) {
+            onToggleSidebar()
+        }
+        .accessibilityLabel(accessibilityLabel)
+
+        if let onSelectWorkspaceTab {
+            button.contextMenu {
+                Section("Workspaces") {
+                    ForEach(RevueWorkspaceTab.allCases) { tab in
+                        Button {
+                            onSelectWorkspaceTab(tab)
+                        } label: {
+                            let labelTitle = (tab == .queue && queueBadgeCount > 0)
+                                ? "\(tab.title) (\(queueBadgeCount))"
+                                : tab.title
+                            if tab == activeTab {
+                                Label(labelTitle, systemImage: "checkmark")
+                            } else {
+                                Label(labelTitle, systemImage: tab.systemImage)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            button
+        }
+    }
+}

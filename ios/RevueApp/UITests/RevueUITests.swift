@@ -6,6 +6,27 @@ import XCTest
 /// self-contained Peek card, opens the slide-over Navigator drawer, and steps commits.
 final class RevueUITests: XCTestCase {
     @MainActor
+    func testWorkspaceSwitchPreservesQueueDraft() {
+        let app = XCUIApplication()
+        app.launch()
+
+        let queue = app.buttons["revue.workspaceTab.queue"]
+        XCTAssertTrue(queue.waitForExistence(timeout: 5))
+        queue.tap()
+        app.buttons["revue.workQueue.sidebarToggle"].tap()
+
+        let prompt = app.descendants(matching: .any)["revue.newSession.promptEditor"]
+        prompt.tap()
+        prompt.typeText("Review the parser")
+        app.buttons["revue.workQueue.sidebarToggle"].press(forDuration: 1)
+        app.buttons["Files"].tap()
+
+        app.buttons["revue.files.overviewSidebarButton"].tap()
+        queue.tap()
+        XCTAssertEqual(prompt.value as? String, "Review the parser")
+    }
+
+    @MainActor
     func testStage1TapAndScreenshot() throws {
         let app = XCUIApplication()
         app.launch()

@@ -36,6 +36,9 @@ struct InboxView: View {
 
     @Binding var serverURL: String
     @Binding var requestedReviewID: String?
+    @Binding var isSidebarVisible: Bool
+    var queueBadgeCount: Int = 0
+    let onSelectTab: @MainActor (RevueWorkspaceTab) -> Void
     var isTabActive: Bool = true
     var refreshTick: Int = 0
 
@@ -52,11 +55,17 @@ struct InboxView: View {
     init(
         serverURL: Binding<String>,
         requestedReviewID: Binding<String?>,
+        isSidebarVisible: Binding<Bool>,
+        queueBadgeCount: Int = 0,
+        onSelectTab: @escaping @MainActor (RevueWorkspaceTab) -> Void,
         isTabActive: Bool = true,
         refreshTick: Int = 0
     ) {
         _serverURL = serverURL
         _requestedReviewID = requestedReviewID
+        _isSidebarVisible = isSidebarVisible
+        self.queueBadgeCount = queueBadgeCount
+        self.onSelectTab = onSelectTab
         self.isTabActive = isTabActive
         self.refreshTick = refreshTick
         let initialURL = serverURL.wrappedValue
@@ -66,7 +75,6 @@ struct InboxView: View {
 
     // Selection & split-pane sidebar state
     @State private var activeTarget: SelectedReviewTarget? = nil
-    @State private var isSidebarVisible: Bool = true
     @State private var selectedFilter: ReviewSidebarFilter = .all
     @State private var selectedScope: ReviewScopeFilter = .all
     @State private var selectedRepoPathFilter: String? = nil
@@ -314,14 +322,19 @@ struct InboxView: View {
                     Task { await refreshInbox(silent: true) }
                 }
             }
+            .onChange(of: isTabActive) { _, active in
+                if !active {
+                    isSearchFocused = false
+                }
+            }
     }
 
     // MARK: - Responsive Split-Pane Shell
 
     private var splitShell: some View {
         GeometryReader { geo in
-            let isWide = geo.size.width >= 640
-            let sidebarWidth = min(max(geo.size.width * 0.35, 268), 328)
+            let isWide = geo.size.width >= T3SplitLayout.wideThreshold
+            let sidebarWidth = T3SplitLayout.sidebarWidth(for: geo.size.width)
 
             Group {
                 if isWide {
@@ -355,7 +368,7 @@ struct InboxView: View {
                                 }
 
                             sidebarPane(collapseAfterSelect: true)
-                                .frame(width: min(geo.size.width * 0.84, 312))
+                                .frame(width: T3SplitLayout.compactDrawerWidth(for: geo.size.width))
                                 .overlay(alignment: .trailing) {
                                     Rectangle()
                                         .fill(T3QueuePalette.hairline)
@@ -378,6 +391,12 @@ struct InboxView: View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
                 sidebarHeader
+
+                T3WorkspaceSwitcherPill(
+                    selectedTab: .reviews,
+                    queueBadgeCount: queueBadgeCount,
+                    onSelectTab: onSelectTab
+                )
 
                 if isSearchVisible || !searchText.isEmpty {
                     sidebarSearchBar
@@ -405,16 +424,10 @@ struct InboxView: View {
                 ReviewSessionStore.clear()
                 activeTarget = nil
             } label: {
-                HStack(spacing: 5) {
-                    Text("Revue")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(T3QueuePalette.textPrimary)
-                    Text("Reviews")
-                        .font(.system(size: 18, weight: .regular))
-                        .foregroundStyle(T3QueuePalette.textSecondary)
-                }
-                .lineLimit(1)
-                .minimumScaleFactor(0.84)
+                Text("Revue")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(T3QueuePalette.textPrimary)
+                    .lineLimit(1)
             }
             .buttonStyle(.plain)
 
@@ -465,7 +478,7 @@ struct InboxView: View {
         }
         .padding(.horizontal, 14)
         .padding(.top, 10)
-        .padding(.bottom, 10)
+        .padding(.bottom, 8)
     }
 
     private var sidebarSearchBar: some View {
@@ -1411,12 +1424,14 @@ struct InboxView: View {
                 isSidebarVisible: isSidebarVisible,
                 isTabActive: isTabActive,
                 queueItems: embeddedQueueMenuItems,
+                queueBadgeCount: queueBadgeCount,
                 preferencesVersion: preferencesVersion,
                 onToggleSidebar: {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         isSidebarVisible.toggle()
                     }
                 },
+                onSelectWorkspaceTab: onSelectTab,
                 onSelectReviewById: { revID in
                     if let match = reviews.first(where: { $0.id == revID }) {
                         selectReview(match, collapseAfterSelect: false)
@@ -1453,6 +1468,7 @@ struct InboxView: View {
                 queuedReviews: allQueuedReviews,
                 activeBranches: allActiveBranches,
                 totalReviewCount: reviews.count,
+                queueBadgeCount: queueBadgeCount,
                 showWhisperBanner: shouldShowInboxWhisperBanner,
                 localWhisperModel: savedLocalWhisperModel,
                 whisperEngine: whisperEngine,
@@ -1461,6 +1477,7 @@ struct InboxView: View {
                         isSidebarVisible.toggle()
                     }
                 },
+                onSelectWorkspaceTab: onSelectTab,
                 onSelectReview: { rev in
                     selectReview(rev, collapseAfterSelect: false)
                 },
@@ -2141,8 +2158,10 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
     var isSidebarVisible: Bool = false
     var isTabActive: Bool = true
     var queueItems: [EmbeddedQueueMenuItem] = []
+    var queueBadgeCount: Int = 0
     var preferencesVersion: Int = 0
     var onToggleSidebar: (@MainActor () -> Void)? = nil
+    var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
     var onSelectReviewById: (@MainActor (String) -> Void)? = nil
     var onNextInQueue: (@MainActor () -> Void)? = nil
     var onMarkDoneAndNext: (@MainActor () -> Void)? = nil
@@ -2159,8 +2178,10 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
             isSplitSidebarVisible: isSidebarVisible,
             isTabActive: isTabActive,
             queueItems: queueItems,
+            queueBadgeCount: queueBadgeCount,
             preferencesVersion: preferencesVersion,
             onToggleSplitSidebar: onToggleSidebar,
+            onSelectWorkspaceTab: onSelectWorkspaceTab,
             onSelectReviewById: onSelectReviewById,
             onNextInQueue: onNextInQueue,
             onMarkDoneAndNext: onMarkDoneAndNext,
@@ -2174,8 +2195,10 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
             isSidebarVisible: isSidebarVisible,
             isTabActive: isTabActive,
             queueItems: queueItems,
+            queueBadgeCount: queueBadgeCount,
             preferencesVersion: preferencesVersion,
             onToggleSidebar: onToggleSidebar,
+            onSelectWorkspaceTab: onSelectWorkspaceTab,
             onSelectReviewById: onSelectReviewById,
             onNextInQueue: onNextInQueue,
             onMarkDoneAndNext: onMarkDoneAndNext,

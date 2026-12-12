@@ -13,11 +13,13 @@ struct ReviewOverviewPane: View {
     let queuedReviews: [ReviewSummary]
     let activeBranches: [ReviewSummary]
     let totalReviewCount: Int
+    var queueBadgeCount: Int = 0
     let showWhisperBanner: Bool
     let localWhisperModel: LocalWhisperModel
     @ObservedObject var whisperEngine: LocalWhisperEngine
 
     let onToggleSidebar: @MainActor () -> Void
+    var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
     let onSelectReview: @MainActor (ReviewSummary) -> Void
     let onOpenBundledBTCD: @MainActor () -> Void
     let onOpenAddBranch: @MainActor () -> Void
@@ -65,14 +67,15 @@ struct ReviewOverviewPane: View {
 
     private var topHeaderBar: some View {
         HStack(spacing: 10) {
-            T3CircleIconButton(
-                systemImage: "sidebar.left",
-                size: 36,
-                isActive: isSidebarVisible
-            ) {
-                onToggleSidebar()
-            }
-            .accessibilityLabel(isSidebarVisible ? "Hide Reviews Sidebar" : "Show Reviews Sidebar")
+            T3SidebarToggleButton(
+                isSidebarVisible: isSidebarVisible,
+                showActiveHighlight: true,
+                activeTab: .reviews,
+                queueBadgeCount: queueBadgeCount,
+                accessibilityLabel: isSidebarVisible ? "Hide Reviews Sidebar" : "Show Reviews Sidebar",
+                onToggleSidebar: onToggleSidebar,
+                onSelectWorkspaceTab: onSelectWorkspaceTab
+            )
             .accessibilityIdentifier("revue.overview.sidebarButton")
 
             HStack(spacing: 6) {
