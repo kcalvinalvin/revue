@@ -1220,10 +1220,10 @@ struct WorkSessionDetailView: View {
                 branchName: session.branch ?? "HEAD",
                 api: api,
                 onPushed: { _ in
-                    foregroundTick += 1
+                    pollGeneration += 1
                 },
                 onPullRequestCreated: { _ in
-                    foregroundTick += 1
+                    pollGeneration += 1
                 },
                 onUnregistered: nil
             )
