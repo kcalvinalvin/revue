@@ -3,7 +3,7 @@ import RevueCore
 import SwiftUI
 import UIKit
 
-enum SelectedReviewTarget: Identifiable, Sendable {
+enum SelectedReviewTarget: Identifiable, Equatable, Sendable {
     case live(ReviewSummary)
     case bundledBTCD
 
@@ -13,25 +13,61 @@ enum SelectedReviewTarget: Identifiable, Sendable {
         case .bundledBTCD: return "bundled-btcd-12"
         }
     }
+
+    var liveSummary: ReviewSummary? {
+        switch self {
+        case let .live(summary): return summary
+        case .bundledBTCD: return nil
+        }
+    }
 }
 
+/// T3-Code-style split-pane Reviews & Review Queue workspace:
+/// - Pure-black collapsible left sidebar with inline search, scope/repo filter pills,
+///   ordered Review Queue (`#1`, `#2`, ...) with inline reorder & Done controls,
+///   monogram branch rows, floating 4-icon filter capsule, and expandable Review Queue footer.
+/// - Right pane directly hosting the native `ReviewShellViewController` code reader
+///   (or the obsidian Review Overview canvas when no review is selected), so switching
+///   between reviews is always a single tap without dismissing full-screen modals.
+@MainActor
 struct InboxView: View {
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var whisperEngine = LocalWhisperEngine.shared
 
     @Binding var serverURL: String
+    @Binding var requestedReviewID: String?
+    var isTabActive: Bool = true
     var refreshTick: Int = 0
-    var onReviewOpenChanged: (@MainActor (Bool) -> Void)? = nil
-    @State private var reviews: [ReviewSummary] = []
-    @State private var isLoading = false
-    @State private var errorMessage: String?
-    @State private var activeTarget: SelectedReviewTarget?
-    @State private var pushSheetReview: ReviewSummary?
-    @State private var pendingRestoreCommitSha: String?
-    @State private var pendingRestoreQuestionId: String?
-    @State private var hasAttemptedSessionRestore = false
-    @State private var showSettings = false
 
+    // Server & persistent queue state
+    @State private var reviews: [ReviewSummary] = []
+    @State private var queueState: ReviewQueueState = ReviewQueueState()
+    @State private var hasLoadedInitialData: Bool = false
+    @State private var isLoading: Bool = false
+    @State private var errorMessage: String? = nil
+
+    // Selection & split-pane sidebar state
+    @State private var activeTarget: SelectedReviewTarget? = nil
+    @State private var isSidebarVisible: Bool = true
+    @State private var selectedFilter: ReviewSidebarFilter = .all
+    @State private var selectedScope: ReviewScopeFilter = .all
+    @State private var selectedRepoPathFilter: String? = nil
+    @State private var isSearchVisible: Bool = false
+    @State private var searchText: String = ""
+    @State private var isQueueDrawerExpanded: Bool = false
+    @State private var isLocalReposExpanded: Bool = false
+
+    // Session continuity & sheets
+    @State private var pendingRestoreCommitSha: String? = nil
+    @State private var pendingRestoreQuestionId: String? = nil
+    @State private var hasAttemptedSessionRestore: Bool = false
+    @State private var pushSheetReview: ReviewSummary? = nil
+    @State private var showAddBranchSheet: Bool = false
+    @State private var showSettings: Bool = false
+    @State private var openReviewError: String? = nil
+    @State private var preferencesVersion: Int = 0
+
+    // Settings sheet draft state
     @State private var draftServerURL: String = ""
     @State private var draftFontSizePt: Int = Tunables.default.fontSizePt
     @State private var draftSliderValue: Double = Double(Tunables.default.fontSizePt)
@@ -49,418 +85,135 @@ struct InboxView: View {
     @State private var savedDictationBackendMode: DictationBackendMode = ReaderPreferencesStore.load().dictationBackendMode
     @State private var savedLocalWhisperModel: LocalWhisperModel = ReaderPreferencesStore.load().localWhisperModel
 
+    @FocusState private var isSearchFocused: Bool
+
     private static let fontSizePresets = [10, 11, 12, 13, 15]
 
-    private static func compactRefLabel(_ ref: String) -> String {
-        let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isHex = trimmed.count >= 20 && trimmed.allSatisfy { $0.isHexDigit }
-        if isHex {
-            return String(trimmed.prefix(8))
-        }
-        if trimmed.count > 18 {
-            return String(trimmed.prefix(15)) + "..."
-        }
-        return trimmed
+    private struct RepoFilterOption: Identifiable, Hashable {
+        let path: String
+        let displayName: String
+        var id: String { path }
     }
 
+    private var api: RevueAPIClient {
+        RevueAPIClient(baseURLString: serverURL)
+    }
+
+    private var allQueuedReviews: [ReviewSummary] {
+        ReviewQueueHelper.orderedQueue(from: reviews, state: queueState)
+    }
+
+    private var allAttentionReviews: [ReviewSummary] {
+        ReviewQueueHelper.attentionReviews(from: reviews, state: queueState)
+    }
+
+    private var allActiveBranches: [ReviewSummary] {
+        ReviewQueueHelper.activeBranches(from: reviews, state: queueState)
+    }
+
+    private var filteredReviews: [ReviewSummary] {
+        ReviewQueueHelper.filtered(
+            reviews,
+            state: queueState,
+            filter: selectedFilter,
+            scope: selectedScope,
+            repoPath: selectedRepoPathFilter,
+            searchQuery: searchText
+        )
+    }
+
+    private var filteredQueuedReviews: [ReviewSummary] {
+        ReviewQueueHelper.orderedQueue(from: filteredReviews, state: queueState)
+    }
+
+    private var filteredActiveBranches: [ReviewSummary] {
+        ReviewQueueHelper.activeBranches(from: filteredReviews, state: queueState)
+    }
+
+    private var filteredIdleLocalRepos: [ReviewSummary] {
+        ReviewQueueHelper.idleLocalRepos(from: filteredReviews, state: queueState)
+    }
+
+    private var filteredAttentionReviews: [ReviewSummary] {
+        ReviewQueueHelper.attentionReviews(from: filteredReviews, state: queueState)
+    }
+
+    private var filteredDoneReviews: [ReviewSummary] {
+        ReviewQueueHelper.doneReviews(from: filteredReviews, state: queueState)
+    }
+
+    private var totalQueuedCount: Int {
+        allQueuedReviews.count
+    }
+
+    private var totalAttentionCount: Int {
+        allAttentionReviews.count
+    }
+
+    private var activeLiveReviewSummary: ReviewSummary? {
+        guard let currentID = activeTarget?.liveSummary?.id else { return nil }
+        return reviews.first(where: { $0.id == currentID }) ?? activeTarget?.liveSummary
+    }
+
+    private var hasAnyFiltersActive: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || selectedRepoPathFilter != nil
+            || selectedScope != .all
+    }
+
+    private var canReorderVisibleQueue: Bool {
+        !hasAnyFiltersActive && filteredQueuedReviews.count > 1
+    }
+
+    private var shouldPollReviews: Bool {
+        reviews.contains(where: \.hasActiveOrQueuedAgents)
+    }
+
+    private var repoFilterOptions: [RepoFilterOption] {
+        var seen = Set<String>()
+        var result: [RepoFilterOption] = []
+        for rev in reviews {
+            if !rev.repoPath.isEmpty && seen.insert(rev.repoPath).inserted {
+                result.append(RepoFilterOption(path: rev.repoPath, displayName: rev.repoName))
+            }
+        }
+        return result.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
+    private var selectedRepoFilterLabel: String {
+        guard let path = selectedRepoPathFilter else { return "All repos" }
+        if let match = repoFilterOptions.first(where: { $0.path == path }) {
+            return match.displayName
+        }
+        return URL(fileURLWithPath: path).lastPathComponent
+    }
+
+    private var embeddedQueueMenuItems: [EmbeddedQueueMenuItem] {
+        let currentID = activeTarget?.liveSummary?.id
+        return allQueuedReviews.enumerated().map { idx, rev in
+            EmbeddedQueueMenuItem(
+                id: rev.id,
+                position: idx + 1,
+                repoName: rev.repoName,
+                branch: rev.branch,
+                isCurrent: rev.id == currentID,
+                hasActiveAgents: rev.hasActiveOrQueuedAgents
+            )
+        }
+    }
+
+    // MARK: - Body
+
     var body: some View {
-        NavigationStack {
-            List {
-                if let errorMessage {
-                    Section("Server Status") {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(errorMessage)
-                                .font(.system(.footnote, design: .monospaced))
-                                .foregroundStyle(.orange)
-                            Text("Server: \(serverURL)")
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                if shouldShowInboxWhisperBanner {
-                    inboxWhisperBannerSection
-                }
-
-                Section("Live Branches & Local Repos (\(serverHostLabel))") {
-                    if isLoading && reviews.isEmpty {
-                        HStack(spacing: 12) {
-                            ProgressView()
-                            Text("Connecting to revued over Tailscale...")
-                                .font(.system(.subheadline, design: .monospaced))
-                        }
-                    } else if reviews.isEmpty {
-                        Text("No live reviews loaded. Pull to refresh or check revued on NixOS.")
-                            .font(.system(.footnote, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(reviews) { rev in
-                            Button {
-                                pendingRestoreCommitSha = nil
-                                pendingRestoreQuestionId = nil
-                                activeTarget = .live(rev)
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack(spacing: 6) {
-                                            if rev.registered {
-                                                Text("SENT")
-                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.cyan.opacity(0.22))
-                                                    .foregroundStyle(.cyan)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                                            }
-                                            if rev.isPushedUpToDate {
-                                                Text("PUSHED")
-                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.green.opacity(0.22))
-                                                    .foregroundStyle(.green)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                                            } else if rev.needsRepush {
-                                                Text("RE-PUSH")
-                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.orange.opacity(0.24))
-                                                    .foregroundStyle(.orange)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                                            }
-                                            if let prNum = rev.prNumber, prNum > 0 {
-                                                Text("PR #\(prNum)")
-                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.purple.opacity(0.24))
-                                                    .foregroundStyle(.purple)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                                            }
-                                            if rev.runningQuestions > 0 || rev.queuedQuestions > 0 {
-                                                Text(Self.askBadgeLabel(running: rev.runningQuestions, queued: rev.queuedQuestions))
-                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.indigo.opacity(0.28))
-                                                    .foregroundStyle(.indigo)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                                            }
-                                            if rev.runningEdits > 0 || rev.queuedEdits > 0 {
-                                                Text(Self.editBadgeLabel(running: rev.runningEdits, queued: rev.queuedEdits))
-                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.teal.opacity(0.28))
-                                                    .foregroundStyle(.teal)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                                            }
-                                            if let cmpRef = rev.compareRef, !cmpRef.isEmpty {
-                                                Text("vs \(Self.compactRefLabel(cmpRef))")
-                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.indigo.opacity(0.32))
-                                                    .foregroundStyle(.indigo)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                                                    .lineLimit(1)
-                                            }
-                                            Text(rev.repoName)
-                                                .font(.system(.headline, design: .monospaced))
-                                                .foregroundStyle(.primary)
-                                        }
-                                        Text("\(rev.branch)  •  \(rev.shortHead)")
-                                            .font(.system(.caption, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    VStack(alignment: .trailing, spacing: 3) {
-                                        Text("\(rev.commitCount) commits")
-                                            .font(.system(.caption, design: .monospaced))
-                                            .foregroundStyle(.primary)
-                                        if rev.commitCount > 0 {
-                                            Text("✓\(rev.approved)  ✗\(rev.rejected)  •\(rev.pending)")
-                                                .font(.system(.caption2, design: .monospaced))
-                                                .foregroundStyle(.secondary)
-                                        } else {
-                                            Text("HEAD explore")
-                                                .font(.system(.caption2, design: .monospaced))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
-                                .padding(.vertical, 4)
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button {
-                                    pushSheetReview = rev
-                                } label: {
-                                    Label("Push", systemImage: "arrow.up.circle.fill")
-                                }
-                                .tint(rev.isPushedUpToDate ? .green : .cyan)
-
-                                if rev.registered {
-                                    Button(role: .destructive) {
-                                        Task { await unregisterReview(rev.id) }
-                                    } label: {
-                                        Label("Remove", systemImage: "tray.and.arrow.up")
-                                    }
-                                }
-                            }
-                            .contextMenu {
-                                Button {
-                                    pushSheetReview = rev
-                                } label: {
-                                    Label("Push to GitHub...", systemImage: "arrow.up.circle.fill")
-                                }
-                                if let prURLStr = rev.prUrl, let prURL = URL(string: prURLStr) {
-                                    Button {
-                                        UIApplication.shared.open(prURL)
-                                    } label: {
-                                        Label(Self.openPRMenuLabel(number: rev.prNumber), systemImage: "arrow.up.right.square")
-                                    }
-                                }
-                                if rev.registered {
-                                    Button(role: .destructive) {
-                                        Task { await unregisterReview(rev.id) }
-                                    } label: {
-                                        Label("Remove from Sent", systemImage: "minus.circle")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section("Bundled Offline Fixture (Public btcd)") {
-                    Button {
-                        activeTarget = .bundledBTCD
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("btcd — 12-commit Stage 1/2 fixture")
-                                    .font(.system(.headline, design: .monospaced))
-                                    .foregroundStyle(.primary)
-                                Text("05585e03..7fd50798 • 32 files • 6,703 lines")
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    .accessibilityIdentifier("revue.inbox.bundledBTCD")
-                }
-            }
-            .navigationTitle("Revue")
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        loadSettingsDraft()
-                        showSettings = true
-                    } label: {
-                        Label(settingsToolbarLabel, systemImage: "gearshape")
-                            .labelStyle(.titleAndIcon)
-                    }
-                    .accessibilityIdentifier("revue.inbox.settingsButton")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await refreshInbox() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-            }
-            .refreshable {
-                await refreshInbox()
-            }
-            .task {
-                let prefs = ReaderPreferencesStore.load()
-                savedDefaultFontSizePt = prefs.defaultFontSizePt
-                savedDictationBackendMode = prefs.dictationBackendMode
-                savedLocalWhisperModel = prefs.localWhisperModel
-                await refreshInbox()
-            }
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active && activeTarget == nil {
-                    Task { await refreshInbox(silent: true) }
-                }
-            }
-            .onChange(of: refreshTick) { _, _ in
-                if activeTarget == nil {
-                    Task { await refreshInbox(silent: true) }
-                }
-            }
-            .onChange(of: serverURL) { _, _ in
-                Task { await refreshInbox() }
-            }
-            .onChange(of: activeTarget != nil) { _, isOpen in
-                onReviewOpenChanged?(isOpen)
-            }
+        splitShell
+            .tint(T3QueuePalette.accentBlue)
+            .preferredColorScheme(.dark)
             .sheet(isPresented: $showSettings) {
-                NavigationStack {
-                    Form {
-                        Section {
-                            Stepper {
-                                HStack {
-                                    Text("Code Text Size")
-                                    Spacer()
-                                    Text("\(draftFontSizePt) pt")
-                                        .font(.system(.body, design: .monospaced).weight(.semibold))
-                                        .foregroundStyle(.cyan)
-                                    if !draftHasExplicitFontSize {
-                                        Text("(default)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            } onIncrement: {
-                                if draftFontSizePt < ReaderPreferences.supportedMaxFontSizePt {
-                                    setDraftFontSize(draftFontSizePt + 1, explicit: true)
-                                }
-                            } onDecrement: {
-                                if draftFontSizePt > ReaderPreferences.supportedMinFontSizePt {
-                                    setDraftFontSize(draftFontSizePt - 1, explicit: true)
-                                }
-                            }
-                            .accessibilityIdentifier("revue.settings.fontSizeStepper")
-
-                            Slider(
-                                value: $draftSliderValue,
-                                in: Double(ReaderPreferences.supportedMinFontSizePt)...Double(ReaderPreferences.supportedMaxFontSizePt),
-                                step: 1
-                            )
-                            .onChange(of: draftSliderValue) { _, newValue in
-                                let rounded = Int(newValue.rounded())
-                                if rounded != draftFontSizePt {
-                                    draftFontSizePt = rounded
-                                    draftHasExplicitFontSize = true
-                                }
-                            }
-                            .accessibilityIdentifier("revue.settings.fontSizeSlider")
-
-                            HStack(spacing: 8) {
-                                ForEach(Self.fontSizePresets, id: \.self) { sizePt in
-                                    if draftFontSizePt == sizePt {
-                                        Button("\(sizePt)pt") {
-                                            setDraftFontSize(sizePt, explicit: true)
-                                        }
-                                        .font(.system(.footnote, design: .monospaced).weight(.semibold))
-                                        .frame(maxWidth: .infinity)
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(.cyan)
-                                    } else {
-                                        Button("\(sizePt)pt") {
-                                            setDraftFontSize(sizePt, explicit: true)
-                                        }
-                                        .font(.system(.footnote, design: .monospaced))
-                                        .frame(maxWidth: .infinity)
-                                        .buttonStyle(.bordered)
-                                    }
-                                }
-                            }
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("func checkBlockHeader(header *wire.BlockHeader) error {")
-                                Text("    if header.Timestamp.After(maxAllowedTime) {")
-                                Text("        return ruleError(ErrTimeTooNew, \"future\")")
-                            }
-                            .font(Font(CodeCanvasView.resolveFont(name: Tunables.default.fontFamily, size: CGFloat(draftFontSizePt))))
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10)
-                            .background(Color(uiColor: ThemePalette.molokai.background))
-                            .foregroundStyle(Color(uiColor: ThemePalette.molokai.textPrimary))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                            Toggle("Auto-save pinch-to-zoom as default", isOn: $draftAutoSaveFontSize)
-                                .accessibilityIdentifier("revue.settings.autoSaveToggle")
-
-                            if draftHasExplicitFontSize {
-                                Button("Reset to Server Default (\(Tunables.default.fontSizePt) pt)", role: .destructive) {
-                                    setDraftFontSize(Tunables.default.fontSizePt, explicit: false)
-                                }
-                                .accessibilityIdentifier("revue.settings.resetFontSize")
-                            }
-                        } header: {
-                            Text("Default Text Size")
-                        } footer: {
-                            Text("Used whenever you open a review. When auto-save is on, pinching to resize inside a diff updates your saved default automatically.")
-                        }
-
-                        Section {
-                            Picker("Default Agent CLI", selection: $draftAgentBackend) {
-                                Text("Server Default (agy)").tag("")
-                                Text("Antigravity (agy)").tag("agy")
-                                Text("Claude Code (claude)").tag("claude")
-                                Text("Codex CLI (codex)").tag("codex")
-                                Text("OpenCode (opencode)").tag("opencode")
-                            }
-                            .accessibilityIdentifier("revue.settings.agentBackendPicker")
-                        } header: {
-                            Text("In-App Agent Commit Edits")
-                        } footer: {
-                            Text("Used when you dictate or type a line edit inside Revue. You can also override the agent per edit in the composer.")
-                        }
-
-                        Section {
-                            Picker("Transcription Engine", selection: $draftDictationBackendMode) {
-                                ForEach(DictationBackendMode.allCases) { mode in
-                                    Text(mode.displayName).tag(mode)
-                                }
-                            }
-                            .accessibilityIdentifier("revue.settings.dictationModePicker")
-
-                            if draftDictationBackendMode == .onDeviceWhisper {
-                                Picker("On-Device Model", selection: $draftLocalWhisperModel) {
-                                    ForEach(LocalWhisperModel.allCases) { model in
-                                        Text(model.displayName).tag(model)
-                                    }
-                                }
-                                .accessibilityIdentifier("revue.settings.localWhisperModelPicker")
-
-                                settingsWhisperModelStatusRow(for: draftLocalWhisperModel)
-                            }
-                        } header: {
-                            Text("Voice Dictation (Whisper)")
-                        } footer: {
-                            Text("On-Device Whisper downloads the CoreML model once and transcribes locally on your iPad Neural Engine without server round-trip latency. Falls back to revued server Whisper until downloaded.")
-                        }
-
-                        Section("Reader Layout & Controls") {
-                            Picker("Theme", selection: $draftTheme) {
-                                Text("Molokai (Dark)").tag("molokai")
-                                Text("Light").tag("light")
-                            }
-                            Toggle("Show Approve / Reject buttons", isOn: $draftShowDecisionControls)
-                            Toggle("Show reading guide line", isOn: $draftShowReadingGuide)
-                            Toggle("Show one-hand paging rail", isOn: $draftShowThumbRail)
-                        }
-
-                        Section("revued Tailscale Endpoint") {
-                            TextField("https://nixos.capybara-banana.ts.net:9443", text: $draftServerURL)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.system(.body, design: .monospaced))
-                        }
-                    }
-                    .navigationTitle("Settings")
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Save") {
-                                saveSettingsDraft()
-                            }
-                            .accessibilityIdentifier("revue.settings.saveButton")
-                        }
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel") { showSettings = false }
-                        }
-                    }
+                settingsSheetContent
+            }
+            .sheet(isPresented: $showAddBranchSheet) {
+                AddReviewBranchSheetView(api: api) { entry, shouldOpen in
+                    handleRegisteredBranch(entry, openImmediately: shouldOpen)
                 }
             }
             .sheet(item: $pushSheetReview) { rev in
@@ -468,7 +221,7 @@ struct InboxView: View {
                     reviewId: rev.id,
                     repoName: rev.repoName,
                     branchName: rev.branch,
-                    api: RevueAPIClient(baseURLString: serverURL),
+                    api: api,
                     onPushed: { _ in
                         Task { await refreshInbox(silent: true) }
                     },
@@ -476,38 +229,1637 @@ struct InboxView: View {
                         Task { await refreshInbox(silent: true) }
                     },
                     onUnregistered: {
-                        Task { await refreshInbox(silent: true) }
+                        handleReviewUnregistered(rev.id)
                     }
                 )
             }
-            .fullScreenCover(item: $activeTarget) { target in
-                ReviewReaderCover(
-                    target: target,
-                    serverURL: serverURL,
-                    restoreCommitSha: pendingRestoreCommitSha,
-                    restoreQuestionId: pendingRestoreQuestionId
-                ) {
+            .alert(
+                "Unable to Open Branch",
+                isPresented: Binding(
+                    get: { openReviewError != nil },
+                    set: { if !$0 { openReviewError = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { openReviewError = nil }
+            } message: {
+                Text(openReviewError ?? "")
+            }
+            .task(id: serverURL) {
+                queueState = ReviewQueueStore.load(for: serverURL)
+                let prefs = ReaderPreferencesStore.load()
+                savedDefaultFontSizePt = prefs.defaultFontSizePt
+                savedDictationBackendMode = prefs.dictationBackendMode
+                savedLocalWhisperModel = prefs.localWhisperModel
+                let ok = await refreshInbox(silent: hasLoadedInitialData)
+                if ok && !Task.isCancelled {
+                    hasLoadedInitialData = true
+                }
+            }
+            .task(id: "\(serverURL):\(isTabActive && scenePhase == .active):\(shouldPollReviews)") {
+                guard isTabActive && scenePhase == .active && shouldPollReviews else { return }
+                var consecutiveFailures = 0
+                while !Task.isCancelled {
+                    let delayNs = PollBackoffPolicy.delayNanoseconds(
+                        baseNs: 5_000_000_000,
+                        consecutiveFailures: consecutiveFailures,
+                        maxNs: 30_000_000_000
+                    )
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    guard !Task.isCancelled, isTabActive, scenePhase == .active, shouldPollReviews else { break }
+                    let ok = await refreshInbox(silent: true)
+                    consecutiveFailures = ok ? 0 : (consecutiveFailures + 1)
+                }
+            }
+            .task(id: requestedReviewID) {
+                guard let reqID = requestedReviewID, !reqID.isEmpty else { return }
+                await openRequestedReview(id: reqID)
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active && isTabActive {
+                    Task { await refreshInbox(silent: true) }
+                }
+            }
+            .onChange(of: refreshTick) { _, _ in
+                if isTabActive {
+                    Task { await refreshInbox(silent: true) }
+                }
+            }
+    }
+
+    // MARK: - Responsive Split-Pane Shell
+
+    private var splitShell: some View {
+        GeometryReader { geo in
+            let isWide = geo.size.width >= 640
+            let sidebarWidth = min(max(geo.size.width * 0.35, 268), 328)
+
+            Group {
+                if isWide {
+                    HStack(spacing: 0) {
+                        if isSidebarVisible {
+                            sidebarPane(collapseAfterSelect: false)
+                                .frame(width: sidebarWidth)
+                                .transition(.move(edge: .leading))
+
+                            Rectangle()
+                                .fill(T3QueuePalette.hairline)
+                                .frame(width: 1)
+                                .ignoresSafeArea()
+                        }
+
+                        rightPane
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    ZStack(alignment: .leading) {
+                        rightPane
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        if isSidebarVisible {
+                            Color.black.opacity(0.55)
+                                .ignoresSafeArea()
+                                .onTapGesture {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        isSidebarVisible = false
+                                    }
+                                }
+
+                            sidebarPane(collapseAfterSelect: true)
+                                .frame(width: min(geo.size.width * 0.84, 312))
+                                .overlay(alignment: .trailing) {
+                                    Rectangle()
+                                        .fill(T3QueuePalette.hairline)
+                                        .frame(width: 1)
+                                        .ignoresSafeArea()
+                                }
+                                .transition(.move(edge: .leading))
+                        }
+                    }
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: isSidebarVisible)
+        }
+        .background(T3QueuePalette.canvasBackground.ignoresSafeArea())
+    }
+
+    // MARK: - Left Sidebar
+
+    private func sidebarPane(collapseAfterSelect: Bool) -> some View {
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                sidebarHeader
+
+                if isSearchVisible || !searchText.isEmpty {
+                    sidebarSearchBar
+                }
+
+                sidebarFilterPills
+
+                if let errorMessage, !errorMessage.isEmpty {
+                    sidebarErrorStrip(errorMessage)
+                }
+
+                sidebarReviewList(collapseAfterSelect: collapseAfterSelect)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            sidebarBottomDock(collapseAfterSelect: collapseAfterSelect)
+        }
+        .background(T3QueuePalette.sidebarBackground.ignoresSafeArea())
+    }
+
+    private var sidebarHeader: some View {
+        HStack(spacing: 6) {
+            Button {
+                ReviewSessionStore.clear()
+                activeTarget = nil
+            } label: {
+                HStack(spacing: 5) {
+                    Text("Revue")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(T3QueuePalette.textPrimary)
+                    Text("Reviews")
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle(T3QueuePalette.textSecondary)
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.84)
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            T3CircleIconButton(
+                systemImage: isSearchVisible ? "xmark" : "magnifyingglass",
+                size: 32,
+                isActive: isSearchVisible || !searchText.isEmpty
+            ) {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    if isSearchVisible {
+                        isSearchVisible = false
+                        searchText = ""
+                        isSearchFocused = false
+                    } else {
+                        isSearchVisible = true
+                        isSearchFocused = true
+                    }
+                }
+            }
+            .accessibilityLabel("Search Reviews")
+
+            T3CircleIconButton(
+                systemImage: "plus",
+                size: 32
+            ) {
+                showAddBranchSheet = true
+            }
+            .accessibilityLabel("Add Branch to Review Queue")
+            .accessibilityIdentifier("revue.reviews.addBranchButton")
+
+            T3CircleIconButton(
+                systemImage: "gearshape",
+                size: 32
+            ) {
+                loadSettingsDraft()
+                showSettings = true
+            }
+            .accessibilityLabel("Settings")
+            .accessibilityIdentifier("revue.inbox.settingsButton")
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 10)
+    }
+
+    private var sidebarSearchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(T3QueuePalette.textTertiary)
+            TextField("Filter by repo, branch, PR, or SHA", text: $searchText)
+                .focused($isSearchFocused)
+                .font(.system(size: 13.5))
+                .foregroundStyle(T3QueuePalette.textPrimary)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(T3QueuePalette.textTertiary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(T3QueuePalette.secondarySurface)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(T3QueuePalette.border, lineWidth: 1)
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 9)
+    }
+
+    private var sidebarFilterPills: some View {
+        HStack(spacing: 7) {
+            Menu {
+                ForEach(ReviewScopeFilter.allCases) { scope in
+                    Button {
+                        selectedScope = scope
+                    } label: {
+                        if selectedScope == scope {
+                            Label(scope.title, systemImage: "checkmark")
+                        } else {
+                            Text(scope.title)
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    Task { await refreshInbox() }
+                } label: {
+                    Label("Refresh Reviews", systemImage: "arrow.clockwise")
+                }
+                Button {
+                    openBundledBTCD(collapseAfterSelect: false)
+                } label: {
+                    Label("Open Offline btcd Fixture", systemImage: "doc.text.magnifyingglass")
+                }
+            } label: {
+                T3FilterChipLabel(
+                    title: selectedScope.title,
+                    isFiltered: selectedScope != .all
+                )
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
+            Menu {
+                Button {
+                    selectedRepoPathFilter = nil
+                } label: {
+                    if selectedRepoPathFilter == nil {
+                        Label("All repos", systemImage: "checkmark")
+                    } else {
+                        Text("All repos")
+                    }
+                }
+                if !repoFilterOptions.isEmpty {
+                    Divider()
+                    ForEach(repoFilterOptions) { opt in
+                        Button {
+                            selectedRepoPathFilter = opt.path
+                        } label: {
+                            if selectedRepoPathFilter == opt.path {
+                                Label(opt.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(opt.displayName)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                T3FilterChipLabel(
+                    title: selectedRepoFilterLabel,
+                    isFiltered: selectedRepoPathFilter != nil
+                )
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    private func sidebarErrorStrip(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(T3QueuePalette.errorRed)
+                .padding(.top, 1)
+            Text(message)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(T3QueuePalette.errorRed)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button {
+                errorMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(T3QueuePalette.errorRed.opacity(0.11))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+    }
+
+    private func sidebarReviewList(collapseAfterSelect: Bool) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                if isLoading && reviews.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Connecting to revued...")
+                            .font(.system(size: 13))
+                            .foregroundStyle(T3QueuePalette.textSecondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 16)
+                } else if filteredReviews.isEmpty {
+                    sidebarEmptyState
+                } else {
+                    sidebarReviewGroups(collapseAfterSelect: collapseAfterSelect)
+                }
+
+                Color.clear
+                    .frame(height: 116)
+            }
+            .padding(.top, 2)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable {
+            await refreshInbox()
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarReviewGroups(collapseAfterSelect: Bool) -> some View {
+        switch selectedFilter {
+        case .all:
+            allFilterGroups(collapseAfterSelect: collapseAfterSelect)
+        case .queue:
+            queueFilterGroups(collapseAfterSelect: collapseAfterSelect)
+        case .attention:
+            sidebarSectionLabel("Needs Attention")
+            ForEach(filteredAttentionReviews) { rev in
+                sidebarReviewRow(
+                    rev,
+                    queueIndex: ReviewQueueHelper.queuePosition(of: rev.id, in: allQueuedReviews).map { $0 - 1 },
+                    showInlineQueueControls: false,
+                    collapseAfterSelect: collapseAfterSelect
+                )
+            }
+        case .done:
+            sidebarSectionLabel("Done & Pushed")
+            ForEach(filteredDoneReviews) { rev in
+                sidebarReviewRow(
+                    rev,
+                    queueIndex: nil,
+                    showInlineQueueControls: false,
+                    collapseAfterSelect: collapseAfterSelect
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func allFilterGroups(collapseAfterSelect: Bool) -> some View {
+        if !filteredQueuedReviews.isEmpty {
+            sidebarSectionLabel("Review Queue")
+            ForEach(filteredQueuedReviews) { rev in
+                sidebarReviewRow(
+                    rev,
+                    queueIndex: ReviewQueueHelper.queuePosition(of: rev.id, in: allQueuedReviews).map { $0 - 1 },
+                    showInlineQueueControls: false,
+                    collapseAfterSelect: collapseAfterSelect
+                )
+            }
+        }
+
+        if !filteredActiveBranches.isEmpty {
+            sidebarSectionLabel("Active Branches")
+            ForEach(filteredActiveBranches) { rev in
+                sidebarReviewRow(
+                    rev,
+                    queueIndex: nil,
+                    showInlineQueueControls: false,
+                    collapseAfterSelect: collapseAfterSelect
+                )
+            }
+        }
+
+        if !filteredIdleLocalRepos.isEmpty {
+            let autoExpand = hasAnyFiltersActive || (filteredQueuedReviews.isEmpty && filteredActiveBranches.isEmpty)
+            let isExpanded = autoExpand || isLocalReposExpanded
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isLocalReposExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("Local Repos (\(filteredIdleLocalRepos.count))")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(T3QueuePalette.textSecondary)
+                    Spacer()
+                    if !autoExpand {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(T3QueuePalette.textTertiary)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(autoExpand)
+
+            if isExpanded {
+                ForEach(filteredIdleLocalRepos) { rev in
+                    sidebarReviewRow(
+                        rev,
+                        queueIndex: nil,
+                        showInlineQueueControls: false,
+                        collapseAfterSelect: collapseAfterSelect
+                    )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func queueFilterGroups(collapseAfterSelect: Bool) -> some View {
+        sidebarSectionLabel("Up Next · \(filteredQueuedReviews.count)")
+        ForEach(filteredQueuedReviews) { rev in
+            sidebarReviewRow(
+                rev,
+                queueIndex: ReviewQueueHelper.queuePosition(of: rev.id, in: allQueuedReviews).map { $0 - 1 },
+                showInlineQueueControls: true,
+                collapseAfterSelect: collapseAfterSelect
+            )
+        }
+    }
+
+    private func sidebarSectionLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(T3QueuePalette.textSecondary)
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
+    }
+
+    private func sidebarReviewRow(
+        _ rev: ReviewSummary,
+        queueIndex: Int?,
+        showInlineQueueControls: Bool,
+        collapseAfterSelect: Bool
+    ) -> some View {
+        let isSelected = (activeTarget?.id == rev.id)
+        let isQueued = ReviewQueueHelper.isInQueue(rev, state: queueState)
+        let isSettled = ReviewQueueHelper.isSettled(rev, state: queueState)
+        let displayPos: Int? = queueIndex.map { $0 + 1 }
+        let timestamp = WorkSessionQueueHelper.compactRelativeTime(from: rev.updatedAt)
+        let showQuickEnqueueButton = !isQueued && !isSettled
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 2) {
+                Button {
+                    selectReview(rev, collapseAfterSelect: collapseAfterSelect)
+                } label: {
+                    HStack(alignment: .top, spacing: 9) {
+                        T3RepoMonogramBadge(
+                            name: rev.repoName,
+                            colorKey: rev.repoPath,
+                            size: 20
+                        )
+                        .padding(.top, 1)
+
+                        VStack(alignment: .leading, spacing: 2.5) {
+                            Text(rev.repoName)
+                                .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(
+                                    isSettled ? T3QueuePalette.textSecondary : T3QueuePalette.textPrimary
+                                )
+                                .lineLimit(1)
+
+                            Text(branchSubtitle(for: rev))
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(T3QueuePalette.textSecondary)
+                                .lineLimit(1)
+
+                            sidebarRowStatusLine(rev)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        VStack(alignment: .trailing, spacing: 6) {
+                            if let displayPos, isQueued {
+                                Text("#\(displayPos)")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(isSelected ? T3QueuePalette.accentBlue : T3QueuePalette.queuedAmber)
+                            } else if !timestamp.isEmpty {
+                                Text(timestamp)
+                                    .font(.system(size: 11.5, weight: .regular))
+                                    .monospacedDigit()
+                                    .foregroundStyle(T3QueuePalette.textSecondary)
+                            }
+
+                            sidebarRowStatusGlyph(rev, isSettled: isSettled)
+                        }
+                        .padding(.top, 1)
+                    }
+                    .padding(.leading, 10)
+                    .padding(.trailing, showQuickEnqueueButton ? 4 : 10)
+                    .padding(.vertical, 9)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showQuickEnqueueButton {
+                    Button {
+                        enqueueReview(rev, atTop: false)
+                    } label: {
+                        Image(systemName: "plus.circle")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(T3QueuePalette.textTertiary)
+                            .frame(width: 28, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 4)
+                    .accessibilityLabel("Add \(rev.repoName) to Review Queue")
+                }
+            }
+
+            if showInlineQueueControls, let queueIndex {
+                sidebarInlineQueueControls(rev: rev, index: queueIndex)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isSelected ? T3QueuePalette.elevatedSurface : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(isSelected ? T3QueuePalette.accentBlue.opacity(0.38) : Color.clear, lineWidth: 1)
+        )
+        .padding(.horizontal, 8)
+        .contextMenu {
+            sidebarRowContextMenu(rev: rev, isQueued: isQueued, isSettled: isSettled)
+        }
+    }
+
+    private func branchSubtitle(for rev: ReviewSummary) -> String {
+        if let cmp = rev.compareRef, !cmp.isEmpty {
+            return "\(rev.branch) · vs \(ReviewQueueHelper.compactRefLabel(cmp))"
+        }
+        return rev.branch
+    }
+
+    @ViewBuilder
+    private func sidebarRowStatusLine(_ rev: ReviewSummary) -> some View {
+        if rev.runningEdits > 0 || rev.queuedEdits > 0 {
+            Text(Self.editBadgeLabel(running: rev.runningEdits, queued: rev.queuedEdits))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.teal)
+                .lineLimit(1)
+        } else if rev.runningQuestions > 0 || rev.queuedQuestions > 0 {
+            Text(Self.askBadgeLabel(running: rev.runningQuestions, queued: rev.queuedQuestions))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(T3QueuePalette.accentBlue)
+                .lineLimit(1)
+        } else if rev.needsRepush {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(T3QueuePalette.queuedAmber)
+                    .frame(width: 5, height: 5)
+                Text("Re-push · \(rev.commitCount)c")
+                    .font(.system(size: 11))
+                    .foregroundStyle(T3QueuePalette.queuedAmber)
+                    .lineLimit(1)
+            }
+        } else if let pr = rev.prNumber, pr > 0 {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(rev.isPushedUpToDate ? T3QueuePalette.readyGreen : Color.purple)
+                    .frame(width: 5, height: 5)
+                Text(rev.isPushedUpToDate ? "PR #\(pr) · Pushed" : "PR #\(pr) · \(rev.commitCount)c")
+                    .font(.system(size: 11))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                    .lineLimit(1)
+            }
+        } else if rev.commitCount > 0 {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(commitProgressDotColor(rev))
+                    .frame(width: 5, height: 5)
+                Text(commitProgressLabel(rev))
+                    .font(.system(size: 11))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                    .lineLimit(1)
+            }
+        } else {
+            Text("HEAD explore")
+                .font(.system(size: 11))
+                .foregroundStyle(T3QueuePalette.textTertiary)
+                .lineLimit(1)
+        }
+    }
+
+    private func commitProgressDotColor(_ rev: ReviewSummary) -> Color {
+        if rev.rejected > 0 { return T3QueuePalette.errorRed }
+        if rev.isPushedUpToDate || (rev.commitCount > 0 && rev.approved == rev.commitCount) {
+            return T3QueuePalette.readyGreen
+        }
+        if rev.registered { return T3QueuePalette.accentBlue }
+        return T3QueuePalette.textTertiary
+    }
+
+    private func commitProgressLabel(_ rev: ReviewSummary) -> String {
+        if rev.approved > 0 || rev.rejected > 0 {
+            return "\(rev.commitCount)c · ✓\(rev.approved) ✗\(rev.rejected) •\(rev.pending)"
+        }
+        if rev.isPushedUpToDate {
+            return "\(rev.commitCount)c · Pushed"
+        }
+        let suffix = rev.commitCount == 1 ? "commit" : "commits"
+        return "\(rev.commitCount) \(suffix)"
+    }
+
+    @ViewBuilder
+    private func sidebarRowStatusGlyph(_ rev: ReviewSummary, isSettled: Bool) -> some View {
+        if rev.hasRunningAgents {
+            ProgressView()
+                .controlSize(.mini)
+                .tint(T3QueuePalette.accentBlue)
+                .frame(width: 15, height: 15)
+        } else if isSettled {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(T3QueuePalette.textTertiary)
+        } else if rev.needsRepush {
+            Image(systemName: "arrow.up.circle.fill")
+                .font(.system(size: 12.5))
+                .foregroundStyle(T3QueuePalette.queuedAmber)
+        } else if rev.isPushedUpToDate {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 12.5))
+                .foregroundStyle(T3QueuePalette.readyGreen)
+        } else if rev.registered {
+            Image(systemName: "paperplane.fill")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Color.cyan.opacity(0.85))
+        }
+    }
+
+    private func sidebarInlineQueueControls(rev: ReviewSummary, index: Int) -> some View {
+        HStack(spacing: 6) {
+            if canReorderVisibleQueue {
+                Button {
+                    moveReviewInQueue(rev, delta: -1)
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(T3QueuePalette.textPrimary)
+                        .frame(width: 24, height: 22)
+                        .background(Color.white.opacity(0.07))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(index == 0)
+                .opacity(index == 0 ? 0.35 : 1.0)
+
+                Button {
+                    moveReviewInQueue(rev, delta: 1)
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(T3QueuePalette.textPrimary)
+                        .frame(width: 24, height: 22)
+                        .background(Color.white.opacity(0.07))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(index + 1 >= allQueuedReviews.count)
+                .opacity(index + 1 >= allQueuedReviews.count ? 0.35 : 1.0)
+            }
+
+            if index > 0 {
+                Button {
+                    promoteReviewToTop(rev)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.up.to.line")
+                            .font(.system(size: 9, weight: .bold))
+                        Text("Top")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(T3QueuePalette.accentBlue)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(T3QueuePalette.accentBlue.opacity(0.14))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                markReviewDone(rev, advanceIfCurrent: true)
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                    Text("Done")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(T3QueuePalette.readyGreen)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(T3QueuePalette.readyGreen.opacity(0.14))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Button {
+                dequeueReview(rev)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                    .frame(width: 24, height: 22)
+                    .background(Color.white.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Remove from Review Queue")
+        }
+        .padding(.leading, 39)
+        .padding(.trailing, 10)
+        .padding(.bottom, 8)
+    }
+
+    @ViewBuilder
+    private func sidebarRowContextMenu(
+        rev: ReviewSummary,
+        isQueued: Bool,
+        isSettled: Bool
+    ) -> some View {
+        if isQueued {
+            if let pos = ReviewQueueHelper.queuePosition(of: rev.id, in: allQueuedReviews) {
+                if pos > 1 {
+                    Button {
+                        promoteReviewToTop(rev)
+                    } label: {
+                        Label("Move to Top (#1)", systemImage: "arrow.up.to.line")
+                    }
+                    Button {
+                        moveReviewInQueue(rev, delta: -1)
+                    } label: {
+                        Label("Move Up in Queue", systemImage: "arrow.up")
+                    }
+                }
+                if pos < allQueuedReviews.count {
+                    Button {
+                        moveReviewInQueue(rev, delta: 1)
+                    } label: {
+                        Label("Move Down in Queue", systemImage: "arrow.down")
+                    }
+                }
+            }
+            Button {
+                dequeueReview(rev)
+            } label: {
+                Label("Remove from Queue", systemImage: "minus.circle")
+            }
+        } else {
+            Button {
+                enqueueReview(rev, atTop: true)
+            } label: {
+                Label("Review Next (#1 in Queue)", systemImage: "text.insert")
+            }
+            Button {
+                enqueueReview(rev, atTop: false)
+            } label: {
+                Label("Add to Review Queue", systemImage: "plus.circle")
+            }
+        }
+
+        Divider()
+
+        if isSettled {
+            Button {
+                reopenReview(rev, enqueueAtTop: true)
+            } label: {
+                Label("Reopen in Queue", systemImage: "arrow.uturn.left")
+            }
+        } else {
+            Button {
+                markReviewDone(rev, advanceIfCurrent: true)
+            } label: {
+                Label("Mark Done (Settle)", systemImage: "checkmark.circle")
+            }
+        }
+
+        Divider()
+
+        Button {
+            pushSheetReview = rev
+        } label: {
+            Label("Push to GitHub...", systemImage: "arrow.up.circle.fill")
+        }
+
+        if let prURLStr = rev.prUrl, let prURL = URL(string: prURLStr) {
+            Button {
+                UIApplication.shared.open(prURL)
+            } label: {
+                Label(Self.openPRMenuLabel(number: rev.prNumber), systemImage: "arrow.up.right.square")
+            }
+        }
+
+        if rev.registered {
+            Button(role: .destructive) {
+                Task { await unregisterReview(rev.id) }
+            } label: {
+                Label("Remove from Sent", systemImage: "trash")
+            }
+        }
+    }
+
+    private var sidebarEmptyState: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(hasAnyFiltersActive ? "No matching reviews" : emptyFilterTitle)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(T3QueuePalette.textSecondary)
+
+            if hasAnyFiltersActive {
+                Button("Clear filters") {
+                    searchText = ""
+                    selectedRepoPathFilter = nil
+                    selectedScope = .all
+                }
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(T3QueuePalette.accentBlue)
+            } else if selectedFilter == .queue {
+                Button("Browse All Branches") {
+                    selectedFilter = .all
+                }
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(T3QueuePalette.accentBlue)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 18)
+    }
+
+    private var emptyFilterTitle: String {
+        switch selectedFilter {
+        case .all: return "No live reviews loaded. Pull to refresh or tap + to add a branch."
+        case .queue: return "Review Queue is empty. Tap + or long-press any branch to add it."
+        case .attention: return "No running agents or branches needing attention."
+        case .done: return "No completed or pushed reviews yet."
+        }
+    }
+
+    // MARK: - Sidebar Bottom Floating Capsule & Queue Drawer
+
+    private func sidebarBottomDock(collapseAfterSelect: Bool) -> some View {
+        VStack(spacing: 6) {
+            if isQueueDrawerExpanded {
+                reviewQueueQuickTray(collapseAfterSelect: collapseAfterSelect)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            floatingFilterCapsule
+            queueFooterRow
+        }
+        .padding(.top, 14)
+        .background(
+            LinearGradient(
+                colors: [
+                    T3QueuePalette.sidebarBackground.opacity(0.0),
+                    T3QueuePalette.sidebarBackground.opacity(0.92),
+                    T3QueuePalette.sidebarBackground,
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
+        )
+        .animation(.easeInOut(duration: 0.16), value: isQueueDrawerExpanded)
+    }
+
+    private var floatingFilterCapsule: some View {
+        HStack(spacing: 4) {
+            capsuleFilterButton(
+                filter: .all,
+                systemImage: "tray.full.fill",
+                badgeCount: 0,
+                badgeColor: T3QueuePalette.accentBlue
+            )
+            capsuleFilterButton(
+                filter: .queue,
+                systemImage: "list.number",
+                badgeCount: totalQueuedCount,
+                badgeColor: T3QueuePalette.queuedAmber
+            )
+            capsuleFilterButton(
+                filter: .attention,
+                systemImage: "sparkles",
+                badgeCount: totalAttentionCount,
+                badgeColor: T3QueuePalette.accentBlue
+            )
+            capsuleFilterButton(
+                filter: .done,
+                systemImage: "archivebox",
+                badgeCount: 0,
+                badgeColor: T3QueuePalette.readyGreen
+            )
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .background(T3QueuePalette.secondarySurface.opacity(0.96))
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(T3QueuePalette.border, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.55), radius: 12, x: 0, y: 4)
+        .padding(.horizontal, 10)
+    }
+
+    private func capsuleFilterButton(
+        filter: ReviewSidebarFilter,
+        systemImage: String,
+        badgeCount: Int,
+        badgeColor: Color
+    ) -> some View {
+        let isSelected = (selectedFilter == filter)
+        return Button {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                selectedFilter = filter
+            }
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? T3QueuePalette.accentBlue : T3QueuePalette.textPrimary.opacity(0.85))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 38)
+                    .background(
+                        Capsule()
+                            .fill(isSelected ? Color.white.opacity(0.09) : Color.clear)
+                    )
+
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .foregroundStyle(Color.black.opacity(0.9))
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(badgeColor)
+                        .clipShape(Capsule())
+                        .offset(x: -4, y: 2)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(filter.title)
+    }
+
+    private var queueFooterRow: some View {
+        Button {
+            isQueueDrawerExpanded.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                if totalAttentionCount > 0 {
+                    Circle()
+                        .fill(T3QueuePalette.accentBlue)
+                        .frame(width: 6, height: 6)
+                } else if totalQueuedCount > 0 {
+                    Circle()
+                        .fill(T3QueuePalette.queuedAmber)
+                        .frame(width: 6, height: 6)
+                }
+
+                Text("Review Queue")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+
+                Spacer()
+
+                Text("\(totalQueuedCount)")
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+
+                Image(systemName: isQueueDrawerExpanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(T3QueuePalette.textTertiary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func reviewQueueQuickTray(collapseAfterSelect: Bool) -> some View {
+        let canAdvance = ReviewQueueHelper.nextReview(
+            after: activeTarget?.liveSummary?.id,
+            in: allQueuedReviews
+        ) != nil
+        let activeLive = activeLiveReviewSummary
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("\(totalQueuedCount) queued · \(reviews.count) total")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                Spacer()
+                Button {
+                    Task { await refreshInbox() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(T3QueuePalette.textSecondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("revue.reviews.refreshButton")
+            }
+
+            HStack(spacing: 7) {
+                if canAdvance {
+                    Button {
+                        openNextInQueue(collapseAfterSelect: collapseAfterSelect)
+                        isQueueDrawerExpanded = false
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("Next")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(T3QueuePalette.accentBlue)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(T3QueuePalette.accentBlue.opacity(0.15))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("revue.reviews.nextInQueueButton")
+                }
+
+                if let activeLive {
+                    Button {
+                        markReviewDone(activeLive, advanceIfCurrent: true, collapseAfterSelect: collapseAfterSelect)
+                        isQueueDrawerExpanded = false
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("Done → Next")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(T3QueuePalette.readyGreen)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(T3QueuePalette.readyGreen.opacity(0.15))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        selectedFilter = .queue
+                        isQueueDrawerExpanded = false
+                    } label: {
+                        Text("Manage Queue")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(T3QueuePalette.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.08))
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+            }
+        }
+        .padding(12)
+        .background(T3QueuePalette.elevatedSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(T3QueuePalette.border, lineWidth: 1)
+        )
+        .padding(.horizontal, 10)
+    }
+
+    // MARK: - Right Main Pane
+
+    @ViewBuilder
+    private var rightPane: some View {
+        if let target = activeTarget {
+            ReviewReaderCover(
+                target: target,
+                serverURL: serverURL,
+                restoreCommitSha: pendingRestoreCommitSha,
+                restoreQuestionId: pendingRestoreQuestionId,
+                embeddedInSplitView: true,
+                isSidebarVisible: isSidebarVisible,
+                isTabActive: isTabActive,
+                queueItems: embeddedQueueMenuItems,
+                preferencesVersion: preferencesVersion,
+                onToggleSidebar: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isSidebarVisible.toggle()
+                    }
+                },
+                onSelectReviewById: { revID in
+                    if let match = reviews.first(where: { $0.id == revID }) {
+                        selectReview(match, collapseAfterSelect: false)
+                    }
+                },
+                onNextInQueue: {
+                    openNextInQueue(collapseAfterSelect: false)
+                },
+                onMarkDoneAndNext: {
+                    if let current = activeLiveReviewSummary {
+                        markReviewDone(current, advanceIfCurrent: true)
+                    }
+                },
+                onReviewMutated: {
+                    Task { await refreshInbox(silent: true) }
+                },
+                onDismiss: {
                     ReviewSessionStore.clear()
                     pendingRestoreCommitSha = nil
                     pendingRestoreQuestionId = nil
                     activeTarget = nil
-                    let reloaded = ReaderPreferencesStore.load()
-                    savedDefaultFontSizePt = reloaded.defaultFontSizePt
-                    savedDictationBackendMode = reloaded.dictationBackendMode
-                    savedLocalWhisperModel = reloaded.localWhisperModel
+                    reloadSavedPreferenceBadges()
+                    Task { await refreshInbox(silent: true) }
+                }
+            )
+            .clipped()
+            .id("\(serverURL):\(target.id)")
+        } else {
+            ReviewOverviewPane(
+                serverURL: serverURL,
+                isSidebarVisible: isSidebarVisible,
+                isLoading: isLoading,
+                errorMessage: errorMessage,
+                queuedReviews: allQueuedReviews,
+                activeBranches: allActiveBranches,
+                totalReviewCount: reviews.count,
+                showWhisperBanner: shouldShowInboxWhisperBanner,
+                localWhisperModel: savedLocalWhisperModel,
+                whisperEngine: whisperEngine,
+                onToggleSidebar: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isSidebarVisible.toggle()
+                    }
+                },
+                onSelectReview: { rev in
+                    selectReview(rev, collapseAfterSelect: false)
+                },
+                onOpenBundledBTCD: {
+                    openBundledBTCD(collapseAfterSelect: false)
+                },
+                onOpenAddBranch: {
+                    showAddBranchSheet = true
+                },
+                onOpenSettings: {
+                    loadSettingsDraft()
+                    showSettings = true
+                },
+                onRefresh: {
                     Task { await refreshInbox() }
                 }
-                .ignoresSafeArea()
-            }
+            )
         }
-        .preferredColorScheme(.dark)
     }
 
-    private var settingsToolbarLabel: String {
-        if let saved = savedDefaultFontSizePt {
-            return "Settings (\(saved)pt)"
+    // MARK: - Queue Actions & Selection
+
+    private func persistQueueState() {
+        ReviewQueueStore.save(queueState, for: serverURL)
+    }
+
+    private func selectReview(_ rev: ReviewSummary, collapseAfterSelect: Bool) {
+        pendingRestoreCommitSha = nil
+        pendingRestoreQuestionId = nil
+        activeTarget = .live(rev)
+        if collapseAfterSelect {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isSidebarVisible = false
+            }
         }
-        return "Settings"
+    }
+
+    private func openBundledBTCD(collapseAfterSelect: Bool) {
+        pendingRestoreCommitSha = nil
+        pendingRestoreQuestionId = nil
+        activeTarget = .bundledBTCD
+        if collapseAfterSelect {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isSidebarVisible = false
+            }
+        }
+    }
+
+    private func enqueueReview(_ rev: ReviewSummary, atTop: Bool) {
+        let currentIDs = allQueuedReviews.map(\.id)
+        ReviewQueueHelper.enqueue(
+            reviewID: rev.id,
+            isRegistered: rev.registered,
+            atTop: atTop,
+            currentQueueIDs: currentIDs,
+            state: &queueState
+        )
+        persistQueueState()
+    }
+
+    private func dequeueReview(_ rev: ReviewSummary) {
+        ReviewQueueHelper.dequeue(
+            reviewID: rev.id,
+            isRegistered: rev.registered,
+            state: &queueState
+        )
+        persistQueueState()
+    }
+
+    private func moveReviewInQueue(_ rev: ReviewSummary, delta: Int) {
+        let currentIDs = allQueuedReviews.map(\.id)
+        if ReviewQueueHelper.moveInQueue(
+            reviewID: rev.id,
+            delta: delta,
+            currentQueueIDs: currentIDs,
+            state: &queueState
+        ) {
+            persistQueueState()
+        }
+    }
+
+    private func promoteReviewToTop(_ rev: ReviewSummary) {
+        let currentIDs = allQueuedReviews.map(\.id)
+        ReviewQueueHelper.moveToTop(
+            reviewID: rev.id,
+            currentQueueIDs: currentIDs,
+            state: &queueState
+        )
+        persistQueueState()
+    }
+
+    private func markReviewDone(
+        _ rev: ReviewSummary,
+        advanceIfCurrent: Bool,
+        collapseAfterSelect: Bool = false
+    ) {
+        let wasCurrent = (activeTarget?.id == rev.id)
+        let nextTarget = wasCurrent
+            ? ReviewQueueHelper.nextReviewAfterSettling(currentID: rev.id, in: allQueuedReviews)
+            : nil
+
+        ReviewQueueHelper.settle(review: rev, state: &queueState)
+        persistQueueState()
+
+        if advanceIfCurrent && wasCurrent {
+            if let nextTarget {
+                selectReview(nextTarget, collapseAfterSelect: collapseAfterSelect)
+            } else {
+                ReviewSessionStore.clear()
+                activeTarget = nil
+            }
+        }
+    }
+
+    private func reopenReview(_ rev: ReviewSummary, enqueueAtTop: Bool) {
+        let currentIDs = allQueuedReviews.map(\.id)
+        ReviewQueueHelper.reopen(
+            reviewID: rev.id,
+            isRegistered: rev.registered,
+            enqueueAtTop: enqueueAtTop,
+            currentQueueIDs: currentIDs,
+            state: &queueState
+        )
+        persistQueueState()
+    }
+
+    private func openNextInQueue(collapseAfterSelect: Bool) {
+        guard let next = ReviewQueueHelper.nextReview(
+            after: activeTarget?.liveSummary?.id,
+            in: allQueuedReviews
+        ) else {
+            return
+        }
+        selectReview(next, collapseAfterSelect: collapseAfterSelect)
+    }
+
+    private func handleRegisteredBranch(_ entry: RegisteredReviewEntry, openImmediately: Bool) {
+        let currentIDs = allQueuedReviews.map(\.id)
+        ReviewQueueHelper.enqueue(
+            reviewID: entry.id,
+            isRegistered: true,
+            atTop: true,
+            currentQueueIDs: currentIDs,
+            state: &queueState
+        )
+        persistQueueState()
+        Task {
+            await refreshInbox(silent: true)
+            if openImmediately, let match = reviews.first(where: { $0.id == entry.id }) {
+                selectReview(match, collapseAfterSelect: false)
+            }
+        }
+    }
+
+    private func openRequestedReview(id reviewID: String) async {
+        defer { requestedReviewID = nil }
+        if let existing = reviews.first(where: { $0.id == reviewID }) {
+            if ReviewQueueHelper.isSettled(existing, state: queueState) {
+                reopenReview(existing, enqueueAtTop: true)
+            }
+            selectReview(existing, collapseAfterSelect: false)
+            return
+        }
+        let ok = await refreshInbox(silent: true)
+        if let match = reviews.first(where: { $0.id == reviewID }) {
+            if ReviewQueueHelper.isSettled(match, state: queueState) {
+                reopenReview(match, enqueueAtTop: true)
+            }
+            selectReview(match, collapseAfterSelect: false)
+        } else if ok {
+            openReviewError = "Review branch \(reviewID) is not registered yet. Wait for the worktree to initialize and try again."
+        } else {
+            openReviewError = errorMessage ?? "Unable to reach revued to open branch \(reviewID)."
+        }
+    }
+
+    // MARK: - Networking
+
+    @discardableResult
+    private func refreshInbox(silent: Bool = false) async -> Bool {
+        if !silent {
+            isLoading = true
+        }
+        defer { isLoading = false }
+        let client = api
+        do {
+            let list = try await client.listReviews()
+            if reviews != list {
+                reviews = list
+            }
+            if case let .live(openSummary) = activeTarget,
+               !list.contains(where: { $0.id == openSummary.id }) {
+                ReviewSessionStore.clear()
+                activeTarget = nil
+            }
+            if errorMessage != nil {
+                errorMessage = nil
+            }
+            restoreSavedSessionIfNeeded(from: list)
+            return true
+        } catch {
+            if !silent {
+                errorMessage = "Offline or unreachable: \(error.localizedDescription)"
+            }
+            return false
+        }
+    }
+
+    private func handleReviewUnregistered(_ id: String) {
+        let next = (activeTarget?.id == id)
+            ? ReviewQueueHelper.nextReviewAfterSettling(currentID: id, in: allQueuedReviews)
+            : nil
+        ReviewQueueHelper.removeTracking(reviewID: id, state: &queueState)
+        persistQueueState()
+        if activeTarget?.id == id {
+            if let next {
+                selectReview(next, collapseAfterSelect: false)
+            } else {
+                ReviewSessionStore.clear()
+                activeTarget = nil
+            }
+        }
+        Task { await refreshInbox(silent: true) }
+    }
+
+    private func unregisterReview(_ id: String) async {
+        do {
+            try await api.unregisterReview(reviewId: id)
+            handleReviewUnregistered(id)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func restoreSavedSessionIfNeeded(from list: [ReviewSummary]) {
+        guard !hasAttemptedSessionRestore, activeTarget == nil, requestedReviewID == nil else { return }
+        hasAttemptedSessionRestore = true
+        guard let snap = ReviewSessionStore.load(),
+              ReviewSessionContinuity.isRestorable(
+                  snapshot: snap,
+                  currentServerURL: serverURL,
+                  nowEpochSec: Date().timeIntervalSince1970
+              ),
+              let match = list.first(where: { $0.id == snap.reviewId }) else {
+            return
+        }
+        pendingRestoreCommitSha = snap.commitSha
+        pendingRestoreQuestionId = snap.activeQuestionId
+        activeTarget = .live(match)
+    }
+
+    private func reloadSavedPreferenceBadges() {
+        let reloaded = ReaderPreferencesStore.load()
+        savedDefaultFontSizePt = reloaded.defaultFontSizePt
+        savedDictationBackendMode = reloaded.dictationBackendMode
+        savedLocalWhisperModel = reloaded.localWhisperModel
+    }
+
+    // MARK: - Settings Sheet
+
+    private var settingsSheetContent: some View {
+        NavigationStack {
+            Form {
+                settingsTextSizeSection
+                settingsAgentSection
+                settingsWhisperSection
+                settingsLayoutSection
+                settingsServerSection
+            }
+            .navigationTitle("Settings")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        saveSettingsDraft()
+                    }
+                    .accessibilityIdentifier("revue.settings.saveButton")
+                }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { showSettings = false }
+                }
+            }
+        }
+    }
+
+    private var settingsTextSizeSection: some View {
+        Section {
+            Stepper {
+                HStack {
+                    Text("Code Text Size")
+                    Spacer()
+                    Text("\(draftFontSizePt) pt")
+                        .font(.system(.body, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.cyan)
+                    if !draftHasExplicitFontSize {
+                        Text("(default)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } onIncrement: {
+                if draftFontSizePt < ReaderPreferences.supportedMaxFontSizePt {
+                    setDraftFontSize(draftFontSizePt + 1, explicit: true)
+                }
+            } onDecrement: {
+                if draftFontSizePt > ReaderPreferences.supportedMinFontSizePt {
+                    setDraftFontSize(draftFontSizePt - 1, explicit: true)
+                }
+            }
+            .accessibilityIdentifier("revue.settings.fontSizeStepper")
+
+            Slider(
+                value: $draftSliderValue,
+                in: Double(ReaderPreferences.supportedMinFontSizePt)...Double(ReaderPreferences.supportedMaxFontSizePt),
+                step: 1
+            )
+            .onChange(of: draftSliderValue) { _, newValue in
+                let rounded = Int(newValue.rounded())
+                if rounded != draftFontSizePt {
+                    draftFontSizePt = rounded
+                    draftHasExplicitFontSize = true
+                }
+            }
+            .accessibilityIdentifier("revue.settings.fontSizeSlider")
+
+            HStack(spacing: 8) {
+                ForEach(Self.fontSizePresets, id: \.self) { sizePt in
+                    if draftFontSizePt == sizePt {
+                        Button("\(sizePt)pt") {
+                            setDraftFontSize(sizePt, explicit: true)
+                        }
+                        .font(.system(.footnote, design: .monospaced).weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
+                    } else {
+                        Button("\(sizePt)pt") {
+                            setDraftFontSize(sizePt, explicit: true)
+                        }
+                        .font(.system(.footnote, design: .monospaced))
+                        .frame(maxWidth: .infinity)
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("func checkBlockHeader(header *wire.BlockHeader) error {")
+                Text("    if header.Timestamp.After(maxAllowedTime) {")
+                Text("        return ruleError(ErrTimeTooNew, \"future\")")
+            }
+            .font(Font(CodeCanvasView.resolveFont(name: Tunables.default.fontFamily, size: CGFloat(draftFontSizePt))))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(Color(uiColor: ThemePalette.molokai.background))
+            .foregroundStyle(Color(uiColor: ThemePalette.molokai.textPrimary))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            Toggle("Auto-save pinch-to-zoom as default", isOn: $draftAutoSaveFontSize)
+                .accessibilityIdentifier("revue.settings.autoSaveToggle")
+
+            if draftHasExplicitFontSize {
+                Button("Reset to Server Default (\(Tunables.default.fontSizePt) pt)", role: .destructive) {
+                    setDraftFontSize(Tunables.default.fontSizePt, explicit: false)
+                }
+                .accessibilityIdentifier("revue.settings.resetFontSize")
+            }
+        } header: {
+            Text("Default Text Size")
+        } footer: {
+            Text("Used whenever you open a review. When auto-save is on, pinching to resize inside a diff updates your saved default automatically.")
+        }
+    }
+
+    private var settingsAgentSection: some View {
+        Section {
+            Picker("Default Agent CLI", selection: $draftAgentBackend) {
+                Text("Server Default (agy)").tag("")
+                Text("Antigravity (agy)").tag("agy")
+                Text("Claude Code (claude)").tag("claude")
+                Text("Codex CLI (codex)").tag("codex")
+                Text("OpenCode (opencode)").tag("opencode")
+            }
+            .accessibilityIdentifier("revue.settings.agentBackendPicker")
+        } header: {
+            Text("In-App Agent Commit Edits")
+        } footer: {
+            Text("Used when you dictate or type a line edit inside Revue. You can also override the agent per edit in the composer.")
+        }
+    }
+
+    private var settingsWhisperSection: some View {
+        Section {
+            Picker("Transcription Engine", selection: $draftDictationBackendMode) {
+                ForEach(DictationBackendMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .accessibilityIdentifier("revue.settings.dictationModePicker")
+
+            if draftDictationBackendMode == .onDeviceWhisper {
+                Picker("On-Device Model", selection: $draftLocalWhisperModel) {
+                    ForEach(LocalWhisperModel.allCases) { model in
+                        Text(model.displayName).tag(model)
+                    }
+                }
+                .accessibilityIdentifier("revue.settings.localWhisperModelPicker")
+
+                settingsWhisperModelStatusRow(for: draftLocalWhisperModel)
+            }
+        } header: {
+            Text("Voice Dictation (Whisper)")
+        } footer: {
+            Text("On-Device Whisper downloads the CoreML model once and transcribes locally on your iPad Neural Engine without server round-trip latency. Falls back to revued server Whisper until downloaded.")
+        }
+    }
+
+    private var settingsLayoutSection: some View {
+        Section("Reader Layout & Controls") {
+            Picker("Theme", selection: $draftTheme) {
+                Text("Molokai (Dark)").tag("molokai")
+                Text("Light").tag("light")
+            }
+            Toggle("Show Approve / Reject buttons", isOn: $draftShowDecisionControls)
+            Toggle("Show reading guide line", isOn: $draftShowReadingGuide)
+            Toggle("Show one-hand paging rail", isOn: $draftShowThumbRail)
+        }
+    }
+
+    private var settingsServerSection: some View {
+        Section("revued Tailscale Endpoint") {
+            TextField("https://nixos.capybara-banana.ts.net:9443", text: $draftServerURL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.system(.body, design: .monospaced))
+        }
     }
 
     private func setDraftFontSize(_ sizePt: Int, explicit: Bool) {
@@ -561,6 +1913,7 @@ struct InboxView: View {
         savedDefaultFontSizePt = updatedPreferences.defaultFontSizePt
         savedDictationBackendMode = updatedPreferences.dictationBackendMode
         savedLocalWhisperModel = updatedPreferences.localWhisperModel
+        preferencesVersion += 1
         showSettings = false
 
         if updatedPreferences.dictationBackendMode == .serverWhisper {
@@ -571,6 +1924,11 @@ struct InboxView: View {
         }
 
         if serverChanged {
+            activeTarget = nil
+            pendingRestoreCommitSha = nil
+            pendingRestoreQuestionId = nil
+            hasAttemptedSessionRestore = false
+            queueState = ReviewQueueStore.load(for: serverURL)
             Task { await refreshInbox() }
         }
     }
@@ -587,88 +1945,6 @@ struct InboxView: View {
             return true
         default:
             return false
-        }
-    }
-
-    @ViewBuilder
-    private var inboxWhisperBannerSection: some View {
-        let model = savedLocalWhisperModel
-        Section("On-Device Whisper") {
-            VStack(alignment: .leading, spacing: 8) {
-                switch whisperEngine.phase {
-                case let .downloading(active, progress) where active == model:
-                    HStack {
-                        Text("Downloading \(model.shortName)...")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text("\(Int((progress * 100).rounded()))%")
-                            .font(.system(.caption, design: .monospaced).weight(.semibold))
-                            .foregroundStyle(.cyan)
-                    }
-                    ProgressView(value: progress)
-                        .tint(.cyan)
-                    HStack {
-                        Text("One-time download • dictation uses server Whisper until ready")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Cancel", role: .destructive) {
-                            whisperEngine.cancelActivePreparation()
-                        }
-                        .buttonStyle(.borderless)
-                        .font(.caption.weight(.semibold))
-                    }
-
-                case let .specializing(active) where active == model:
-                    HStack(spacing: 10) {
-                        ProgressView()
-                            .tint(.cyan)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Optimizing \(model.shortName) for Neural Engine...")
-                                .font(.subheadline.weight(.semibold))
-                            Text("One-time CoreML compilation on this iPad")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                case let .failed(active, message) where active == model:
-                    Text("Failed to prepare \(model.shortName): \(message)")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    Button {
-                        whisperEngine.startDownloadAndLoad(model: model)
-                    } label: {
-                        Label(
-                            whisperEngine.isDownloaded(model) ? "Retry Loading \(model.shortName)" : "Retry Download (\(model.approxSizeLabel))",
-                            systemImage: "arrow.clockwise"
-                        )
-                        .font(.subheadline.weight(.semibold))
-                    }
-                    .buttonStyle(.borderless)
-                    .tint(.cyan)
-
-                default:
-                    HStack(alignment: .center, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Download \(model.shortName) (\(model.approxSizeLabel))")
-                                .font(.subheadline.weight(.semibold))
-                            Text("One-time download for fast local dictation on iPad. Uses server Whisper until ready.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Download") {
-                            whisperEngine.startDownloadAndLoad(model: model)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.cyan)
-                        .controlSize(.small)
-                        .accessibilityIdentifier("revue.inbox.downloadWhisperButton")
-                    }
-                }
-            }
-            .padding(.vertical, 2)
         }
     }
 
@@ -751,70 +2027,19 @@ struct InboxView: View {
         }
     }
 
-    private var serverHostLabel: String {
-        URL(string: serverURL)?.host ?? serverURL
-    }
-
-    private func refreshInbox(silent: Bool = false) async {
-        if !silent {
-            isLoading = true
-        }
-        defer { isLoading = false }
-        let client = RevueAPIClient(baseURLString: serverURL)
-        do {
-            let list = try await client.listReviews()
-            if reviews != list {
-                reviews = list
-            }
-            if errorMessage != nil {
-                errorMessage = nil
-            }
-            restoreSavedSessionIfNeeded(from: list)
-        } catch {
-            if !silent {
-                errorMessage = "Offline or unreachable: \(error.localizedDescription)"
-            }
-        }
-    }
-
-    private func unregisterReview(_ id: String) async {
-        let client = RevueAPIClient(baseURLString: serverURL)
-        do {
-            try await client.unregisterReview(reviewId: id)
-            await refreshInbox(silent: true)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    private func restoreSavedSessionIfNeeded(from list: [ReviewSummary]) {
-        guard !hasAttemptedSessionRestore, activeTarget == nil else { return }
-        hasAttemptedSessionRestore = true
-        guard let snap = ReviewSessionStore.load(),
-              ReviewSessionContinuity.isRestorable(
-                  snapshot: snap,
-                  currentServerURL: serverURL,
-                  nowEpochSec: Date().timeIntervalSince1970
-              ),
-              let match = list.first(where: { $0.id == snap.reviewId }) else {
-            return
-        }
-        pendingRestoreCommitSha = snap.commitSha
-        pendingRestoreQuestionId = snap.activeQuestionId
-        activeTarget = .live(match)
-    }
+    // MARK: - Static Badge Labels
 
     private static func askBadgeLabel(running: Int, queued: Int) -> String {
         if running > 0 && queued > 0 {
-            return "ASKING (+\(queued))"
+            return "Asking (+\(queued) queued)"
         }
         if running > 1 {
-            return "ASKING (\(running))"
+            return "Asking (\(running))"
         }
         if running > 0 {
-            return "ASKING"
+            return "Asking..."
         }
-        return "ASK QUEUED (\(queued))"
+        return "Ask queued (\(queued))"
     }
 
     private static func openPRMenuLabel(number: Int?) -> String {
@@ -826,20 +2051,33 @@ struct InboxView: View {
 
     private static func editBadgeLabel(running: Int, queued: Int) -> String {
         if running > 0 && queued > 0 {
-            return "EDITING (+\(queued))"
+            return "Editing (+\(queued) queued)"
         }
         if running > 0 {
-            return "EDITING"
+            return "Editing..."
         }
-        return "QUEUED (\(queued))"
+        return "Edit queued (\(queued))"
     }
 }
 
+// MARK: - Embedded UIKit Review Reader Bridge
+
+@MainActor
 struct ReviewReaderCover: UIViewControllerRepresentable {
     let target: SelectedReviewTarget
     let serverURL: String
     let restoreCommitSha: String?
     let restoreQuestionId: String?
+    var embeddedInSplitView: Bool = false
+    var isSidebarVisible: Bool = false
+    var isTabActive: Bool = true
+    var queueItems: [EmbeddedQueueMenuItem] = []
+    var preferencesVersion: Int = 0
+    var onToggleSidebar: (@MainActor () -> Void)? = nil
+    var onSelectReviewById: (@MainActor (String) -> Void)? = nil
+    var onNextInQueue: (@MainActor () -> Void)? = nil
+    var onMarkDoneAndNext: (@MainActor () -> Void)? = nil
+    var onReviewMutated: (@MainActor () -> Void)? = nil
     let onDismiss: @MainActor () -> Void
 
     func makeUIViewController(context: Context) -> ReviewShellViewController {
@@ -848,9 +2086,35 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
             serverURL: serverURL,
             restoreCommitSha: restoreCommitSha,
             restoreQuestionId: restoreQuestionId,
+            embeddedInSplitView: embeddedInSplitView,
+            isSplitSidebarVisible: isSidebarVisible,
+            isTabActive: isTabActive,
+            queueItems: queueItems,
+            preferencesVersion: preferencesVersion,
+            onToggleSplitSidebar: onToggleSidebar,
+            onSelectReviewById: onSelectReviewById,
+            onNextInQueue: onNextInQueue,
+            onMarkDoneAndNext: onMarkDoneAndNext,
+            onReviewMutated: onReviewMutated,
             onDismissToInbox: onDismiss
         )
     }
 
-    func updateUIViewController(_ uiViewController: ReviewShellViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: ReviewShellViewController, context: Context) {
+        uiViewController.syncEmbeddedSplitState(
+            isSidebarVisible: isSidebarVisible,
+            isTabActive: isTabActive,
+            queueItems: queueItems,
+            preferencesVersion: preferencesVersion,
+            onToggleSidebar: onToggleSidebar,
+            onSelectReviewById: onSelectReviewById,
+            onNextInQueue: onNextInQueue,
+            onMarkDoneAndNext: onMarkDoneAndNext,
+            onReviewMutated: onReviewMutated
+        )
+    }
+
+    static func dismantleUIViewController(_ uiViewController: ReviewShellViewController, coordinator: ()) {
+        uiViewController.cleanupOnRemoval()
+    }
 }

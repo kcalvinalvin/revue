@@ -43,6 +43,36 @@ enum ReviewSessionStore {
     }
 }
 
+/// Persists per-server Review Queue ordering, pinned branches, and settled reviews in UserDefaults.
+enum ReviewQueueStore {
+    private static let keyPrefix = "revue.reviewQueue.v1."
+
+    private static func storageKey(for serverURL: String) -> String {
+        keyPrefix + ReviewSessionContinuity.normalizeServerURL(serverURL)
+    }
+
+    static func load(
+        for serverURL: String,
+        from defaults: UserDefaults = .standard
+    ) -> ReviewQueueState {
+        guard let data = defaults.data(forKey: storageKey(for: serverURL)),
+              let state = try? JSONDecoder().decode(ReviewQueueState.self, from: data) else {
+            return ReviewQueueState()
+        }
+        return state
+    }
+
+    static func save(
+        _ state: ReviewQueueState,
+        for serverURL: String,
+        to defaults: UserDefaults = .standard
+    ) {
+        if let data = try? JSONEncoder().encode(state) {
+            defaults.set(data, forKey: storageKey(for: serverURL))
+        }
+    }
+}
+
 /// Swift 6 strict-concurrency-safe wrapper around UIApplication background execution tasks.
 /// Keeps outgoing agent launch POST requests alive if the reviewer immediately switches apps.
 @MainActor

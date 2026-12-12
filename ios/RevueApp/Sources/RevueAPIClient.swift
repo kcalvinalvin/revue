@@ -264,6 +264,32 @@ final class RevueAPIClient: Sendable {
         return try await decode(PullRequestInfo.self, from: req)
     }
 
+    func registerReview(
+        repoPath: String,
+        branch: String,
+        baseRef: String? = nil,
+        compareRef: String? = nil
+    ) async throws -> RegisteredReviewEntry {
+        var req = URLRequest(url: try makeURL("/v1/reviews/register"), timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct RegisterBody: Encodable {
+            let repoPath: String
+            let branch: String
+            let baseRef: String
+            let compareRef: String?
+        }
+        let trimmedBase = baseRef?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedCompare = compareRef?.trimmingCharacters(in: .whitespacesAndNewlines)
+        req.httpBody = try JSONEncoder().encode(RegisterBody(
+            repoPath: repoPath,
+            branch: branch,
+            baseRef: trimmedBase,
+            compareRef: (trimmedCompare?.isEmpty == false) ? trimmedCompare : nil
+        ))
+        return try await decode(RegisteredReviewEntry.self, from: req)
+    }
+
     func unregisterReview(reviewId: String) async throws {
         var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)"), timeoutInterval: 15)
         req.httpMethod = "DELETE"

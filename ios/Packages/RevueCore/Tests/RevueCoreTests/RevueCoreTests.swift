@@ -4359,6 +4359,216 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertTrue(QuestionSyncMerge.shouldAdopt(current: qDoneLater, incoming: qRemappedSha))
     }
 
+    func testReviewQueueOrderingEnqueuingReorderingSettlingAndAutoResurface() throws {
+        let revSentOld = ReviewSummary(
+            id: "rev_sent_old",
+            repoName: "btcd-pr-2709",
+            repoPath: "/repos/btcd-pr-2709",
+            branch: "pr-2709",
+            baseRef: "master",
+            headSha: "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+            shortHead: "aaaa1111",
+            commitCount: 1,
+            approved: 0,
+            rejected: 0,
+            pending: 1,
+            registered: true,
+            updatedAt: "2026-12-08T07:09:51Z"
+        )
+        let revSentNew = ReviewSummary(
+            id: "rev_sent_new",
+            repoName: "btcd-tip-bridge",
+            repoPath: "/repos/btcd-tip-bridge",
+            branch: "2026-12-09-tip-bridge",
+            baseRef: "master",
+            headSha: "bbbb1111cccc2222dddd3333eeee4444ffff5555",
+            shortHead: "bbbb1111",
+            commitCount: 5,
+            approved: 2,
+            rejected: 0,
+            pending: 3,
+            registered: true,
+            updatedAt: "2026-12-10T07:51:59Z",
+            prNumber: 42,
+            prUrl: "https://github.com/example/btcd/pull/42"
+        )
+        let revLocalActive = ReviewSummary(
+            id: "rev_local_active",
+            repoName: "utreexo-l0",
+            repoPath: "/repos/utreexo-l0",
+            branch: "2026-12-06-l0-slices",
+            baseRef: "main",
+            headSha: "cccc1111",
+            shortHead: "cccc1111",
+            commitCount: 8,
+            approved: 0,
+            rejected: 0,
+            pending: 8,
+            registered: false,
+            updatedAt: "2026-12-09T18:04:10Z",
+            runningEdits: 1
+        )
+        let revLocalIdle = ReviewSummary(
+            id: "rev_local_idle",
+            repoName: "bips",
+            repoPath: "/repos/bips",
+            branch: "master",
+            baseRef: "master",
+            headSha: "dddd1111",
+            shortHead: "dddd1111",
+            commitCount: 0,
+            approved: 0,
+            rejected: 0,
+            pending: 0,
+            registered: false,
+            updatedAt: "2026-11-01T10:00:00Z"
+        )
+        let revPushed = ReviewSummary(
+            id: "rev_pushed",
+            repoName: "revue",
+            repoPath: "/repos/revue",
+            branch: "feat/split",
+            baseRef: "main",
+            headSha: "eeee1111",
+            shortHead: "eeee1111",
+            commitCount: 2,
+            approved: 2,
+            rejected: 0,
+            pending: 0,
+            registered: false,
+            updatedAt: "2026-12-11T09:00:00Z",
+            lastPushedSha: "eeee1111"
+        )
+
+        let all = [revSentOld, revSentNew, revLocalActive, revLocalIdle, revPushed]
+        var state = ReviewQueueState()
+
+        // Default queue auto-populates registered reviews newest-first.
+        let initialQueue = ReviewQueueHelper.orderedQueue(from: all, state: state)
+        XCTAssertEqual(initialQueue.map(\.id), ["rev_sent_new", "rev_sent_old"])
+        XCTAssertEqual(ReviewQueueHelper.activeBranches(from: all, state: state).map(\.id), ["rev_local_active", "rev_pushed"])
+        XCTAssertEqual(ReviewQueueHelper.idleLocalRepos(from: all, state: state).map(\.id), ["rev_local_idle"])
+        XCTAssertEqual(ReviewQueueHelper.attentionReviews(from: all, state: state).map(\.id), ["rev_local_active"])
+        XCTAssertEqual(ReviewQueueHelper.doneReviews(from: all, state: state).map(\.id), ["rev_pushed"])
+
+        // Pin local branch at top of queue and reorder down.
+        ReviewQueueHelper.enqueue(
+            reviewID: "rev_local_active",
+            atTop: true,
+            currentQueueIDs: initialQueue.map(\.id),
+            state: &state
+        )
+        let afterPin = ReviewQueueHelper.orderedQueue(from: all, state: state)
+        XCTAssertEqual(afterPin.map(\.id), ["rev_local_active", "rev_sent_new", "rev_sent_old"])
+        XCTAssertEqual(ReviewQueueHelper.queuePosition(of: "rev_sent_new", in: afterPin), 2)
+
+        XCTAssertTrue(
+            ReviewQueueHelper.moveInQueue(
+                reviewID: "rev_local_active",
+                delta: 1,
+                currentQueueIDs: afterPin.map(\.id),
+                state: &state
+            )
+        )
+        let afterMove = ReviewQueueHelper.orderedQueue(from: all, state: state)
+        XCTAssertEqual(afterMove.map(\.id), ["rev_sent_new", "rev_local_active", "rev_sent_old"])
+
+        // Stepping forward/backward wraps cleanly.
+        XCTAssertEqual(ReviewQueueHelper.nextReview(after: "rev_sent_new", in: afterMove)?.id, "rev_local_active")
+        XCTAssertEqual(ReviewQueueHelper.nextReview(after: "rev_sent_old", in: afterMove)?.id, "rev_sent_new")
+        XCTAssertEqual(ReviewQueueHelper.previousReview(before: "rev_sent_new", in: afterMove)?.id, "rev_sent_old")
+        XCTAssertEqual(ReviewQueueHelper.nextReviewAfterSettling(currentID: "rev_sent_old", in: afterMove)?.id, "rev_local_active")
+
+        // Settling moves review to Done and removes it from Queue/All.
+        ReviewQueueHelper.settle(review: revSentNew, state: &state)
+        XCTAssertTrue(ReviewQueueHelper.isSettled(revSentNew, state: state))
+        XCTAssertFalse(ReviewQueueHelper.isInQueue(revSentNew, state: state))
+        XCTAssertEqual(ReviewQueueHelper.orderedQueue(from: all, state: state).map(\.id), ["rev_local_active", "rev_sent_old"])
+        XCTAssertEqual(ReviewQueueHelper.doneReviews(from: all, state: state).map(\.id), ["rev_sent_new", "rev_pushed"])
+
+        // Auto-resurface when HEAD advances on a settled review.
+        let revSentNewUpdatedHead = ReviewSummary(
+            id: revSentNew.id,
+            repoName: revSentNew.repoName,
+            repoPath: revSentNew.repoPath,
+            branch: revSentNew.branch,
+            baseRef: revSentNew.baseRef,
+            headSha: "9999888877776666555544443333222211110000",
+            shortHead: "99998888",
+            commitCount: 6,
+            approved: 2,
+            rejected: 0,
+            pending: 4,
+            registered: true,
+            updatedAt: "2026-12-12T01:00:00Z"
+        )
+        XCTAssertFalse(ReviewQueueHelper.isSettled(revSentNewUpdatedHead, state: state))
+        XCTAssertTrue(ReviewQueueHelper.isInQueue(revSentNewUpdatedHead, state: state))
+
+        // Auto-resurface when an agent starts running on a settled review even before HEAD moves.
+        let revSentNewAsking = ReviewSummary(
+            id: revSentNew.id,
+            repoName: revSentNew.repoName,
+            repoPath: revSentNew.repoPath,
+            branch: revSentNew.branch,
+            baseRef: revSentNew.baseRef,
+            headSha: revSentNew.headSha,
+            shortHead: revSentNew.shortHead,
+            commitCount: revSentNew.commitCount,
+            approved: revSentNew.approved,
+            rejected: revSentNew.rejected,
+            pending: revSentNew.pending,
+            registered: true,
+            updatedAt: revSentNew.updatedAt,
+            runningQuestions: 1
+        )
+        XCTAssertFalse(ReviewQueueHelper.isSettled(revSentNewAsking, state: state))
+
+        // Dequeue a registered review keeps it in All (not settled), out of Queue.
+        ReviewQueueHelper.dequeue(reviewID: "rev_sent_old", isRegistered: true, state: &state)
+        XCTAssertFalse(ReviewQueueHelper.isInQueue(revSentOld, state: state))
+        XCTAssertFalse(ReviewQueueHelper.isSettled(revSentOld, state: state))
+
+        // Reopening a registered review places it at #1 without leaving a stale local pin.
+        ReviewQueueHelper.reopen(
+            reviewID: revSentNew.id,
+            isRegistered: true,
+            enqueueAtTop: true,
+            currentQueueIDs: ["rev_local_active"],
+            state: &state
+        )
+        XCTAssertFalse(state.pinnedIDs.contains(revSentNew.id))
+        XCTAssertEqual(ReviewQueueHelper.orderedQueue(from: all, state: state).first?.id, revSentNew.id)
+
+        // Removing tracking clears all local queue/settled state for an unregistered branch.
+        ReviewQueueHelper.removeTracking(reviewID: "rev_local_active", state: &state)
+        XCTAssertFalse(state.pinnedIDs.contains("rev_local_active"))
+        XCTAssertFalse(state.orderedIDs.contains("rev_local_active"))
+
+        // Search and scope filtering.
+        let searchPR = ReviewQueueHelper.filtered(
+            all,
+            state: ReviewQueueState(),
+            filter: .all,
+            scope: .sentAndQueued,
+            repoPath: nil,
+            searchQuery: "pr #42"
+        )
+        XCTAssertEqual(searchPR.map(\.id), ["rev_sent_new"])
+
+        // Round-trip persistence of ReviewQueueState & decoding of RegisteredReviewEntry.
+        let encoded = try JSONEncoder().encode(state)
+        let decodedState = try JSONDecoder().decode(ReviewQueueState.self, from: encoded)
+        XCTAssertEqual(decodedState, state)
+
+        let regJSON = #"{"id":"rev_abc","repoName":"btcd","repoPath":"/repos/btcd","branch":"feat/x","baseRef":"master","updatedAt":"2026-12-12T00:00:00Z"}"#
+        let entry = try JSONDecoder().decode(RegisteredReviewEntry.self, from: Data(regJSON.utf8))
+        XCTAssertEqual(entry.id, "rev_abc")
+        XCTAssertEqual(entry.branch, "feat/x")
+        XCTAssertEqual(ReviewQueueHelper.compactRefLabel("0123456789abcdef0123456789abcdef01234567"), "01234567")
+        XCTAssertEqual(ReviewQueueHelper.compactRefLabel("origin/very-long-feature-branch-name"), "origin/very-lon...")
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -4403,5 +4613,6 @@ final class RevueCoreTests: XCTestCase {
         ("testPollBackoffPolicyDoublesAndCapsSafely", testPollBackoffPolicyDoublesAndCapsSafely),
         ("testAppForegroundSyncStateCoalescesBackgroundAndStageManagerSwitches", testAppForegroundSyncStateCoalescesBackgroundAndStageManagerSwitches),
         ("testQuestionSyncMergeAdoptsFresherAndRejectsStaleSnapshots", testQuestionSyncMergeAdoptsFresherAndRejectsStaleSnapshots),
+        ("testReviewQueueOrderingEnqueuingReorderingSettlingAndAutoResurface", testReviewQueueOrderingEnqueuingReorderingSettlingAndAutoResurface),
     ]
 }

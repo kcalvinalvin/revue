@@ -58,7 +58,16 @@ private struct StepperSignature: Equatable, Sendable {
     let fgKey: UInt64
 }
 
-/// Full-screen native iPadOS code review reader:
+struct EmbeddedQueueMenuItem: Equatable, Sendable {
+    let id: String
+    let position: Int
+    let repoName: String
+    let branch: String
+    let isCurrent: Bool
+    let hasActiveAgents: Bool
+}
+
+/// Full-screen or split-pane embedded native iPadOS code review reader:
 /// - Recycled opaque Core Text CodeCanvasView spanning full width by default
 /// - Unified top bar + slide-over Commits & Files Navigator drawer + contextual Dive/Compare sub-bar
 /// - Stable 3-zone docked bottom toolbar (Commit stepper, Files/Whole/Compare, Edits + optional Yes/No)
@@ -69,6 +78,17 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private let target: SelectedReviewTarget
     private let api: RevueAPIClient
     private let onDismissToInbox: (@MainActor () -> Void)?
+    private let embeddedInSplitView: Bool
+    private var isSplitSidebarVisible: Bool
+    private var isEmbeddedTabActive: Bool
+    private var onToggleSplitSidebar: (@MainActor () -> Void)?
+    private var onSelectReviewById: (@MainActor (String) -> Void)?
+    private var onNextInQueue: (@MainActor () -> Void)?
+    private var onMarkDoneAndNext: (@MainActor () -> Void)?
+    private var onReviewMutated: (@MainActor () -> Void)?
+    private var embeddedQueueItems: [EmbeddedQueueMenuItem] = []
+    private var appliedPreferencesVersion: Int = 0
+    private var lastQueueMenuSignature: String = ""
 
     private var liveReviewID: String?
     private var liveDetail: ReviewDetail?
@@ -129,6 +149,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private let topBar = UIView()
     private let topBarDivider = UIView()
     private let inboxButton = UIButton(type: .system)
+    private let splitSidebarButton = UIButton(type: .system)
     private let navigatorButton = UIButton(type: .system)
     private let commitTitleControl = UIControl()
     private let commitStatusDot = UIView()
@@ -266,6 +287,16 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         serverURL: String? = nil,
         restoreCommitSha: String? = nil,
         restoreQuestionId: String? = nil,
+        embeddedInSplitView: Bool = false,
+        isSplitSidebarVisible: Bool = false,
+        isTabActive: Bool = true,
+        queueItems: [EmbeddedQueueMenuItem] = [],
+        preferencesVersion: Int = 0,
+        onToggleSplitSidebar: (@MainActor () -> Void)? = nil,
+        onSelectReviewById: (@MainActor (String) -> Void)? = nil,
+        onNextInQueue: (@MainActor () -> Void)? = nil,
+        onMarkDoneAndNext: (@MainActor () -> Void)? = nil,
+        onReviewMutated: (@MainActor () -> Void)? = nil,
         onDismissToInbox: (@MainActor () -> Void)? = nil
     ) {
         let loadedPreferences = ReaderPreferencesStore.load()
@@ -274,6 +305,16 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         self.api = RevueAPIClient(baseURLString: serverURL)
         self.pendingRestoreCommitSha = restoreCommitSha
         self.pendingRestoreQuestionId = restoreQuestionId
+        self.embeddedInSplitView = embeddedInSplitView
+        self.isSplitSidebarVisible = isSplitSidebarVisible
+        self.isEmbeddedTabActive = isTabActive
+        self.embeddedQueueItems = queueItems
+        self.appliedPreferencesVersion = preferencesVersion
+        self.onToggleSplitSidebar = onToggleSplitSidebar
+        self.onSelectReviewById = onSelectReviewById
+        self.onNextInQueue = onNextInQueue
+        self.onMarkDoneAndNext = onMarkDoneAndNext
+        self.onReviewMutated = onReviewMutated
         self.onDismissToInbox = onDismissToInbox
         self.preferences = loadedPreferences
         self.tunables = initialTunables
@@ -282,9 +323,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             sceneWidth: 756,
             sceneHeight: 1158,
             tunables: initialTunables,
-            safeAreaTop: 24,
-            safeAreaBottom: 20,
-            topBarHeight: 46,
+            safeAreaTop: embeddedInSplitView ? 0 : 24,
+            safeAreaBottom: embeddedInSplitView ? 0 : 20,
+            topBarHeight: embeddedInSplitView ? 52 : 46,
             subBarHeight: 0,
             bottomBarHeight: 52,
             showRail: loadedPreferences.showThumbRail,
@@ -298,6 +339,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let initialTunables = loadedPreferences.applying(to: .default)
         self.target = .bundledBTCD
         self.api = RevueAPIClient()
+        self.embeddedInSplitView = false
+        self.isSplitSidebarVisible = false
+        self.isEmbeddedTabActive = true
         self.onDismissToInbox = nil
         self.preferences = loadedPreferences
         self.tunables = initialTunables
@@ -326,7 +370,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     private func computeCurrentLayoutMetrics(width: Double, height: Double) -> LayoutMetrics {
-        let topSafe = max(20.0, Double(view.safeAreaInsets.top))
+        let topSafe = embeddedInSplitView
+            ? Double(view.safeAreaInsets.top)
+            : max(20.0, Double(view.safeAreaInsets.top))
         let bottomSafe = Double(view.safeAreaInsets.bottom)
         return LayoutMetrics.compute(
             sceneWidth: width,
@@ -334,12 +380,108 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             tunables: tunables,
             safeAreaTop: topSafe,
             safeAreaBottom: bottomSafe,
-            topBarHeight: 46.0,
+            topBarHeight: embeddedInSplitView ? 52.0 : 46.0,
             subBarHeight: expectedSubBarHeight(),
             bottomBarHeight: 52.0,
             showRail: preferences.showThumbRail,
             fullWidthBars: true
         )
+    }
+
+    /// Updates split-pane sidebar highlight, tab visibility polling, long-press Review Queue
+    /// quick-switch menu, and live preferences when hosted inside the Reviews split workspace.
+    func syncEmbeddedSplitState(
+        isSidebarVisible: Bool,
+        isTabActive: Bool,
+        queueItems: [EmbeddedQueueMenuItem],
+        preferencesVersion: Int,
+        onToggleSidebar: (@MainActor () -> Void)?,
+        onSelectReviewById: (@MainActor (String) -> Void)?,
+        onNextInQueue: (@MainActor () -> Void)?,
+        onMarkDoneAndNext: (@MainActor () -> Void)?,
+        onReviewMutated: (@MainActor () -> Void)?
+    ) {
+        self.onToggleSplitSidebar = onToggleSidebar
+        self.onSelectReviewById = onSelectReviewById
+        self.onNextInQueue = onNextInQueue
+        self.onMarkDoneAndNext = onMarkDoneAndNext
+        self.onReviewMutated = onReviewMutated
+
+        if self.isSplitSidebarVisible != isSidebarVisible {
+            self.isSplitSidebarVisible = isSidebarVisible
+            updateSplitSidebarButtonAppearance()
+        }
+        if self.isEmbeddedTabActive != isTabActive {
+            self.isEmbeddedTabActive = isTabActive
+            if isTabActive {
+                if isViewLoaded && liveDetail != nil {
+                    scheduleForegroundSync()
+                }
+            } else {
+                editPollTask?.cancel()
+                editPollTask = nil
+                questionPollTask?.cancel()
+                questionPollTask = nil
+                pollingQuestionID = nil
+                foregroundSyncTask?.cancel()
+                foregroundSyncTask = nil
+            }
+        }
+        if self.embeddedQueueItems != queueItems {
+            self.embeddedQueueItems = queueItems
+            updateSplitSidebarQuickMenu()
+        }
+        if preferencesVersion != appliedPreferencesVersion {
+            appliedPreferencesVersion = preferencesVersion
+            reloadSavedPreferencesLive()
+        }
+    }
+
+    /// Cancels polling tasks and removes observers when torn down by SwiftUI split-view switching.
+    func cleanupOnRemoval() {
+        cancelBackgroundTasks()
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private func reloadSavedPreferencesLive() {
+        let updatedPrefs = ReaderPreferencesStore.load()
+        let updatedTunables = updatedPrefs.applying(to: serverTunables)
+        let themeChanged = (updatedTunables.theme != tunables.theme)
+        let railChanged = (updatedPrefs.showThumbRail != preferences.showThumbRail)
+            || (updatedTunables.railSide != tunables.railSide)
+        let fontChanged = (updatedTunables.fontSizePt != state.fontSizePt)
+            && (updatedPrefs.defaultFontSizePt != preferences.defaultFontSizePt)
+
+        preferences = updatedPrefs
+        tunables = updatedTunables
+        if fontChanged {
+            state.fontSizePt = updatedTunables.fontSizePt
+        }
+        guard isViewLoaded else { return }
+        if themeChanged {
+            applyThemeToChrome()
+        }
+        var restoredY: Double? = nil
+        if railChanged || fontChanged {
+            let oldMap = displayMap
+            let oldPane = state.pane
+            let oldScrollY = Double(codeCanvas.contentOffset.y)
+            let layoutRestored = syncLayoutMetricsIfNeeded()
+            if layoutRestored != nil {
+                restoredY = layoutRestored
+            } else if fontChanged {
+                rebuildDisplayMap()
+                if let oldMap {
+                    restoredY = reanchorAfterDisplayMapRebuild(
+                        oldMap: oldMap,
+                        oldPane: oldPane,
+                        oldScrollY: oldScrollY
+                    )
+                }
+            }
+            requestFrameRelayout()
+        }
+        refreshAllUI(targetScrollY: restoredY)
     }
 
     @discardableResult
@@ -419,7 +561,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         if isBeingDismissed || isMovingFromParent || (parent?.isBeingDismissed == true) {
-            cancelBackgroundTasks()
+            cleanupOnRemoval()
         }
     }
 
@@ -468,7 +610,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     private func scheduleForegroundSync() {
-        guard let reviewID = liveReviewID else { return }
+        guard let reviewID = liveReviewID, isEmbeddedTabActive else { return }
         // Restart local polling loops immediately on foreground resume so we never wait
         // on a TCP/Tailscale socket that iOS suspended in the background.
         editPollTask?.cancel()
@@ -680,6 +822,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let pal = ThemePalette.forName(tunables.theme)
         overrideUserInterfaceStyle = (tunables.theme.lowercased() == "light") ? .light : .dark
         view.backgroundColor = pal.background
+        view.clipsToBounds = true
 
         // MARK: Top Bar
         topBar.backgroundColor = pal.chromeBackground
@@ -704,8 +847,22 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         topBar.addSubview(inboxButton)
 
         configureTopIconButton(
-            navigatorButton,
+            splitSidebarButton,
             symbolName: "sidebar.left",
+            id: "revue.topBar.reviewsSidebar",
+            action: #selector(tapToggleSplitSidebar)
+        )
+        splitSidebarButton.showsMenuAsPrimaryAction = false
+        splitSidebarButton.isHidden = !embeddedInSplitView
+        topBar.addSubview(splitSidebarButton)
+        if embeddedInSplitView {
+            updateSplitSidebarButtonAppearance()
+            updateSplitSidebarQuickMenu()
+        }
+
+        configureTopIconButton(
+            navigatorButton,
+            symbolName: embeddedInSplitView ? "list.bullet" : "sidebar.left",
             id: "revue.topBar.navigator",
             action: #selector(tapToggleNavigator)
         )
@@ -1401,12 +1558,20 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let padX: CGFloat = 10
 
         var leftX = padX
-        if onDismissToInbox != nil {
+        if embeddedInSplitView {
+            inboxButton.isHidden = true
+            splitSidebarButton.isHidden = false
+            let sideW: CGFloat = 36
+            splitSidebarButton.frame = CGRect(x: leftX, y: btnY, width: sideW, height: btnH)
+            leftX += sideW + 6
+        } else if onDismissToInbox != nil {
+            splitSidebarButton.isHidden = true
             inboxButton.isHidden = false
             let inboxW = max(68, ceil(inboxButton.sizeThatFits(CGSize(width: 112, height: btnH)).width))
             inboxButton.frame = CGRect(x: leftX, y: btnY, width: inboxW, height: btnH)
             leftX += inboxW + 6
         } else {
+            splitSidebarButton.isHidden = true
             inboxButton.isHidden = true
         }
 
@@ -1667,7 +1832,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let topY = CGFloat(layoutMetrics.statusHeight)
         let h = max(120, view.bounds.height - topY)
         navigatorBackdrop.frame = CGRect(x: 0, y: topY, width: view.bounds.width, height: h)
-        let drawerW = min(340, max(280, view.bounds.width * 0.44))
+        let maxDrawerW = max(220, view.bounds.width - 24)
+        let drawerW = min(340, min(maxDrawerW, max(280, view.bounds.width * 0.44)))
         let drawerX: CGFloat = isNavigatorOpen ? 0 : -drawerW
         navigatorContainer.frame = CGRect(x: drawerX, y: topY, width: drawerW, height: h)
         navigatorHostVC?.view.frame = navigatorContainer.bounds
@@ -3540,8 +3706,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         guard let reviewID = liveReviewID, let fixture, commitIndex < fixture.commits.count else { return }
         let sha = fixture.commits[commitIndex].sha
         let opId = UUID().uuidString
-        Task {
-            try? await api.decide(reviewId: reviewID, opId: opId, sha: sha, decision: decision)
+        Task { [weak self] in
+            guard let self else { return }
+            try? await self.api.decide(reviewId: reviewID, opId: opId, sha: sha, decision: decision)
+            self.onReviewMutated?()
         }
     }
 
@@ -3645,8 +3813,92 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     @objc private func tapInbox() {
-        cancelBackgroundTasks()
+        cleanupOnRemoval()
         onDismissToInbox?()
+    }
+
+    @objc private func tapToggleSplitSidebar() {
+        onToggleSplitSidebar?()
+    }
+
+    private func updateSplitSidebarButtonAppearance() {
+        guard embeddedInSplitView else { return }
+        let pal = ThemePalette.forName(tunables.theme)
+        splitSidebarButton.accessibilityLabel = isSplitSidebarVisible ? "Hide Reviews Sidebar" : "Show Reviews Sidebar"
+        if isSplitSidebarVisible {
+            splitSidebarButton.tintColor = pal.typeColor
+            splitSidebarButton.backgroundColor = pal.typeColor.withAlphaComponent(0.18)
+            splitSidebarButton.layer.borderWidth = 1
+            splitSidebarButton.layer.borderColor = pal.typeColor.withAlphaComponent(0.45).cgColor
+        } else {
+            splitSidebarButton.tintColor = pal.textPrimary
+            splitSidebarButton.backgroundColor = pal.railButtonBackground
+            splitSidebarButton.layer.borderWidth = 0
+            splitSidebarButton.layer.borderColor = nil
+        }
+    }
+
+    private func updateSplitSidebarQuickMenu() {
+        guard embeddedInSplitView else { return }
+        let isLiveReview = (target.liveSummary != nil)
+        let sig = embeddedQueueItems
+            .map { "\($0.id)|\($0.position)|\($0.isCurrent)|\($0.hasActiveAgents)|\($0.repoName)|\($0.branch)" }
+            .joined(separator: ";") + "|live=\(isLiveReview)"
+        guard sig != lastQueueMenuSignature else { return }
+        lastQueueMenuSignature = sig
+
+        var sections: [UIMenuElement] = []
+
+        var navActions: [UIAction] = []
+        if embeddedQueueItems.count > 1 || (embeddedQueueItems.count == 1 && !embeddedQueueItems[0].isCurrent) {
+            navActions.append(UIAction(
+                title: "Next in Review Queue",
+                image: UIImage(systemName: "arrow.right.circle")
+            ) { [weak self] _ in
+                self?.onNextInQueue?()
+            })
+        }
+        if isLiveReview {
+            navActions.append(UIAction(
+                title: "Mark Done & Next",
+                image: UIImage(systemName: "checkmark.circle")
+            ) { [weak self] _ in
+                self?.onMarkDoneAndNext?()
+            })
+        }
+        if !navActions.isEmpty {
+            sections.append(UIMenu(title: "", options: .displayInline, children: navActions))
+        }
+
+        if !embeddedQueueItems.isEmpty {
+            let queueActions: [UIAction] = embeddedQueueItems.prefix(12).map { item in
+                let subtitle = item.hasActiveAgents ? "\(item.branch) · AI active" : item.branch
+                let action = UIAction(
+                    title: "#\(item.position)  \(item.repoName)",
+                    subtitle: subtitle,
+                    image: item.isCurrent ? UIImage(systemName: "checkmark") : nil,
+                    state: item.isCurrent ? .on : .off
+                ) { [weak self] _ in
+                    self?.onSelectReviewById?(item.id)
+                }
+                return action
+            }
+            sections.append(UIMenu(title: "Review Queue", options: .displayInline, children: queueActions))
+        }
+
+        if onDismissToInbox != nil {
+            let overviewAction = UIAction(
+                title: "Reviews Overview",
+                image: UIImage(systemName: "square.grid.2x2")
+            ) { [weak self] _ in
+                self?.tapInbox()
+            }
+            sections.append(UIMenu(title: "", options: .displayInline, children: [overviewAction]))
+        }
+
+        splitSidebarButton.menu = sections.isEmpty
+            ? nil
+            : UIMenu(title: "Switch Review", children: sections)
     }
     @objc private func railKeyTouchDown(_ sender: UIButton) { railKeyDownAt[ObjectIdentifier(sender)] = CACurrentMediaTime() }
     @objc private func railKeyTouchCancel(_ sender: UIButton) { railKeyDownAt.removeValue(forKey: ObjectIdentifier(sender)) }
@@ -3797,6 +4049,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
               state.screen == .code else {
             return
         }
+        if embeddedInSplitView && !isSplitSidebarVisible {
+            onToggleSplitSidebar?()
+            return
+        }
         presentNavigator(tab: navigatorActiveTab)
     }
 
@@ -3914,6 +4170,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             }
             self.requestFrameRelayout()
             self.refreshAllUI()
+            self.onReviewMutated?()
         }
     }
 
@@ -4394,6 +4651,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         topBar.backgroundColor = pal.chromeBackground
         topBarDivider.backgroundColor = pal.border.withAlphaComponent(0.55)
         inboxButton.tintColor = pal.typeColor
+        updateSplitSidebarButtonAppearance()
         navigatorButton.tintColor = pal.textPrimary
         navigatorButton.backgroundColor = pal.railButtonBackground
         commitTitleControl.backgroundColor = pal.railButtonBackground.withAlphaComponent(0.85)
@@ -6448,6 +6706,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             }
             state.scrollY = targetY
             refreshAllUI(targetScrollY: targetY)
+            onReviewMutated?()
             persistSessionContinuity()
         } catch {
             refreshAllUI()
