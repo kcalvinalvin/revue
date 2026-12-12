@@ -119,6 +119,9 @@ func TestReviewRegisterDecideRebaseAndReadFile(t *testing.T) {
 	if clampedFC.TotalLines != 4 || clampedFC.StartLine != 3 || clampedFC.EndLine != 4 || len(clampedFC.Lines) != 2 {
 		t.Fatalf("unexpected clamped file content: %+v", clampedFC)
 	}
+	if clampedFC.Sections[3] != "package m" || clampedFC.Sections[4] != "func One() int { return 1 }" {
+		t.Fatalf("unexpected sections before and within the slice: %v", clampedFC.Sections)
+	}
 
 	// Start past EOF returns empty slice with exact TotalLines (no error)
 	eofFC, err := mgr.ReadFileRangeAtCommit(ctx, reg.ID, sha1, "math.go", 10, 20)

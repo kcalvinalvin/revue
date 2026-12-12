@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unicode/utf8"
 )
@@ -130,6 +131,25 @@ func TestExtractRangeUnderHostileGitConfig(t *testing.T) {
 	c1 := fix.Commits[1]
 	if len(c1.Files) != 1 || c1.Files[0].Path != "café.txt" {
 		t.Fatalf("expected unquoted UTF-8 path café.txt, got %+v", c1.Files)
+	}
+}
+
+func TestHunkSections(t *testing.T) {
+	repo, run := newCompareTestRepo(t)
+	// The last character of the method name straddles Git's 80-byte limit.
+	long := "def " + strings.Repeat("x", 75)
+	source := "class Example:\n    def first(self):\n        pass\n    " + long + "가(self):\n        pass"
+	writeFile(t, repo, ".gitattributes", "*.py diff=python\n")
+	writeFile(t, repo, "example.py", source)
+	run("add", ".")
+	run("commit", "-m", "add Python methods")
+
+	sections, err := HunkSections(context.Background(), repo, "HEAD:example.py", []byte(source), 3, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sections) != 2 || sections[3] != "def first(self):" || sections[5] != long {
+		t.Fatalf("unexpected hunk sections: %q", sections)
 	}
 }
 

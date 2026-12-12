@@ -388,6 +388,62 @@ func parseDiffGitHeader(line string) (string, string) {
 	return rest, rest
 }
 
+// HunkSections returns the section at the start of the requested range and
+// each line where it changes. Git selects the diff driver from the blob path.
+func HunkSections(ctx context.Context, repoDir, revPath string, raw []byte, start, end int) (map[int]string, error) {
+	// A single insertion before each possible hunk start makes Git emit
+	// all the headings for this slice in one zero-context diff.
+	var marked bytes.Buffer
+	n := 0
+	for line := range bytes.Lines(raw) {
+		n++
+		if n >= start && n <= end {
+			marked.WriteString("\x00\n")
+		}
+		marked.Write(line)
+	}
+
+	// Keep the temporary blob out of the reviewed repository.
+	objects, err := os.MkdirTemp("", "revue-sections-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(objects)
+	hash := exec.CommandContext(ctx, "git", "-C", repoDir, "hash-object", "-w", "--stdin")
+	hash.Env = append(cleanGitEnv(), "GIT_OBJECT_DIRECTORY="+objects)
+	hash.Stdin = &marked
+	oid, err := hash.Output()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "diff", "--no-color",
+		"--no-ext-diff", "--no-textconv", "--text", "-U0", "--inter-hunk-context=0",
+		"--no-indent-heuristic", revPath, strings.TrimSpace(string(oid)), "--")
+	cmd.Env = append(cleanGitEnv(), "GIT_ALTERNATE_OBJECT_DIRECTORIES="+objects)
+	patch, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+
+	sections := make(map[int]string)
+	var previous string
+	for line := range bytes.Lines(patch) {
+		if !bytes.HasPrefix(line, []byte("@@ ")) {
+			continue
+		}
+		hunk, err := parseHunkHeader(string(line))
+		if err != nil {
+			return nil, err
+		}
+		lineNo := hunk.OldStart + 1
+		if lineNo == start || hunk.Section != previous {
+			sections[lineNo] = hunk.Section
+			previous = hunk.Section
+		}
+	}
+	return sections, nil
+}
+
 func parseHunkHeader(line string) (Hunk, error) {
 	// Format: @@ -oldStart[,oldCount] +newStart[,newCount] @@[ section]
 	rest := strings.TrimPrefix(line, "@@ ")

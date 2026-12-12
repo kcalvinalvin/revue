@@ -111,6 +111,9 @@ type FileContent struct {
 	StartLine  int         `json:"startLine,omitempty"`
 	EndLine    int         `json:"endLine,omitempty"`
 	Lines      []diff.Line `json:"lines"`
+
+	// Section at StartLine and each subsequent line where the heading changes.
+	Sections map[int]string `json:"sections,omitempty"`
 }
 
 // DecisionRecord is one immutable append-only line in decisions.jsonl.
@@ -736,7 +739,8 @@ func (m *Manager) ReadFileRangeAtCommit(ctx context.Context, id, sha, relPath st
 		return nil, fmt.Errorf("invalid relative path %q", relPath)
 	}
 
-	raw, err := gitRaw(ctx, reg.RepoPath, "show", sha+":"+cleanRel)
+	revPath := sha + ":" + cleanRel
+	raw, err := gitRaw(ctx, reg.RepoPath, "show", revPath)
 	if err != nil {
 		return nil, err
 	}
@@ -803,6 +807,11 @@ func (m *Manager) ReadFileRangeAtCommit(ctx context.Context, id, sha, relPath st
 		}
 	}
 
+	sections, err := diff.HunkSections(ctx, reg.RepoPath, revPath, raw, effStart, effEnd)
+	if err != nil {
+		return nil, fmt.Errorf("read hunk sections: %w", err)
+	}
+
 	return &FileContent{
 		Path:       cleanRel,
 		SHA:        sha,
@@ -811,6 +820,7 @@ func (m *Manager) ReadFileRangeAtCommit(ctx context.Context, id, sha, relPath st
 		StartLine:  effStart,
 		EndLine:    effEnd,
 		Lines:      lines,
+		Sections:   sections,
 	}, nil
 }
 
