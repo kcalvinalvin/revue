@@ -5171,6 +5171,87 @@ final class RevueCoreTests: XCTestCase {
         )
     }
 
+    func testSidebarSwipePhysicsDirectionThresholdsAndCommitDecisions() {
+        // Horizontal leftward swipes (including natural ~25° thumb arcs) lock in as close pans
+        XCTAssertTrue(SidebarSwipePhysics.shouldBeginClosePan(
+            translationX: -24, translationY: 3, velocityX: -400, velocityY: 40
+        ))
+        XCTAssertTrue(SidebarSwipePhysics.shouldBeginClosePan(
+            translationX: -40, translationY: 16, velocityX: -220, velocityY: 100
+        ))
+
+        // Vertical scrolls, 45° diagonals, rightward drags, and stationary touches must NOT lock close pan
+        XCTAssertFalse(SidebarSwipePhysics.shouldBeginClosePan(
+            translationX: -10, translationY: 90, velocityX: -40, velocityY: 500
+        ))
+        XCTAssertFalse(SidebarSwipePhysics.shouldBeginClosePan(
+            translationX: -50, translationY: 50, velocityX: -200, velocityY: 200
+        ))
+        XCTAssertFalse(SidebarSwipePhysics.shouldBeginClosePan(
+            translationX: 40, translationY: 2, velocityX: 300, velocityY: 10
+        ))
+        XCTAssertFalse(SidebarSwipePhysics.shouldBeginClosePan(
+            translationX: 0, translationY: 0, velocityX: 0, velocityY: 0
+        ))
+
+        // Slow drags with near-zero velocity fall back to translation vector
+        XCTAssertTrue(SidebarSwipePhysics.shouldBeginClosePan(
+            translationX: -14, translationY: 2, velocityX: -5, velocityY: 1
+        ))
+        XCTAssertFalse(SidebarSwipePhysics.shouldBeginClosePan(
+            translationX: -6, translationY: 14, velocityX: -2, velocityY: 6
+        ))
+
+        // Left-edge open pan allows rightward swipes and near-zero initial deltas, rejects vertical/leftward
+        XCTAssertTrue(SidebarSwipePhysics.shouldBeginEdgeOpenPan(
+            translationX: 18, translationY: 4, velocityX: 320, velocityY: 30
+        ))
+        XCTAssertTrue(SidebarSwipePhysics.shouldBeginEdgeOpenPan(
+            translationX: 0, translationY: 0, velocityX: 0, velocityY: 0
+        ))
+        XCTAssertFalse(SidebarSwipePhysics.shouldBeginEdgeOpenPan(
+            translationX: 5, translationY: 40, velocityX: 30, velocityY: 300
+        ))
+        XCTAssertFalse(SidebarSwipePhysics.shouldBeginEdgeOpenPan(
+            translationX: -20, translationY: 0, velocityX: -200, velocityY: 0
+        ))
+
+        // Clamping and dismiss progress
+        XCTAssertEqual(SidebarSwipePhysics.clampedCloseOffset(translationX: 40, sidebarWidth: 272), 0)
+        XCTAssertEqual(SidebarSwipePhysics.clampedCloseOffset(translationX: -100, sidebarWidth: 272), -100)
+        XCTAssertEqual(SidebarSwipePhysics.clampedCloseOffset(translationX: -400, sidebarWidth: 272), -272)
+        XCTAssertEqual(SidebarSwipePhysics.dismissProgress(dragOffset: 0, sidebarWidth: 272), 0, accuracy: 0.0001)
+        XCTAssertEqual(SidebarSwipePhysics.dismissProgress(dragOffset: -136, sidebarWidth: 272), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(SidebarSwipePhysics.dismissProgress(dragOffset: -300, sidebarWidth: 272), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(SidebarSwipePhysics.dismissProgress(dragOffset: -50, sidebarWidth: 0), 0, accuracy: 0.0001)
+
+        // Close distance threshold clamps safely for narrow and wide sidebars
+        XCTAssertEqual(SidebarSwipePhysics.closeDistanceThreshold(forSidebarWidth: 160), 56, accuracy: 0.0001)
+        XCTAssertEqual(SidebarSwipePhysics.closeDistanceThreshold(forSidebarWidth: 272), 76.16, accuracy: 0.01)
+        XCTAssertEqual(SidebarSwipePhysics.closeDistanceThreshold(forSidebarWidth: 332), 92.96, accuracy: 0.01)
+        XCTAssertEqual(SidebarSwipePhysics.closeDistanceThreshold(forSidebarWidth: 420), 96, accuracy: 0.0001)
+
+        // Commit vs snap-back decisions (iPad mini portrait width = 272pt, threshold ~76.16pt)
+        XCTAssertTrue(SidebarSwipePhysics.shouldCommitClose(
+            translationX: -28, velocityX: -450, sidebarWidth: 272
+        ), "Brisk leftward flick should close sidebar")
+        XCTAssertTrue(SidebarSwipePhysics.shouldCommitClose(
+            translationX: -50, velocityX: -220, sidebarWidth: 272
+        ), "Medium swipe whose projected resting offset crosses threshold should close")
+        XCTAssertTrue(SidebarSwipePhysics.shouldCommitClose(
+            translationX: -84, velocityX: 0, sidebarWidth: 272
+        ), "Slow deliberate drag past distance threshold should close")
+        XCTAssertFalse(SidebarSwipePhysics.shouldCommitClose(
+            translationX: -25, velocityX: -40, sidebarWidth: 272
+        ), "Small nudge should snap back open")
+        XCTAssertFalse(SidebarSwipePhysics.shouldCommitClose(
+            translationX: -12, velocityX: -500, sidebarWidth: 272
+        ), "Micro-jitter below minimum flick travel should not close")
+        XCTAssertFalse(SidebarSwipePhysics.shouldCommitClose(
+            translationX: -110, velocityX: 300, sidebarWidth: 272
+        ), "Explicit rightward reversal flick should cancel close and snap open")
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -5220,5 +5301,6 @@ final class RevueCoreTests: XCTestCase {
         ("testFileBrowserModelsBreadcrumbsFilteringSortingAndMarkdownBlocks", testFileBrowserModelsBreadcrumbsFilteringSortingAndMarkdownBlocks),
         ("testLocalSnapshotCachePersistenceServerIsolationExpiryAndDirectoryPruning", testLocalSnapshotCachePersistenceServerIsolationExpiryAndDirectoryPruning),
         ("testInterHunkSectionSuppressesVisibleUpperHeadingAndPreservesHiddenHeadings", testInterHunkSectionSuppressesVisibleUpperHeadingAndPreservesHiddenHeadings),
+        ("testSidebarSwipePhysicsDirectionThresholdsAndCommitDecisions", testSidebarSwipePhysicsDirectionThresholdsAndCommitDecisions),
     ]
 }

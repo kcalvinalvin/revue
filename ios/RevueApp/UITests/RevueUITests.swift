@@ -36,6 +36,25 @@ final class RevueUITests: XCTestCase {
     }
 
     @MainActor
+    func testSidebarSwipeLeftClosesSidebar() {
+        let app = XCUIApplication()
+        app.launch()
+
+        let threadsButton = app.buttons["revue.workspaceTab.threads"]
+        XCTAssertTrue(threadsButton.waitForExistence(timeout: 5), "Sidebar should start visible")
+
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.22, dy: 0.5))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+
+        let expectClosed = expectation(
+            for: NSPredicate(format: "exists == false"),
+            evaluatedWith: threadsButton
+        )
+        wait(for: [expectClosed], timeout: 3)
+    }
+
+    @MainActor
     func testStage1TapAndScreenshot() throws {
         let app = XCUIApplication()
         app.launch()

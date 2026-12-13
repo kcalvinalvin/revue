@@ -269,57 +269,18 @@ struct FilesTabView: View {
     // MARK: - Responsive Split-Pane Shell
 
     private var splitShell: some View {
-        GeometryReader { geo in
-            let isWide = geo.size.width >= T3SplitLayout.wideThreshold
-            let sidebarWidth = T3SplitLayout.sidebarWidth(for: geo.size.width)
-
-            Group {
-                if isWide {
-                    HStack(spacing: 0) {
-                        if isSidebarVisible {
-                            sidebarPane(collapseAfterFileSelect: false)
-                                .frame(width: sidebarWidth)
-                                .transition(.move(edge: .leading))
-
-                            Rectangle()
-                                .fill(T3QueuePalette.hairline)
-                                .frame(width: 1)
-                                .ignoresSafeArea()
-                        }
-
-                        rightPane
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                } else {
-                    ZStack(alignment: .leading) {
-                        rightPane
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                        if isSidebarVisible {
-                            Color.black.opacity(0.55)
-                                .ignoresSafeArea()
-                                .onTapGesture {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        isSidebarVisible = false
-                                    }
-                                }
-
-                            sidebarPane(collapseAfterFileSelect: true)
-                                .frame(width: T3SplitLayout.compactDrawerWidth(for: geo.size.width))
-                                .overlay(alignment: .trailing) {
-                                    Rectangle()
-                                        .fill(T3QueuePalette.hairline)
-                                        .frame(width: 1)
-                                        .ignoresSafeArea()
-                                }
-                                .transition(.move(edge: .leading))
-                        }
-                    }
-                }
+        T3SplitSidebarShell(
+            isSidebarVisible: $isSidebarVisible,
+            isTabActive: isTabActive,
+            allowsEdgeOpen: true,
+            onSidebarClosed: {
+                isSearchFocused = false
             }
-            .animation(.easeInOut(duration: 0.2), value: isSidebarVisible)
+        ) { collapseAfterSelect in
+            sidebarPane(collapseAfterFileSelect: collapseAfterSelect)
+        } detail: {
+            rightPane
         }
-        .background(T3QueuePalette.canvasBackground.ignoresSafeArea())
     }
 
     // MARK: - Left Sidebar
