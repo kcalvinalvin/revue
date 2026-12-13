@@ -122,19 +122,30 @@ public struct CachedFileLines: Equatable, Sendable {
     }
 
     public mutating func ingest(_ content: FileContent) {
-        var section: String?
-        for (idx, line) in content.lines.enumerated() {
-            let lineNo = line.newNo ?? line.oldNo ?? ((content.startLine ?? 1) + idx)
-            guard lineNo >= 1 else { continue }
-            linesByNumber[lineNo] = line
-            section = content.sections?[lineNo] ?? section
-            sectionsByNumber[lineNo] = section
-        }
         if let total = content.totalLines, total >= 0 {
             totalLines = total
         } else if content.startLine == nil && content.endLine == nil {
             // Legacy/full-file response with no slice bounds carries the entire file.
             totalLines = content.lines.count
+        }
+        var section: String?
+        var lastLineNo: Int?
+        for (idx, line) in content.lines.enumerated() {
+            let lineNo = line.newNo ?? line.oldNo ?? ((content.startLine ?? 1) + idx)
+            guard lineNo >= 1 else { continue }
+            linesByNumber[lineNo] = line
+            if let sections = content.sections {
+                section = sections[lineNo] ?? section
+                if let section {
+                    sectionsByNumber[lineNo] = section
+                }
+            }
+            lastLineNo = lineNo
+        }
+        if let sections = content.sections,
+           let lastLineNo,
+           let after = sections[lastLineNo + 1] {
+            sectionsByNumber[lastLineNo + 1] = after
         }
     }
 
@@ -529,6 +540,69 @@ public enum DiffContextExpander {
             return section.isEmpty ? nil : section
         }
 
+        func lineMatchesSection(_ text: String, section: String) -> Bool {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed == section {
+                return true
+            }
+            // Git truncates hunk headers at <= 80 UTF-8 bytes on a scalar boundary.
+            if text.utf8.count > 80 && section.utf8.count >= 60 && trimmed.hasPrefix(section) {
+                return true
+            }
+            return false
+        }
+
+        func visibleUpperBlockContainsSection(
+            _ candidate: String,
+            upperLines: [DiffLine],
+            upperNewStart: Int,
+            downStartNew: Int?
+        ) -> Bool {
+            guard !candidate.isEmpty else { return false }
+            guard let upperNewEnd = upperLines.last(where: { $0.newNo != nil })?.newNo,
+                  upperNewEnd >= 1 else {
+                return false
+            }
+            if let afterUpper = cachedLines?.sectionsByNumber[upperNewEnd + 1] {
+                guard afterUpper == candidate else {
+                    // A newer heading begins inside the hidden gap below upperNewEnd.
+                    return false
+                }
+                // Compare only new-file sections (never mixing an unexpanded old-file
+                // `hunk.section` with new-file `HunkSections`) so renamed headings in an
+                // earlier hunk cannot trigger a false transition.
+                let atUpperStart = (upperNewStart == 1) ? "" : cachedLines?.sectionsByNumber[upperNewStart]
+                if let atUpperStart, atUpperStart != candidate {
+                    return true
+                }
+                if let downStartNew,
+                   let atDownStart = cachedLines?.sectionsByNumber[downStartNew],
+                   atDownStart != candidate {
+                    return true
+                }
+                // Either `upperNewStart` is not cached (upper hunk was not expanded upward)
+                // or the same heading appeared before and inside the upper block (e.g. `var (`):
+                // hide only when a matching visible heading line is inside the upper block.
+                return upperLines.contains { line in
+                    line.kind != "del" && line.kind != "no_newline" && lineMatchesSection(line.text, section: candidate)
+                }
+            }
+
+            // Fallback when `upperNewEnd + 1` is not cached (unexpanded gap or older server).
+            guard let matchIdx = upperLines.lastIndex(where: { line in
+                line.kind != "del" && line.kind != "no_newline" && lineMatchesSection(line.text, section: candidate)
+            }) else {
+                return false
+            }
+            if let atUpperEnd = cachedLines?.sectionsByNumber[upperNewEnd],
+               let matchLineNo = upperLines[matchIdx].newNo,
+               matchLineNo < upperNewEnd,
+               atUpperEnd != candidate {
+                return false
+            }
+            return true
+        }
+
         func makeContextLine(newNo: Int, delta: Int, allowOldNo: Bool) -> DiffLine? {
             guard let cached = cachedLines?.linesByNumber[newNo] else { return nil }
             let oldNo: Int? = allowOldNo ? ((newNo - delta >= 1) ? (newNo - delta) : nil) : nil
@@ -689,13 +763,28 @@ public enum DiffContextExpander {
                     ))
                     leadingControls.append(activeLeadingControl)
 
+                    let upperLines = activeLines
+                    let upperNewStart = activeNewStart
+                    let downStartNew: Int? = downLines.isEmpty ? nil : gapStartNew
+
                     // Start the next effective hunk with any upward lines prepended.
                     let upCount = upLines.count
                     activeOldStart = allowOld ? max(1, cur.oldStart - upCount) : cur.oldStart
                     activeOldCount = cur.oldCount + (allowOld ? upCount : 0)
                     activeNewStart = cur.newStart - upCount
                     activeNewCount = cur.newCount + upCount
-                    activeSection = section(for: cur, startingAt: activeNewStart)
+                    let rawLowerSection = section(for: cur, startingAt: activeNewStart)
+                    if let candidate = rawLowerSection,
+                       visibleUpperBlockContainsSection(
+                           candidate,
+                           upperLines: upperLines,
+                           upperNewStart: upperNewStart,
+                           downStartNew: downStartNew
+                       ) {
+                        activeSection = nil
+                    } else {
+                        activeSection = rawLowerSection
+                    }
                     activeLines = upLines + cur.lines
                     activeLeadingControl = makeControl(gapIndex: g, direction: .both, hiddenLines: remaining)
                 } else {

@@ -4919,6 +4919,258 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(cache1.loadReviews(for: serverB, nowEpochSec: now + 30), [rev1])
     }
 
+    func testInterHunkSectionSuppressesVisibleUpperHeadingAndPreservesHiddenHeadings() throws {
+        // 1. Verify FileContent JSON decoding with string-keyed section map (matching Go map[int]string)
+        // including the trailing `endLine + 1` section boundary.
+        let rawJSON = """
+        {
+          "path": "pkg/recovery_test.go",
+          "sha": "abc123",
+          "language": "go",
+          "totalLines": 100,
+          "startLine": 55,
+          "endLine": 64,
+          "lines": [
+            {"kind":"context","oldNo":55,"newNo":55,"text":"\\t}"},
+            {"kind":"context","oldNo":56,"newNo":56,"text":"}"},
+            {"kind":"context","oldNo":57,"newNo":57,"text":""},
+            {"kind":"context","oldNo":58,"newNo":58,"text":"// FuncA doc"},
+            {"kind":"context","oldNo":59,"newNo":59,"text":"// line 2"},
+            {"kind":"context","oldNo":60,"newNo":60,"text":"// line 3"},
+            {"kind":"context","oldNo":61,"newNo":61,"text":"// line 4"},
+            {"kind":"context","oldNo":62,"newNo":62,"text":"// line 5"},
+            {"kind":"context","oldNo":63,"newNo":63,"text":"// line 6"},
+            {"kind":"context","oldNo":64,"newNo":64,"text":"func FuncA() {"}
+          ],
+          "sections": {
+            "55": "func Prev() {",
+            "65": "func FuncA() {"
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(FileContent.self, from: Data(rawJSON.utf8))
+        XCTAssertEqual(decoded.sections, [55: "func Prev() {", 65: "func FuncA() {"])
+
+        // 2. Inter-hunk `.both` expansion reveals `func FuncA() {` on the exact last line of downLines
+        // (line 64, no prefetch beyond 64): Hunk 1's header must omit `func FuncA() {` immediately.
+        let sectionsMap: [Int: String] = [
+            1: "",
+            11: "func Big() {",
+            46: "func Prev() {",
+            65: "func FuncA() {",
+        ]
+        func sectionAt(_ lineNo: Int) -> String {
+            var active = ""
+            for key in sectionsMap.keys.sorted() where key <= lineNo {
+                active = sectionsMap[key]!
+            }
+            return active
+        }
+        let allLines: [DiffLine] = (1...120).map { n in
+            if let heading = sectionsMap[n + 1], !heading.isEmpty {
+                return DiffLine(kind: "context", oldNo: n, newNo: n, text: heading, spans: nil)
+            }
+            return DiffLine(kind: "context", oldNo: n, newNo: n, text: "\tstep(\(n))", spans: nil)
+        }
+        func makeSlice(_ range: ClosedRange<Int>, includeAfterBoundary: Bool = true) -> FileContent {
+            let lo = max(1, range.lowerBound)
+            let hi = min(120, range.upperBound)
+            let endSec = (includeAfterBoundary && hi < 120) ? (hi + 1) : hi
+            var secs: [Int: String] = [lo: sectionAt(lo), endSec: sectionAt(endSec)]
+            for (k, v) in sectionsMap where k > lo && k < endSec {
+                secs[k] = v
+            }
+            return FileContent(
+                path: "pkg/recovery_test.go",
+                sha: "abc123",
+                language: "go",
+                lines: Array(allLines[(lo - 1)...(hi - 1)]),
+                totalLines: 120,
+                startLine: lo,
+                endLine: hi,
+                sections: secs
+            )
+        }
+
+        // Hunk 0: lines 49..54 (inside func Prev(), which starts at line 45)
+        // Gap 1: lines 55..87 (33 hidden lines; line 64 is `func FuncA() {`)
+        // Hunk 1: lines 88..93 (inside func FuncA())
+        let gapFile = DiffFile(
+            path: "pkg/recovery_test.go",
+            oldPath: nil,
+            change: "modified",
+            language: "go",
+            notes: nil,
+            added: 0,
+            deleted: 0,
+            hunks: [
+                DiffHunk(oldStart: 49, oldCount: 6, newStart: 49, newCount: 6, section: "func Prev() {", lines: Array(allLines[48..<54])),
+                DiffHunk(oldStart: 88, oldCount: 6, newStart: 88, newCount: 6, section: "func FuncA() {", lines: Array(allLines[87..<93])),
+            ]
+        )
+
+        // Before tap: `func FuncA() {` (line 64) is hidden inside 55..87, so Hunk 1 shows it.
+        let beforeTap = DiffContextExpander.expandFile(gapFile, fileIndex: 0, contextExpansionEnabled: true)
+        XCTAssertEqual(beforeTap.file.hunks[1].section, "func FuncA() {")
+
+        // Tap 1 on Gap 1 with zero prefetch (exact boundary fetch 55..64 + 78..87):
+        // line 64 (`func FuncA() {`) is now visible directly above the @@ bar -> Hunk 1 must omit it.
+        var cache = CachedFileLines()
+        cache.ingest(decoded)
+        cache.ingest(makeSlice(78...87))
+        let plan1 = try XCTUnwrap(DiffContextExpander.planExpansion(file: gapFile, fileIndex: 0, state: FileContextExpansionState(), gapIndex: 1, prefetchLines: 0))
+        let afterTap1 = DiffContextExpander.expandFile(
+            gapFile,
+            fileIndex: 0,
+            expansion: plan1.nextState,
+            cachedLines: cache,
+            contextExpansionEnabled: true
+        )
+        XCTAssertEqual(afterTap1.file.hunks.count, 2)
+        XCTAssertEqual(afterTap1.file.hunks[0].lines.last?.newNo, 64)
+        XCTAssertEqual(afterTap1.file.hunks[1].newStart, 78)
+        XCTAssertNil(afterTap1.file.hunks[1].section, "FuncA is now visible right above the inter-hunk bar")
+
+        // Also verify against an older server that omitted the `endLine + 1` section key.
+        var legacyCache = CachedFileLines()
+        legacyCache.ingest(makeSlice(55...64, includeAfterBoundary: false))
+        legacyCache.ingest(makeSlice(78...87, includeAfterBoundary: false))
+        let afterTap1Legacy = DiffContextExpander.expandFile(
+            gapFile,
+            fileIndex: 0,
+            expansion: plan1.nextState,
+            cachedLines: legacyCache,
+            contextExpansionEnabled: true
+        )
+        XCTAssertNil(afterTap1Legacy.file.hunks[1].section, "Fallback should also omit FuncA when visible on the upper boundary")
+
+        // 3. Two hunks inside `func Big() {` (line 10):
+        //    - While `func Big() {` is hidden above Hunk 0 (lines 20..25), Hunk 1 (lines 38..43) KEEPS `func Big() {`.
+        //    - Once Gap 0 expands upward to line 1 (bringing line 10 into Hunk 0), Hunk 1 omits `func Big() {`.
+        let bigFile = DiffFile(
+            path: "pkg/big.go",
+            oldPath: nil,
+            change: "modified",
+            language: "go",
+            notes: nil,
+            added: 0,
+            deleted: 0,
+            hunks: [
+                DiffHunk(oldStart: 20, oldCount: 6, newStart: 20, newCount: 6, section: "func Big() {", lines: Array(allLines[19..<25])),
+                DiffHunk(oldStart: 38, oldCount: 6, newStart: 38, newCount: 6, section: "func Big() {", lines: Array(allLines[37..<43])),
+            ]
+        )
+        var bigCache = CachedFileLines()
+        bigCache.ingest(makeSlice(1...45))
+        let bigUnexpanded = DiffContextExpander.expandFile(bigFile, fileIndex: 0, cachedLines: bigCache, contextExpansionEnabled: true)
+        XCTAssertEqual(bigUnexpanded.file.hunks[0].section, "func Big() {")
+        XCTAssertEqual(bigUnexpanded.file.hunks[1].section, "func Big() {", "Big is still hidden above Hunk 0")
+
+        let bigLeadExpanded = DiffContextExpander.expandFile(
+            bigFile,
+            fileIndex: 0,
+            expansion: FileContextExpansionState(leadingUpRevealed: 19),
+            cachedLines: bigCache,
+            contextExpansionEnabled: true
+        )
+        XCTAssertNil(bigLeadExpanded.file.hunks[0].section)
+        XCTAssertNil(bigLeadExpanded.file.hunks[1].section, "Big is now visible in Hunk 0 directly above Hunk 1")
+
+        // 4. Unexpanded inter-hunk gap where Hunk 0 already ends with `func FuncA() {` (line 64):
+        //    Hunk 1 (lines 70..75) must omit the redundant `func FuncA() {` even before any network fetch.
+        let unexpandedVisibleFile = DiffFile(
+            path: "pkg/recovery_test.go",
+            oldPath: nil,
+            change: "modified",
+            language: "go",
+            notes: nil,
+            added: 0,
+            deleted: 0,
+            hunks: [
+                DiffHunk(oldStart: 60, oldCount: 5, newStart: 60, newCount: 5, section: "func Prev() {", lines: Array(allLines[59..<64])),
+                DiffHunk(oldStart: 70, oldCount: 6, newStart: 70, newCount: 6, section: "func FuncA() {", lines: Array(allLines[69..<75])),
+            ]
+        )
+        let unexpandedVisible = DiffContextExpander.expandFile(unexpandedVisibleFile, fileIndex: 0, contextExpansionEnabled: true)
+        XCTAssertEqual(unexpandedVisible.file.hunks[0].section, "func Prev() {")
+        XCTAssertNil(unexpandedVisible.file.hunks[1].section)
+
+        // 5. Three-hunk chain inside `func FuncA() {`:
+        //    - Hunk 0 contains `func FuncA() {` (lines 60..65)
+        //    - Hunk 1 (lines 75..80) omits `func FuncA() {` because Hunk 0 contains it
+        //    - Hunk 2 (lines 95..100) KEEPS `func FuncA() {` while Gap 1 is still unmerged (Hunk 1 does not contain line 64)
+        //    - Once Gap 1 bridges (merging Hunk 0 + Hunk 1), Hunk 2 omits `func FuncA() {` too.
+        let threeHunkFile = DiffFile(
+            path: "pkg/recovery_test.go",
+            oldPath: nil,
+            change: "modified",
+            language: "go",
+            notes: nil,
+            added: 0,
+            deleted: 0,
+            hunks: [
+                DiffHunk(oldStart: 60, oldCount: 6, newStart: 60, newCount: 6, section: "func Prev() {", lines: Array(allLines[59..<65])),
+                DiffHunk(oldStart: 75, oldCount: 6, newStart: 75, newCount: 6, section: "func FuncA() {", lines: Array(allLines[74..<80])),
+                DiffHunk(oldStart: 95, oldCount: 6, newStart: 95, newCount: 6, section: "func FuncA() {", lines: Array(allLines[94..<100])),
+            ]
+        )
+        var threeCache = CachedFileLines()
+        threeCache.ingest(makeSlice(60...105))
+        let threeBeforeMerge = DiffContextExpander.expandFile(threeHunkFile, fileIndex: 0, cachedLines: threeCache, contextExpansionEnabled: true)
+        XCTAssertEqual(threeBeforeMerge.file.hunks.count, 3)
+        XCTAssertNil(threeBeforeMerge.file.hunks[1].section)
+        XCTAssertEqual(threeBeforeMerge.file.hunks[2].section, "func FuncA() {", "Hunk 1 did not contain FuncA; Hunk 2 keeps it")
+
+        let threeAfterMerge = DiffContextExpander.expandFile(
+            threeHunkFile,
+            fileIndex: 0,
+            expansion: FileContextExpansionState(interHunkRevealed: [1: InterHunkReveal(down: 9, up: 0)]),
+            cachedLines: threeCache,
+            contextExpansionEnabled: true
+        )
+        XCTAssertEqual(threeAfterMerge.file.hunks.count, 2)
+        XCTAssertNil(threeAfterMerge.file.hunks[1].section, "Merged upper hunk now contains FuncA directly above Hunk 2")
+
+        // 6. Renamed function in Hunk 0 (`OldName` -> `FuncA`): unexpanded Hunk 1 still has old-file
+        //    section `"func OldName() {"`, while Gap 2 expands with new-file sections `"func FuncA() {"`.
+        //    Hunk 2 must KEEP `"func FuncA() {"` because `FuncA` is back in Hunk 0 (not in Hunk 1).
+        let renamedFile = DiffFile(
+            path: "pkg/recovery_test.go",
+            oldPath: nil,
+            change: "modified",
+            language: "go",
+            notes: nil,
+            added: 1,
+            deleted: 1,
+            hunks: [
+                DiffHunk(oldStart: 63, oldCount: 3, newStart: 63, newCount: 3, section: "func Prev() {", lines: [
+                    allLines[62],
+                    DiffLine(kind: "del", oldNo: 64, newNo: nil, text: "func OldName() {", spans: nil),
+                    DiffLine(kind: "add", oldNo: nil, newNo: 64, text: "func FuncA() {", spans: nil),
+                    allLines[64],
+                ]),
+                DiffHunk(oldStart: 75, oldCount: 6, newStart: 75, newCount: 6, section: "func OldName() {", lines: Array(allLines[74..<80])),
+                DiffHunk(oldStart: 110, oldCount: 6, newStart: 110, newCount: 6, section: "func OldName() {", lines: Array(allLines[109..<115])),
+            ]
+        )
+        var renamedCache = CachedFileLines()
+        renamedCache.ingest(makeSlice(81...90))
+        renamedCache.ingest(makeSlice(100...109))
+        let renamedExpanded = DiffContextExpander.expandFile(
+            renamedFile,
+            fileIndex: 0,
+            expansion: FileContextExpansionState(interHunkRevealed: [2: InterHunkReveal(down: 10, up: 10)]),
+            cachedLines: renamedCache,
+            contextExpansionEnabled: true
+        )
+        XCTAssertEqual(renamedExpanded.file.hunks.count, 3)
+        XCTAssertEqual(
+            renamedExpanded.file.hunks[2].section,
+            "func FuncA() {",
+            "Old-file section on unexpanded Hunk 1 must not trigger a false transition for Hunk 2"
+        )
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -4967,5 +5219,6 @@ final class RevueCoreTests: XCTestCase {
         ("testReviewQueueOrderingEnqueuingReorderingSettlingAndAutoResurface", testReviewQueueOrderingEnqueuingReorderingSettlingAndAutoResurface),
         ("testFileBrowserModelsBreadcrumbsFilteringSortingAndMarkdownBlocks", testFileBrowserModelsBreadcrumbsFilteringSortingAndMarkdownBlocks),
         ("testLocalSnapshotCachePersistenceServerIsolationExpiryAndDirectoryPruning", testLocalSnapshotCachePersistenceServerIsolationExpiryAndDirectoryPruning),
+        ("testInterHunkSectionSuppressesVisibleUpperHeadingAndPreservesHiddenHeadings", testInterHunkSectionSuppressesVisibleUpperHeadingAndPreservesHiddenHeadings),
     ]
 }
