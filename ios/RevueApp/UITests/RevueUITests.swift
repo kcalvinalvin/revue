@@ -6,13 +6,19 @@ import XCTest
 /// self-contained Peek card, opens the slide-over Navigator drawer, and steps commits.
 final class RevueUITests: XCTestCase {
     @MainActor
-    func testWorkspaceSwitchPreservesQueueDraft() {
+    func testWorkspaceSwitchPreservesThreadDraft() {
         let app = XCUIApplication()
         app.launch()
 
-        let queue = app.buttons["revue.workspaceTab.queue"]
-        XCTAssertTrue(queue.waitForExistence(timeout: 5))
-        queue.tap()
+        let threads = app.buttons["revue.workspaceTab.threads"]
+        XCTAssertTrue(threads.waitForExistence(timeout: 5))
+        threads.tap()
+
+        let backToRevue = app.buttons["revue.threads.backToRevueButton"]
+        XCTAssertTrue(backToRevue.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["revue.workspaceTab.reviews"].exists)
+        XCTAssertFalse(app.buttons["revue.workspaceTab.files"].exists)
+
         app.buttons["revue.workQueue.sidebarToggle"].tap()
 
         let prompt = app.descendants(matching: .any)["revue.newSession.promptEditor"]
@@ -22,8 +28,11 @@ final class RevueUITests: XCTestCase {
         app.buttons["Files"].tap()
 
         app.buttons["revue.files.overviewSidebarButton"].tap()
-        queue.tap()
+        threads.tap()
         XCTAssertEqual(prompt.value as? String, "Review the parser")
+
+        backToRevue.tap()
+        XCTAssertTrue(app.buttons["revue.workspaceTab.files"].waitForExistence(timeout: 5))
     }
 
     @MainActor

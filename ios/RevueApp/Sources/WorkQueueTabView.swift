@@ -3,9 +3,9 @@ import SwiftUI
 import UIKit
 
 /// T3-Code-inspired split-pane Work Queue & Feature Sessions tab:
-/// - Left pure-black sidebar with search, agent/repo dropdown pills, live Unsent draft row,
+/// - Left pure-black sidebar with search, status/agent/repo dropdown pills, live Unsent draft row,
 ///   high-density flat thread list (repo monogram + 2-line title + relative time + agent glyph),
-///   floating 4-icon navigation capsule, and expandable Working/Queue status footer.
+///   and flush-docked expandable Working/Queue status footer.
 /// - Right obsidian pane hosting either the inline "New thread" composer canvas
 ///   ("What should we build in <repo>?") or the active session's thread view.
 @MainActor
@@ -20,6 +20,7 @@ struct WorkQueueTabView: View {
     @Binding var serverURL: String
     @Binding var activeBadgeCount: Int
     @Binding var isSidebarVisible: Bool
+    var returnCodeTab: RevueWorkspaceTab = .reviews
     let onSelectTab: @MainActor (RevueWorkspaceTab) -> Void
     var isTabActive: Bool = true
     let onOpenReviewById: @MainActor (String) -> Void
@@ -70,6 +71,7 @@ struct WorkQueueTabView: View {
         serverURL: Binding<String>,
         activeBadgeCount: Binding<Int>,
         isSidebarVisible: Binding<Bool>,
+        returnCodeTab: RevueWorkspaceTab = .reviews,
         onSelectTab: @escaping @MainActor (RevueWorkspaceTab) -> Void,
         isTabActive: Bool = true,
         onOpenReviewById: @escaping @MainActor (String) -> Void
@@ -77,6 +79,7 @@ struct WorkQueueTabView: View {
         _serverURL = serverURL
         _activeBadgeCount = activeBadgeCount
         _isSidebarVisible = isSidebarVisible
+        self.returnCodeTab = returnCodeTab
         self.onSelectTab = onSelectTab
         self.isTabActive = isTabActive
         self.onOpenReviewById = onOpenReviewById
@@ -243,6 +246,32 @@ struct WorkQueueTabView: View {
         return WorkSessionQueueHelper.shortBackendLabel(for: backend)
     }
 
+    private var selectedPrimaryFilterLabel: String {
+        switch (selectedFilter, selectedBackendFilter) {
+        case (.all, nil):
+            return "All agents"
+        case (.all, _):
+            return selectedBackendFilterLabel
+        case (_, nil):
+            return selectedFilter.title
+        case (_, _):
+            return "\(selectedFilter.title) · \(selectedBackendFilterLabel)"
+        }
+    }
+
+    private func sidebarFilterMenuTitle(for filter: WorkSessionFilter) -> String {
+        switch filter {
+        case .all:
+            return "All Threads"
+        case .active:
+            return totalWorkingCount > 0 ? "Active & Queued (\(totalWorkingCount))" : "Active & Queued"
+        case .ready:
+            return totalReadyCount > 0 ? "Ready for Review (\(totalReadyCount))" : "Ready for Review"
+        case .settled:
+            return "Settled"
+        }
+    }
+
     private var selectedSession: WorkSession? {
         guard case let .session(sid) = selection else { return nil }
         return sessions.first(where: { $0.id == sid })
@@ -399,114 +428,78 @@ struct WorkQueueTabView: View {
     // MARK: - Left Sidebar
 
     private func sidebarPane(collapseAfterSelect: Bool) -> some View {
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                sidebarHeader(collapseAfterSelect: collapseAfterSelect)
-
-                T3WorkspaceSwitcherPill(
-                    selectedTab: .queue,
-                    queueBadgeCount: activeBadgeCount,
-                    onSelectTab: onSelectTab
-                )
-
-                if isSearchVisible || !searchText.isEmpty {
-                    sidebarSearchBar
+        VStack(spacing: 0) {
+            T3ThreadsSidebarTopBar(
+                returnCodeTab: returnCodeTab,
+                isLoading: isLoading && (!sessions.isEmpty || !repos.isEmpty),
+                onBackToRevue: {
+                    onSelectTab(returnCodeTab)
+                },
+                onSelectCodeTab: { tab in
+                    onSelectTab(tab)
+                },
+                onTapTitle: {
+                    selection = .newThread
                 }
-
-                sidebarFilterPills
-
-                if queuePaused {
-                    sidebarPausedStrip
+            ) {
+                T3CircleIconButton(
+                    systemImage: isSearchVisible ? "xmark" : "magnifyingglass",
+                    size: 30,
+                    isActive: isSearchVisible || !searchText.isEmpty
+                ) {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        if isSearchVisible {
+                            isSearchVisible = false
+                            searchText = ""
+                            isSearchFocused = false
+                        } else {
+                            isSearchVisible = true
+                            isSearchFocused = true
+                        }
+                    }
                 }
+                .accessibilityLabel("Search Threads")
 
-                if let errorMessage, !errorMessage.isEmpty {
-                    sidebarErrorStrip(errorMessage)
+                T3CircleIconButton(
+                    systemImage: "square.and.pencil",
+                    size: 30,
+                    isActive: selection == .newThread
+                ) {
+                    selection = .newThread
+                    if collapseAfterSelect {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isSidebarVisible = false
+                        }
+                    }
                 }
-
-                sidebarThreadList(collapseAfterSelect: collapseAfterSelect)
+                .accessibilityLabel("New Thread")
+                .accessibilityIdentifier("revue.workQueue.newButton")
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            Spacer()
+                .frame(height: 8)
+
+            if isSearchVisible || !searchText.isEmpty {
+                sidebarSearchBar
+            }
+
+            sidebarFilterPills
+
+            if queuePaused {
+                sidebarPausedStrip
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                sidebarErrorStrip(errorMessage)
+            }
+
+            sidebarThreadList(collapseAfterSelect: collapseAfterSelect)
+                .clipped()
 
             sidebarBottomDock
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(T3QueuePalette.sidebarBackground.ignoresSafeArea())
-    }
-
-    private func sidebarHeader(collapseAfterSelect: Bool) -> some View {
-        HStack(spacing: 6) {
-            HStack(spacing: 6) {
-                Text("Revue")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(T3QueuePalette.textPrimary)
-
-                if isLoading && (!sessions.isEmpty || !repos.isEmpty) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(T3QueuePalette.textSecondary)
-                }
-
-                if queuePaused {
-                    Button {
-                        toggleQueuePause()
-                    } label: {
-                        Text("PAUSED")
-                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                            .tracking(0.4)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .background(T3QueuePalette.queuedAmber.opacity(0.22))
-                            .foregroundStyle(T3QueuePalette.queuedAmber)
-                            .clipShape(Capsule())
-                            .overlay(
-                                Capsule()
-                                    .stroke(T3QueuePalette.queuedAmber.opacity(0.45), lineWidth: 0.8)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isTogglingPause)
-                }
-            }
-            .lineLimit(1)
-            .minimumScaleFactor(0.84)
-
-            Spacer(minLength: 4)
-
-            T3CircleIconButton(
-                systemImage: isSearchVisible ? "xmark" : "magnifyingglass",
-                size: 32,
-                isActive: isSearchVisible || !searchText.isEmpty
-            ) {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    if isSearchVisible {
-                        isSearchVisible = false
-                        searchText = ""
-                        isSearchFocused = false
-                    } else {
-                        isSearchVisible = true
-                        isSearchFocused = true
-                    }
-                }
-            }
-            .accessibilityLabel("Search Threads")
-
-            T3CircleIconButton(
-                systemImage: "square.and.pencil",
-                size: 32,
-                isActive: selection == .newThread
-            ) {
-                selection = .newThread
-                if collapseAfterSelect {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isSidebarVisible = false
-                    }
-                }
-            }
-            .accessibilityLabel("New Thread")
-            .accessibilityIdentifier("revue.workQueue.newButton")
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
     }
 
     private var sidebarSearchBar: some View {
@@ -546,23 +539,41 @@ struct WorkQueueTabView: View {
     private var sidebarFilterPills: some View {
         HStack(spacing: 7) {
             Menu {
-                Button {
-                    selectedBackendFilter = nil
-                } label: {
-                    if selectedBackendFilter == nil {
-                        Label("All agents", systemImage: "checkmark")
-                    } else {
-                        Text("All agents")
+                Section("Status") {
+                    ForEach(WorkSessionFilter.allCases) { filter in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                selectedFilter = filter
+                            }
+                        } label: {
+                            let title = sidebarFilterMenuTitle(for: filter)
+                            if selectedFilter == filter {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
+                            }
+                        }
                     }
                 }
-                ForEach(backendChoices) { backend in
+                Section("Agent") {
                     Button {
-                        selectedBackendFilter = backend.id
+                        selectedBackendFilter = nil
                     } label: {
-                        if selectedBackendFilter == backend.id {
-                            Label(backend.name, systemImage: "checkmark")
+                        if selectedBackendFilter == nil {
+                            Label("All agents", systemImage: "checkmark")
                         } else {
-                            Text(backend.name)
+                            Text("All agents")
+                        }
+                    }
+                    ForEach(backendChoices) { backend in
+                        Button {
+                            selectedBackendFilter = backend.id
+                        } label: {
+                            if selectedBackendFilter == backend.id {
+                                Label(backend.name, systemImage: "checkmark")
+                            } else {
+                                Text(backend.name)
+                            }
                         }
                     }
                 }
@@ -582,11 +593,11 @@ struct WorkQueueTabView: View {
                 }
             } label: {
                 T3FilterChipLabel(
-                    title: selectedBackendFilterLabel,
-                    isFiltered: selectedBackendFilter != nil
+                    title: selectedPrimaryFilterLabel,
+                    isFiltered: selectedFilter != .all || selectedBackendFilter != nil
                 )
             }
-            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
 
             Menu {
                 Button {
@@ -700,11 +711,9 @@ struct WorkQueueTabView: View {
                 } else {
                     sidebarSessionGroups(collapseAfterSelect: collapseAfterSelect)
                 }
-
-                Color.clear
-                    .frame(height: 112)
             }
             .padding(.top, 2)
+            .padding(.bottom, 12)
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
@@ -1076,19 +1085,21 @@ struct WorkQueueTabView: View {
     }
 
     private var sidebarEmptyState: some View {
-        let hasFilters = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasScopeFilters = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || selectedRepoPathFilter != nil
             || selectedBackendFilter != nil
+        let hasAnyFilters = hasScopeFilters || selectedFilter != .all
         return VStack(alignment: .leading, spacing: 8) {
-            Text(hasFilters ? "No matching threads" : emptyFilterTitle)
+            Text(hasScopeFilters ? "No matching threads" : emptyFilterTitle)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(T3QueuePalette.textSecondary)
 
-            if hasFilters {
-                Button("Clear filters") {
+            if hasAnyFilters {
+                Button(hasScopeFilters ? "Clear filters" : "Show All Threads") {
                     searchText = ""
                     selectedRepoPathFilter = nil
                     selectedBackendFilter = nil
+                    selectedFilter = .all
                 }
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(T3QueuePalette.accentBlue)
@@ -1101,116 +1112,35 @@ struct WorkQueueTabView: View {
     private var emptyFilterTitle: String {
         switch selectedFilter {
         case .all: return "No threads yet. Compose one on the right."
-        case .active: return "Queue is idle."
+        case .active: return "No active threads."
         case .ready: return "No branches ready for review."
         case .settled: return "No settled threads."
         }
     }
 
-    // MARK: - Sidebar Bottom Floating Capsule & Working Drawer
+    // MARK: - Sidebar Bottom Working Dock
 
     private var sidebarBottomDock: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(T3QueuePalette.hairline)
+                .frame(height: 1)
+
             if isWorkingDrawerExpanded {
                 workingQuickTray
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            floatingFilterCapsule
             workingFooterRow
         }
-        .padding(.top, 14)
-        .background(
-            LinearGradient(
-                colors: [
-                    T3QueuePalette.sidebarBackground.opacity(0.0),
-                    T3QueuePalette.sidebarBackground.opacity(0.92),
-                    T3QueuePalette.sidebarBackground,
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .allowsHitTesting(false)
-        )
+        .clipped()
+        .background {
+            T3QueuePalette.sidebarBackground
+                .ignoresSafeArea(.container, edges: .bottom)
+        }
         .animation(.easeInOut(duration: 0.16), value: isWorkingDrawerExpanded)
-    }
-
-    private var floatingFilterCapsule: some View {
-        HStack(spacing: 4) {
-            capsuleFilterButton(
-                filter: .all,
-                systemImage: "bubble.left.fill",
-                badgeCount: 0,
-                badgeColor: T3QueuePalette.accentBlue
-            )
-            capsuleFilterButton(
-                filter: .active,
-                systemImage: "list.number",
-                badgeCount: totalWorkingCount,
-                badgeColor: queuePaused ? T3QueuePalette.queuedAmber : T3QueuePalette.accentBlue
-            )
-            capsuleFilterButton(
-                filter: .ready,
-                systemImage: "arrow.triangle.branch",
-                badgeCount: totalReadyCount,
-                badgeColor: T3QueuePalette.readyGreen
-            )
-            capsuleFilterButton(
-                filter: .settled,
-                systemImage: "archivebox",
-                badgeCount: 0,
-                badgeColor: T3QueuePalette.textSecondary
-            )
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 5)
-        .background(T3QueuePalette.secondarySurface.opacity(0.96))
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .stroke(T3QueuePalette.border, lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.55), radius: 12, x: 0, y: 4)
-        .padding(.horizontal, 10)
-    }
-
-    private func capsuleFilterButton(
-        filter: WorkSessionFilter,
-        systemImage: String,
-        badgeCount: Int,
-        badgeColor: Color
-    ) -> some View {
-        let isSelected = (selectedFilter == filter)
-        return Button {
-            withAnimation(.easeInOut(duration: 0.14)) {
-                selectedFilter = filter
-            }
-        } label: {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? T3QueuePalette.accentBlue : T3QueuePalette.textPrimary.opacity(0.85))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-                    .background(
-                        Capsule()
-                            .fill(isSelected ? Color.white.opacity(0.09) : Color.clear)
-                    )
-
-                if badgeCount > 0 {
-                    Text("\(badgeCount)")
-                        .font(.system(size: 9, weight: .bold, design: .rounded))
-                        .foregroundStyle(Color.black.opacity(0.9))
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1)
-                        .background(badgeColor)
-                        .clipShape(Capsule())
-                        .offset(x: -4, y: 2)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(filter.title)
     }
 
     private var workingFooterRow: some View {
@@ -1244,7 +1174,7 @@ struct WorkQueueTabView: View {
                     .foregroundStyle(T3QueuePalette.textTertiary)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 6)
+            .padding(.vertical, 10)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1293,10 +1223,12 @@ struct WorkQueueTabView: View {
                 .accessibilityIdentifier("revue.workQueue.pauseButton")
 
                 Button {
-                    selectedFilter = .active
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        selectedFilter = (selectedFilter == .active) ? .all : .active
+                    }
                     isWorkingDrawerExpanded = false
                 } label: {
-                    Text("Show Queue")
+                    Text(selectedFilter == .active ? "Show All" : "Show Active")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(T3QueuePalette.accentBlue)
                         .padding(.horizontal, 10)
@@ -1608,7 +1540,7 @@ struct WorkQueueTabView: View {
                 if sessions.isEmpty && repos.isEmpty {
                     errorMessage = "Offline or unreachable: \(error.localizedDescription)"
                 } else {
-                    errorMessage = "Showing cached queue — offline: \(error.localizedDescription)"
+                    errorMessage = "Showing cached threads — offline: \(error.localizedDescription)"
                 }
             }
             return false

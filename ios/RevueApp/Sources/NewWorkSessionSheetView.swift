@@ -132,9 +132,9 @@ struct T3NewThreadPane: View {
             T3SidebarToggleButton(
                 isSidebarVisible: isSidebarVisible,
                 showActiveHighlight: false,
-                activeTab: .queue,
+                activeTab: .threads,
                 queueBadgeCount: queueBadgeCount,
-                accessibilityLabel: isSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
+                accessibilityLabel: isSidebarVisible ? "Hide Threads Sidebar" : "Show Threads Sidebar",
                 onToggleSidebar: onToggleSidebar,
                 onSelectWorkspaceTab: onSelectWorkspaceTab
             )

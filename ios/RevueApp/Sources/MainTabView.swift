@@ -7,6 +7,7 @@ struct MainTabView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedTab: RevueWorkspaceTab = .reviews
+    @State private var lastCodeTab: RevueWorkspaceTab = .reviews
     // Keep visited workspaces mounted to preserve reader position and drafts.
     @State private var mountedTabs: Set<RevueWorkspaceTab> = [.reviews]
     @State private var isSidebarVisible: Bool = true
@@ -49,7 +50,7 @@ struct MainTabView: View {
                 .map { WorkSessionQueueHelper.activeBadgeCount(from: $0.sessions) } ?? 0
         }
         .task(id: "\(serverURL):\(scenePhase == .active):\(selectedTab.rawValue)") {
-            guard scenePhase == .active, selectedTab != .queue else { return }
+            guard scenePhase == .active, selectedTab != .threads else { return }
             let initialOK = await refreshQueueBadge()
             var consecutiveFailures = initialOK ? 0 : 1
             while !Task.isCancelled && queueBadgeCount > 0 {
@@ -59,7 +60,7 @@ struct MainTabView: View {
                     maxNs: 30_000_000_000
                 )
                 try? await Task.sleep(nanoseconds: delayNs)
-                guard !Task.isCancelled, scenePhase == .active, selectedTab != .queue else {
+                guard !Task.isCancelled, scenePhase == .active, selectedTab != .threads else {
                     break
                 }
                 if queueBadgeCount > 0 {
@@ -92,13 +93,14 @@ struct MainTabView: View {
                 isTabActive: selectedTab == .files,
                 onOpenReviewById: openReview
             )
-        case .queue:
+        case .threads:
             WorkQueueTabView(
                 serverURL: $serverURL,
                 activeBadgeCount: $queueBadgeCount,
                 isSidebarVisible: $isSidebarVisible,
+                returnCodeTab: lastCodeTab,
                 onSelectTab: selectTab,
-                isTabActive: selectedTab == .queue,
+                isTabActive: selectedTab == .threads,
                 onOpenReviewById: openReview
             )
         }
@@ -110,6 +112,9 @@ struct MainTabView: View {
     }
 
     private func selectTab(_ nextTab: RevueWorkspaceTab) {
+        if nextTab.isCodeTab {
+            lastCodeTab = nextTab
+        }
         guard selectedTab != nextTab else { return }
         mountedTabs.insert(nextTab)
         UIApplication.shared.sendAction(

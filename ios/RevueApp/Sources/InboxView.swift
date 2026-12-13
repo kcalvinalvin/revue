@@ -23,9 +23,9 @@ enum SelectedReviewTarget: Identifiable, Equatable, Sendable {
 }
 
 /// T3-Code-style split-pane Reviews & Review Queue workspace:
-/// - Pure-black collapsible left sidebar with inline search, scope/repo filter pills,
+/// - Pure-black collapsible left sidebar with inline search, view/scope/repo filter pills,
 ///   ordered Review Queue (`#1`, `#2`, ...) with inline reorder & Done controls,
-///   monogram branch rows, floating 4-icon filter capsule, and expandable Review Queue footer.
+///   monogram branch rows, and flush-docked expandable Review Queue footer.
 /// - Right pane directly hosting the native `ReviewShellViewController` code reader
 ///   (or the obsidian Review Overview canvas when no review is selected), so switching
 ///   between reviews is always a single tap without dismissing full-screen modals.
@@ -205,6 +205,32 @@ struct InboxView: View {
             }
         }
         return result.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
+    private var selectedPrimaryFilterChipTitle: String {
+        switch (selectedFilter, selectedScope) {
+        case (.all, .all):
+            return selectedScope.title
+        case (.all, _):
+            return selectedScope.title
+        case (_, .all):
+            return selectedFilter.title
+        case (_, _):
+            return "\(selectedFilter.title) · \(selectedScope.title)"
+        }
+    }
+
+    private func sidebarFilterMenuTitle(for filter: ReviewSidebarFilter) -> String {
+        switch filter {
+        case .all:
+            return "All Reviews"
+        case .queue:
+            return totalQueuedCount > 0 ? "Review Queue (\(totalQueuedCount))" : "Review Queue"
+        case .attention:
+            return totalAttentionCount > 0 ? "Needs Attention (\(totalAttentionCount))" : "Needs Attention"
+        case .done:
+            return "Done & Pushed"
+        }
     }
 
     private var selectedRepoFilterLabel: String {
@@ -388,97 +414,79 @@ struct InboxView: View {
     // MARK: - Left Sidebar
 
     private func sidebarPane(collapseAfterSelect: Bool) -> some View {
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                sidebarHeader
-
-                T3WorkspaceSwitcherPill(
-                    selectedTab: .reviews,
-                    queueBadgeCount: queueBadgeCount,
-                    onSelectTab: onSelectTab
-                )
-
-                if isSearchVisible || !searchText.isEmpty {
-                    sidebarSearchBar
+        VStack(spacing: 0) {
+            T3CodeSidebarTopBar(
+                isLoading: isLoading && !reviews.isEmpty,
+                threadsBadgeCount: queueBadgeCount,
+                onTapBrand: {
+                    hasAttemptedSessionRestore = true
+                    ReviewSessionStore.clear()
+                    activeTarget = nil
+                },
+                onOpenThreads: {
+                    onSelectTab(.threads)
                 }
+            )
 
-                sidebarFilterPills
-
-                if let errorMessage, !errorMessage.isEmpty {
-                    sidebarErrorStrip(errorMessage)
+            T3CodeSectionBar(
+                selectedTab: .reviews,
+                onSelectTab: onSelectTab
+            ) {
+                T3CircleIconButton(
+                    systemImage: isSearchVisible ? "xmark" : "magnifyingglass",
+                    size: 30,
+                    isActive: isSearchVisible || !searchText.isEmpty
+                ) {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        if isSearchVisible {
+                            isSearchVisible = false
+                            searchText = ""
+                            isSearchFocused = false
+                        } else {
+                            isSearchVisible = true
+                            isSearchFocused = true
+                        }
+                    }
                 }
+                .accessibilityLabel("Search Reviews")
 
-                sidebarReviewList(collapseAfterSelect: collapseAfterSelect)
+                T3CircleIconButton(
+                    systemImage: "plus",
+                    size: 30
+                ) {
+                    showAddBranchSheet = true
+                }
+                .accessibilityLabel("Add Branch to Review Queue")
+                .accessibilityIdentifier("revue.reviews.addBranchButton")
+
+                T3CircleIconButton(
+                    systemImage: "gearshape",
+                    size: 30
+                ) {
+                    loadSettingsDraft()
+                    showSettings = true
+                }
+                .accessibilityLabel("Settings")
+                .accessibilityIdentifier("revue.inbox.settingsButton")
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if isSearchVisible || !searchText.isEmpty {
+                sidebarSearchBar
+            }
+
+            sidebarFilterPills
+
+            if let errorMessage, !errorMessage.isEmpty {
+                sidebarErrorStrip(errorMessage)
+            }
+
+            sidebarReviewList(collapseAfterSelect: collapseAfterSelect)
+                .clipped()
 
             sidebarBottomDock(collapseAfterSelect: collapseAfterSelect)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(T3QueuePalette.sidebarBackground.ignoresSafeArea())
-    }
-
-    private var sidebarHeader: some View {
-        HStack(spacing: 6) {
-            Button {
-                hasAttemptedSessionRestore = true
-                ReviewSessionStore.clear()
-                activeTarget = nil
-            } label: {
-                Text("Revue")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(T3QueuePalette.textPrimary)
-                    .lineLimit(1)
-            }
-            .buttonStyle(.plain)
-
-            if isLoading && !reviews.isEmpty {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(T3QueuePalette.textSecondary)
-            }
-
-            Spacer(minLength: 4)
-
-            T3CircleIconButton(
-                systemImage: isSearchVisible ? "xmark" : "magnifyingglass",
-                size: 32,
-                isActive: isSearchVisible || !searchText.isEmpty
-            ) {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    if isSearchVisible {
-                        isSearchVisible = false
-                        searchText = ""
-                        isSearchFocused = false
-                    } else {
-                        isSearchVisible = true
-                        isSearchFocused = true
-                    }
-                }
-            }
-            .accessibilityLabel("Search Reviews")
-
-            T3CircleIconButton(
-                systemImage: "plus",
-                size: 32
-            ) {
-                showAddBranchSheet = true
-            }
-            .accessibilityLabel("Add Branch to Review Queue")
-            .accessibilityIdentifier("revue.reviews.addBranchButton")
-
-            T3CircleIconButton(
-                systemImage: "gearshape",
-                size: 32
-            ) {
-                loadSettingsDraft()
-                showSettings = true
-            }
-            .accessibilityLabel("Settings")
-            .accessibilityIdentifier("revue.inbox.settingsButton")
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
     }
 
     private var sidebarSearchBar: some View {
@@ -518,14 +526,32 @@ struct InboxView: View {
     private var sidebarFilterPills: some View {
         HStack(spacing: 7) {
             Menu {
-                ForEach(ReviewScopeFilter.allCases) { scope in
-                    Button {
-                        selectedScope = scope
-                    } label: {
-                        if selectedScope == scope {
-                            Label(scope.title, systemImage: "checkmark")
-                        } else {
-                            Text(scope.title)
+                Section("View") {
+                    ForEach(ReviewSidebarFilter.allCases) { filter in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                selectedFilter = filter
+                            }
+                        } label: {
+                            let title = sidebarFilterMenuTitle(for: filter)
+                            if selectedFilter == filter {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
+                            }
+                        }
+                    }
+                }
+                Section("Branches") {
+                    ForEach(ReviewScopeFilter.allCases) { scope in
+                        Button {
+                            selectedScope = scope
+                        } label: {
+                            if selectedScope == scope {
+                                Label(scope.title, systemImage: "checkmark")
+                            } else {
+                                Text(scope.title)
+                            }
                         }
                     }
                 }
@@ -542,11 +568,11 @@ struct InboxView: View {
                 }
             } label: {
                 T3FilterChipLabel(
-                    title: selectedScope.title,
-                    isFiltered: selectedScope != .all
+                    title: selectedPrimaryFilterChipTitle,
+                    isFiltered: selectedFilter != .all || selectedScope != .all
                 )
             }
-            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
 
             Menu {
                 Button {
@@ -631,11 +657,9 @@ struct InboxView: View {
                 } else {
                     sidebarReviewGroups(collapseAfterSelect: collapseAfterSelect)
                 }
-
-                Color.clear
-                    .frame(height: 116)
             }
             .padding(.top, 2)
+            .padding(.bottom, 12)
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
@@ -741,7 +765,24 @@ struct InboxView: View {
 
     @ViewBuilder
     private func queueFilterGroups(collapseAfterSelect: Bool) -> some View {
-        sidebarSectionLabel("Up Next · \(filteredQueuedReviews.count)")
+        HStack(spacing: 6) {
+            Text("Up Next · \(filteredQueuedReviews.count)")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(T3QueuePalette.textSecondary)
+            Spacer()
+            Button("Show All") {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    selectedFilter = .all
+                }
+            }
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(T3QueuePalette.accentBlue)
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
+
         ForEach(filteredQueuedReviews) { rev in
             sidebarReviewRow(
                 rev,
@@ -1140,21 +1181,17 @@ struct InboxView: View {
     }
 
     private var sidebarEmptyState: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let hasFilters = hasAnyFiltersActive || selectedFilter != .all
+        return VStack(alignment: .leading, spacing: 8) {
             Text(hasAnyFiltersActive ? "No matching reviews" : emptyFilterTitle)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(T3QueuePalette.textSecondary)
 
-            if hasAnyFiltersActive {
-                Button("Clear filters") {
+            if hasFilters {
+                Button(hasAnyFiltersActive ? "Clear filters" : "Show All Reviews") {
                     searchText = ""
                     selectedRepoPathFilter = nil
                     selectedScope = .all
-                }
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(T3QueuePalette.accentBlue)
-            } else if selectedFilter == .queue {
-                Button("Browse All Branches") {
                     selectedFilter = .all
                 }
                 .font(.system(size: 12.5, weight: .semibold))
@@ -1174,110 +1211,29 @@ struct InboxView: View {
         }
     }
 
-    // MARK: - Sidebar Bottom Floating Capsule & Queue Drawer
+    // MARK: - Sidebar Bottom Queue Dock
 
     private func sidebarBottomDock(collapseAfterSelect: Bool) -> some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(T3QueuePalette.hairline)
+                .frame(height: 1)
+
             if isQueueDrawerExpanded {
                 reviewQueueQuickTray(collapseAfterSelect: collapseAfterSelect)
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            floatingFilterCapsule
             queueFooterRow
         }
-        .padding(.top, 14)
-        .background(
-            LinearGradient(
-                colors: [
-                    T3QueuePalette.sidebarBackground.opacity(0.0),
-                    T3QueuePalette.sidebarBackground.opacity(0.92),
-                    T3QueuePalette.sidebarBackground,
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .allowsHitTesting(false)
-        )
+        .clipped()
+        .background {
+            T3QueuePalette.sidebarBackground
+                .ignoresSafeArea(.container, edges: .bottom)
+        }
         .animation(.easeInOut(duration: 0.16), value: isQueueDrawerExpanded)
-    }
-
-    private var floatingFilterCapsule: some View {
-        HStack(spacing: 4) {
-            capsuleFilterButton(
-                filter: .all,
-                systemImage: "tray.full.fill",
-                badgeCount: 0,
-                badgeColor: T3QueuePalette.accentBlue
-            )
-            capsuleFilterButton(
-                filter: .queue,
-                systemImage: "list.number",
-                badgeCount: totalQueuedCount,
-                badgeColor: T3QueuePalette.queuedAmber
-            )
-            capsuleFilterButton(
-                filter: .attention,
-                systemImage: "sparkles",
-                badgeCount: totalAttentionCount,
-                badgeColor: T3QueuePalette.accentBlue
-            )
-            capsuleFilterButton(
-                filter: .done,
-                systemImage: "archivebox",
-                badgeCount: 0,
-                badgeColor: T3QueuePalette.readyGreen
-            )
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 5)
-        .background(T3QueuePalette.secondarySurface.opacity(0.96))
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .stroke(T3QueuePalette.border, lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.55), radius: 12, x: 0, y: 4)
-        .padding(.horizontal, 10)
-    }
-
-    private func capsuleFilterButton(
-        filter: ReviewSidebarFilter,
-        systemImage: String,
-        badgeCount: Int,
-        badgeColor: Color
-    ) -> some View {
-        let isSelected = (selectedFilter == filter)
-        return Button {
-            withAnimation(.easeInOut(duration: 0.14)) {
-                selectedFilter = filter
-            }
-        } label: {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? T3QueuePalette.accentBlue : T3QueuePalette.textPrimary.opacity(0.85))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-                    .background(
-                        Capsule()
-                            .fill(isSelected ? Color.white.opacity(0.09) : Color.clear)
-                    )
-
-                if badgeCount > 0 {
-                    Text("\(badgeCount)")
-                        .font(.system(size: 9, weight: .bold, design: .rounded))
-                        .foregroundStyle(Color.black.opacity(0.9))
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1)
-                        .background(badgeColor)
-                        .clipShape(Capsule())
-                        .offset(x: -4, y: 2)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(filter.title)
     }
 
     private var queueFooterRow: some View {
@@ -1311,7 +1267,7 @@ struct InboxView: View {
                     .foregroundStyle(T3QueuePalette.textTertiary)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 6)
+            .padding(.vertical, 10)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1383,10 +1339,12 @@ struct InboxView: View {
                     .buttonStyle(.plain)
                 } else {
                     Button {
-                        selectedFilter = .queue
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            selectedFilter = (selectedFilter == .queue) ? .all : .queue
+                        }
                         isQueueDrawerExpanded = false
                     } label: {
-                        Text("Manage Queue")
+                        Text(selectedFilter == .queue ? "Show All" : "Manage Queue")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(T3QueuePalette.textPrimary)
                             .padding(.horizontal, 10)

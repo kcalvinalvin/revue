@@ -4,8 +4,8 @@ import UIKit
 
 /// T3-Code-style split-pane Server Files & Directory Browser tab:
 /// - Pure-black collapsible left sidebar with clickable breadcrumbs, inline search
-///   (filtering the current folder plus recursive subfolder search), sort/dotfiles toggles,
-///   enclosing Git Project banner, and floating 4-icon filter capsule (`All`, `Git Repos`, `Folders`, `Files`).
+///   (filtering the current folder plus recursive subfolder search), filter/sort/dotfiles controls,
+///   enclosing Git Project banner, and flush-docked directory summary footer.
 /// - Right obsidian pane hosting either:
 ///   1. Native Core Text / Markdown / Image `FileReaderPane` when a file is open,
 ///   2. Rich `GitProjectOverviewPane` with one-tap `Open in Reviews` & `Pick Branch & Base...` when inside a Git project, or
@@ -130,6 +130,30 @@ struct FilesTabView: View {
 
     private var totalFileCount: Int {
         (listing?.entries ?? []).filter(\.isFile).count
+    }
+
+    private var selectedSortAndFilterLabel: String {
+        switch (selectedFilter, selectedSort) {
+        case (.all, _):
+            return "Sort: \(selectedSort.title)"
+        case (_, .name):
+            return selectedFilter.title
+        case (_, _):
+            return "\(selectedFilter.title) · \(selectedSort.title)"
+        }
+    }
+
+    private func sidebarFilterMenuTitle(for filter: FileBrowserFilter) -> String {
+        switch filter {
+        case .all:
+            return "All Items"
+        case .gitProjects:
+            return totalGitRepoCount > 0 ? "Git Repos (\(totalGitRepoCount))" : "Git Repos"
+        case .folders:
+            return "Folders"
+        case .files:
+            return "Files"
+        }
     }
 
     private var breadcrumbs: [BreadcrumbSegment] {
@@ -301,103 +325,85 @@ struct FilesTabView: View {
     // MARK: - Left Sidebar
 
     private func sidebarPane(collapseAfterFileSelect: Bool) -> some View {
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                sidebarHeader
-
-                T3WorkspaceSwitcherPill(
-                    selectedTab: .files,
-                    queueBadgeCount: queueBadgeCount,
-                    onSelectTab: onSelectTab
-                )
-
-                if isSearchVisible || !searchText.isEmpty {
-                    sidebarSearchBar
+        VStack(spacing: 0) {
+            T3CodeSidebarTopBar(
+                isLoading: isLoadingDirectory && listing != nil,
+                threadsBadgeCount: queueBadgeCount,
+                onTapBrand: {
+                    navigateToDirectory(listing?.rootPath ?? "", clearFile: true)
+                },
+                onOpenThreads: {
+                    onSelectTab(.threads)
                 }
+            )
 
-                sidebarControlsRow
-
-                if !breadcrumbs.isEmpty {
-                    sidebarBreadcrumbStrip
+            T3CodeSectionBar(
+                selectedTab: .files,
+                onSelectTab: onSelectTab
+            ) {
+                T3CircleIconButton(
+                    systemImage: isSearchVisible ? "xmark" : "magnifyingglass",
+                    size: 30,
+                    isActive: isSearchVisible || !searchText.isEmpty
+                ) {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        if isSearchVisible {
+                            isSearchVisible = false
+                            searchText = ""
+                            recursiveResults = []
+                            isSearchFocused = false
+                        } else {
+                            isSearchVisible = true
+                            isSearchFocused = true
+                        }
+                    }
                 }
+                .accessibilityLabel("Search Files")
+                .accessibilityIdentifier("revue.files.searchButton")
 
-                if let project = listing?.gitProject {
-                    sidebarEnclosingProjectStrip(project)
+                T3CircleIconButton(
+                    systemImage: showHiddenFiles ? "eye.fill" : "eye.slash",
+                    size: 30,
+                    isActive: showHiddenFiles
+                ) {
+                    showHiddenFiles.toggle()
                 }
+                .accessibilityLabel(showHiddenFiles ? "Hide Dotfiles" : "Show Dotfiles")
 
-                if let directoryError, !directoryError.isEmpty {
-                    sidebarErrorStrip(directoryError)
+                T3CircleIconButton(
+                    systemImage: "arrow.clockwise",
+                    size: 30
+                ) {
+                    Task { await loadDirectory(path: currentPath, fallbackToRootOnFailure: false) }
                 }
-
-                sidebarEntryList(collapseAfterFileSelect: collapseAfterFileSelect)
+                .accessibilityLabel("Refresh Directory")
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if isSearchVisible || !searchText.isEmpty {
+                sidebarSearchBar
+            }
+
+            sidebarControlsRow
+
+            if !breadcrumbs.isEmpty {
+                sidebarBreadcrumbStrip
+            }
+
+            if let project = listing?.gitProject {
+                sidebarEnclosingProjectStrip(project)
+            }
+
+            if let directoryError, !directoryError.isEmpty {
+                sidebarErrorStrip(directoryError)
+            }
+
+            sidebarEntryList(collapseAfterFileSelect: collapseAfterFileSelect)
+                .clipped()
 
             sidebarBottomDock
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(T3QueuePalette.sidebarBackground.ignoresSafeArea())
-    }
-
-    private var sidebarHeader: some View {
-        HStack(spacing: 6) {
-            Button {
-                navigateToDirectory(listing?.rootPath ?? "", clearFile: true)
-            } label: {
-                Text("Revue")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(T3QueuePalette.textPrimary)
-                    .lineLimit(1)
-            }
-            .buttonStyle(.plain)
-
-            if isLoadingDirectory && listing != nil {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(T3QueuePalette.textSecondary)
-            }
-
-            Spacer(minLength: 4)
-
-            T3CircleIconButton(
-                systemImage: isSearchVisible ? "xmark" : "magnifyingglass",
-                size: 32,
-                isActive: isSearchVisible || !searchText.isEmpty
-            ) {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    if isSearchVisible {
-                        isSearchVisible = false
-                        searchText = ""
-                        recursiveResults = []
-                        isSearchFocused = false
-                    } else {
-                        isSearchVisible = true
-                        isSearchFocused = true
-                    }
-                }
-            }
-            .accessibilityLabel("Search Files")
-            .accessibilityIdentifier("revue.files.searchButton")
-
-            T3CircleIconButton(
-                systemImage: showHiddenFiles ? "eye.fill" : "eye.slash",
-                size: 32,
-                isActive: showHiddenFiles
-            ) {
-                showHiddenFiles.toggle()
-            }
-            .accessibilityLabel(showHiddenFiles ? "Hide Dotfiles" : "Show Dotfiles")
-
-            T3CircleIconButton(
-                systemImage: "arrow.clockwise",
-                size: 32
-            ) {
-                Task { await loadDirectory(path: currentPath, fallbackToRootOnFailure: false) }
-            }
-            .accessibilityLabel("Refresh Directory")
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
     }
 
     private var sidebarSearchBar: some View {
@@ -459,14 +465,32 @@ struct FilesTabView: View {
             }
 
             Menu {
-                ForEach(FileBrowserSort.allCases) { option in
-                    Button {
-                        selectedSort = option
-                    } label: {
-                        if selectedSort == option {
-                            Label(option.title, systemImage: "checkmark")
-                        } else {
-                            Text(option.title)
+                Section("Show") {
+                    ForEach(FileBrowserFilter.allCases) { filter in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                selectedFilter = filter
+                            }
+                        } label: {
+                            let title = sidebarFilterMenuTitle(for: filter)
+                            if selectedFilter == filter {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
+                            }
+                        }
+                    }
+                }
+                Section("Sort") {
+                    ForEach(FileBrowserSort.allCases) { option in
+                        Button {
+                            selectedSort = option
+                        } label: {
+                            if selectedSort == option {
+                                Label(option.title, systemImage: "checkmark")
+                            } else {
+                                Text(option.title)
+                            }
                         }
                     }
                 }
@@ -481,11 +505,11 @@ struct FilesTabView: View {
                 }
             } label: {
                 T3FilterChipLabel(
-                    title: "Sort: \(selectedSort.title)",
-                    isFiltered: selectedSort != .name
+                    title: selectedSortAndFilterLabel,
+                    isFiltered: selectedFilter != .all || selectedSort != .name
                 )
             }
-            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
 
             if let parent = listing?.parentPath, !parent.isEmpty {
                 Button {
@@ -695,11 +719,9 @@ struct FilesTabView: View {
                         }
                     }
                 }
-
-                Color.clear
-                    .frame(height: 112)
             }
             .padding(.top, 2)
+            .padding(.bottom, 12)
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
@@ -969,104 +991,20 @@ struct FilesTabView: View {
         }
     }
 
-    // MARK: - Sidebar Bottom Filter Dock
+    // MARK: - Sidebar Bottom Summary Dock
 
     private var sidebarBottomDock: some View {
-        VStack(spacing: 6) {
-            floatingFilterCapsule
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(T3QueuePalette.hairline)
+                .frame(height: 1)
+
             footerSummaryRow
         }
-        .padding(.top, 14)
-        .background(
-            LinearGradient(
-                colors: [
-                    T3QueuePalette.sidebarBackground.opacity(0.0),
-                    T3QueuePalette.sidebarBackground.opacity(0.92),
-                    T3QueuePalette.sidebarBackground,
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .allowsHitTesting(false)
-        )
-    }
-
-    private var floatingFilterCapsule: some View {
-        HStack(spacing: 4) {
-            capsuleFilterButton(
-                filter: .all,
-                systemImage: "square.grid.2x2",
-                badgeCount: 0,
-                badgeColor: T3QueuePalette.accentBlue
-            )
-            capsuleFilterButton(
-                filter: .gitProjects,
-                systemImage: "arrow.triangle.branch",
-                badgeCount: totalGitRepoCount,
-                badgeColor: T3QueuePalette.readyGreen
-            )
-            capsuleFilterButton(
-                filter: .folders,
-                systemImage: "folder",
-                badgeCount: 0,
-                badgeColor: T3QueuePalette.accentBlue
-            )
-            capsuleFilterButton(
-                filter: .files,
-                systemImage: "doc.text",
-                badgeCount: 0,
-                badgeColor: T3QueuePalette.accentBlue
-            )
+        .background {
+            T3QueuePalette.sidebarBackground
+                .ignoresSafeArea(.container, edges: .bottom)
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 5)
-        .background(T3QueuePalette.secondarySurface.opacity(0.96))
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .stroke(T3QueuePalette.border, lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.55), radius: 12, x: 0, y: 4)
-        .padding(.horizontal, 10)
-    }
-
-    private func capsuleFilterButton(
-        filter: FileBrowserFilter,
-        systemImage: String,
-        badgeCount: Int,
-        badgeColor: Color
-    ) -> some View {
-        let isSelected = (selectedFilter == filter)
-        return Button {
-            withAnimation(.easeInOut(duration: 0.14)) {
-                selectedFilter = filter
-            }
-        } label: {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 15.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? T3QueuePalette.accentBlue : T3QueuePalette.textPrimary.opacity(0.85))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-                    .background(
-                        Capsule()
-                            .fill(isSelected ? Color.white.opacity(0.09) : Color.clear)
-                    )
-
-                if badgeCount > 0 {
-                    Text("\(badgeCount)")
-                        .font(.system(size: 9, weight: .bold, design: .rounded))
-                        .foregroundStyle(Color.black.opacity(0.9))
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1)
-                        .background(badgeColor)
-                        .clipShape(Capsule())
-                        .offset(x: -4, y: 2)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(filter.title)
     }
 
     private var footerSummaryRow: some View {
@@ -1083,7 +1021,7 @@ struct FilesTabView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 5)
+        .padding(.vertical, 9)
     }
 
     private var footerCountText: String {

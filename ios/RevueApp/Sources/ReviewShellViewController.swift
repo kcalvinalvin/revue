@@ -3869,20 +3869,28 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         var sections: [UIMenuElement] = []
 
         if hasWorkspaceSwitcher {
-            let workspaceActions: [UIAction] = RevueWorkspaceTab.allCases.map { tab in
-                let title = (tab == .queue && queueBadgeCount > 0)
-                    ? "\(tab.title) (\(queueBadgeCount))"
-                    : tab.title
+            let codeActions: [UIAction] = RevueWorkspaceTab.codeTabs.map { tab in
                 let isCurrent = (tab == .reviews)
                 return UIAction(
-                    title: title,
+                    title: tab.title,
                     image: UIImage(systemName: tab.systemImage),
                     state: isCurrent ? .on : .off
                 ) { [weak self] _ in
                     self?.onSelectWorkspaceTab?(tab)
                 }
             }
-            sections.append(UIMenu(title: "Workspaces", options: .displayInline, children: workspaceActions))
+            sections.append(UIMenu(title: "Revue", options: .displayInline, children: codeActions))
+
+            let threadsTitle = queueBadgeCount > 0
+                ? "\(RevueWorkspaceTab.threads.title) (\(queueBadgeCount))"
+                : RevueWorkspaceTab.threads.title
+            let threadsAction = UIAction(
+                title: threadsTitle,
+                image: UIImage(systemName: RevueWorkspaceTab.threads.systemImage)
+            ) { [weak self] _ in
+                self?.onSelectWorkspaceTab?(.threads)
+            }
+            sections.append(UIMenu(title: "", options: .displayInline, children: [threadsAction]))
         }
 
         var navActions: [UIAction] = []
