@@ -10,24 +10,39 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 )
+
+// ModelOption describes one selectable model and its supported reasoning effort levels
+// for a coding agent CLI (such as Antigravity `agy`).
+type ModelOption struct {
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Efforts       []string `json:"efforts,omitempty"`
+	DefaultEffort string   `json:"defaultEffort,omitempty"`
+}
 
 // BackendInfo describes one coding agent CLI available to revued.
 type BackendInfo struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	Binary       string `json:"binary"`
-	Available    bool   `json:"available"`
-	IsDefault    bool   `json:"isDefault"`
-	DefaultModel string `json:"defaultModel,omitempty"`
+	ID            string        `json:"id"`
+	Name          string        `json:"name"`
+	Binary        string        `json:"binary"`
+	Available     bool          `json:"available"`
+	IsDefault     bool          `json:"isDefault"`
+	DefaultModel  string        `json:"defaultModel,omitempty"`
+	DefaultEffort string        `json:"defaultEffort,omitempty"`
+	Models        []ModelOption `json:"models,omitempty"`
 }
 
 // RunRequest is passed to an agent Runner to execute a prompt inside an isolated worktree.
 type RunRequest struct {
 	Backend    string
 	Model      string
+	Effort     string
 	Workdir    string
 	Prompt     string
 	ReadOnly   bool
@@ -75,12 +90,510 @@ func NormalizeBackend(raw, fallback string) (string, error) {
 	return "", fmt.Errorf("unsupported agent backend %q (supported: agy, claude, codex, opencode)", raw)
 }
 
+// SupportedEfforts defines the canonical reasoning effort order supported by Antigravity (`agy --effort`).
+var SupportedEfforts = []string{"low", "medium", "high", "xhigh", "max"}
+
+func effortRank(effort string) int {
+	switch effort {
+	case "low":
+		return 0
+	case "medium":
+		return 1
+	case "high":
+		return 2
+	case "xhigh":
+		return 3
+	case "max":
+		return 4
+	default:
+		return 99
+	}
+}
+
+func isSupportedEffort(raw string) bool {
+	return effortRank(strings.ToLower(strings.TrimSpace(raw))) < 99
+}
+
+// NormalizeEffort validates and normalizes a reasoning effort level (empty = default/unset).
+func NormalizeEffort(raw string) (string, error) {
+	e := strings.ToLower(strings.TrimSpace(raw))
+	if e == "" {
+		return "", nil
+	}
+	if isSupportedEffort(e) {
+		return e, nil
+	}
+	return "", fmt.Errorf("unsupported effort %q (supported: low, medium, high, xhigh, max)", raw)
+}
+
+// ValidateModelName trims and validates an optional model override string.
+func ValidateModelName(raw string) (string, error) {
+	m := strings.TrimSpace(raw)
+	if m == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(m, "-") || strings.ContainsAny(m, "\r\n\x00") {
+		return "", fmt.Errorf("invalid model %q", raw)
+	}
+	return m, nil
+}
+
+func splitModelEffortSuffix(modelID string) (baseID string, effort string, ok bool) {
+	trimmed := strings.TrimSpace(modelID)
+	idx := strings.LastIndexByte(trimmed, '-')
+	if idx <= 0 || idx >= len(trimmed)-1 {
+		return trimmed, "", false
+	}
+	suffix := strings.ToLower(trimmed[idx+1:])
+	if !isSupportedEffort(suffix) {
+		return trimmed, "", false
+	}
+	return trimmed[:idx], suffix, true
+}
+
+func normalizeEffortParenLabel(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.ReplaceAll(s, "-", "")
+	s = strings.ReplaceAll(s, " ", "")
+	if s == "extrahigh" {
+		return "xhigh"
+	}
+	return s
+}
+
+type agyRawModelEntry struct {
+	VariantID   string
+	DisplayName string
+	BaseID      string
+	BaseName    string
+	Effort      string
+}
+
+func parseAgyModelsRaw(raw string) ([]ModelOption, []agyRawModelEntry) {
+	type group struct {
+		opt        ModelOption
+		firstSeen  string
+		seenEffort map[string]bool
+	}
+	var order []string
+	groups := make(map[string]*group)
+	var entries []agyRawModelEntry
+
+	for _, rawLine := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		// Handle CR-overwritten spinner frames if stdout/stderr were ever combined.
+		if cr := strings.LastIndexByte(rawLine, '\r'); cr >= 0 {
+			rawLine = rawLine[cr+1:]
+		}
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.Contains(line, "Fetching available models") {
+			continue
+		}
+
+		var variantID, displayName string
+		if tab := strings.IndexByte(line, '\t'); tab >= 0 {
+			variantID = strings.TrimSpace(line[:tab])
+			displayName = strings.TrimSpace(line[tab+1:])
+		} else {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			variantID = fields[0]
+			if len(fields) > 1 {
+				displayName = strings.TrimSpace(strings.TrimPrefix(line, variantID))
+			}
+		}
+		if variantID == "" || strings.ContainsAny(variantID, " \t") {
+			continue
+		}
+		if displayName == "" {
+			displayName = variantID
+		}
+
+		baseID := variantID
+		baseName := displayName
+		effort := ""
+
+		if candBase, candEffort, ok := splitModelEffortSuffix(variantID); ok {
+			if displayName == variantID {
+				baseID = candBase
+				baseName = candBase
+				effort = candEffort
+			} else if openParen := strings.LastIndex(displayName, " ("); openParen > 0 && strings.HasSuffix(displayName, ")") {
+				parenContent := displayName[openParen+2 : len(displayName)-1]
+				if normalizeEffortParenLabel(parenContent) == candEffort {
+					baseID = candBase
+					baseName = strings.TrimSpace(displayName[:openParen])
+					effort = candEffort
+				}
+			}
+		}
+
+		entries = append(entries, agyRawModelEntry{
+			VariantID:   variantID,
+			DisplayName: displayName,
+			BaseID:      baseID,
+			BaseName:    baseName,
+			Effort:      effort,
+		})
+
+		g, exists := groups[baseID]
+		if !exists {
+			g = &group{
+				opt: ModelOption{
+					ID:   baseID,
+					Name: baseName,
+				},
+				seenEffort: make(map[string]bool),
+			}
+			groups[baseID] = g
+			order = append(order, baseID)
+		}
+		if effort != "" && !g.seenEffort[effort] {
+			g.seenEffort[effort] = true
+			g.opt.Efforts = append(g.opt.Efforts, effort)
+			if g.firstSeen == "" {
+				g.firstSeen = effort
+			}
+		}
+	}
+
+	out := make([]ModelOption, 0, len(order))
+	for _, id := range order {
+		g := groups[id]
+		if len(g.opt.Efforts) > 0 {
+			sort.SliceStable(g.opt.Efforts, func(i, j int) bool {
+				ri, rj := effortRank(g.opt.Efforts[i]), effortRank(g.opt.Efforts[j])
+				if ri != rj {
+					return ri < rj
+				}
+				return g.opt.Efforts[i] < g.opt.Efforts[j]
+			})
+			defEff := g.firstSeen
+			if defEff == "low" {
+				switch {
+				case g.seenEffort["high"]:
+					defEff = "high"
+				case g.seenEffort["medium"]:
+					defEff = "medium"
+				}
+			}
+			g.opt.DefaultEffort = defEff
+		}
+		out = append(out, g.opt)
+	}
+	return out, entries
+}
+
+// ParseAgyModelsOutput parses the stdout of `agy models` into grouped logical models
+// and their supported reasoning effort tiers.
+func ParseAgyModelsOutput(raw string) []ModelOption {
+	models, _ := parseAgyModelsRaw(raw)
+	return models
+}
+
+func resolveAgySelectionAgainstCatalog(rawModel, rawEffort string, models []ModelOption, entries []agyRawModelEntry) (string, string) {
+	model := strings.TrimSpace(rawModel)
+	effort := strings.ToLower(strings.TrimSpace(rawEffort))
+	if model == "" {
+		return "", effort
+	}
+	for _, e := range entries {
+		if strings.EqualFold(e.VariantID, model) || strings.EqualFold(e.DisplayName, model) {
+			if effort == "" {
+				effort = e.Effort
+			}
+			return e.BaseID, effort
+		}
+	}
+	for _, opt := range models {
+		if strings.EqualFold(opt.ID, model) || strings.EqualFold(opt.Name, model) {
+			return opt.ID, effort
+		}
+	}
+	if effort == "" {
+		if base, suff, ok := splitModelEffortSuffix(model); ok {
+			for _, opt := range models {
+				if strings.EqualFold(opt.ID, base) && containsString(opt.Efforts, suff) {
+					return opt.ID, suff
+				}
+			}
+		}
+	}
+	return model, effort
+}
+
+func containsString(list []string, target string) bool {
+	for _, item := range list {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+// BackendModelSnapshot holds discovered models and optional resolved defaults for a backend.
+type BackendModelSnapshot struct {
+	Models        []ModelOption
+	DefaultModel  string
+	DefaultEffort string
+	entries       []agyRawModelEntry
+}
+
+// ModelCatalog discovers selectable models and effort tiers for supported backends.
+type ModelCatalog interface {
+	Snapshot(ctx context.Context, backendID string, forceRefresh bool) BackendModelSnapshot
+	CachedSnapshot(backendID string) BackendModelSnapshot
+}
+
+// LiveModelCatalog caches live `agy models` discovery and resolves defaults from agy CLI settings.
+type LiveModelCatalog struct {
+	ttl             time.Duration
+	failureCooldown time.Duration
+	fetchTimeout    time.Duration
+	fetchAgyRaw     func(ctx context.Context) (string, error)
+	readAgyCfg      func() string
+
+	mu            sync.Mutex
+	closed        bool
+	cancelAll     context.CancelFunc
+	baseCtx       context.Context
+	agyModels     []ModelOption
+	agyRaw        []agyRawModelEntry
+	fetchedAt     time.Time
+	lastAttemptAt time.Time
+	hasData       bool
+	inFlight      chan struct{}
+}
+
+// NewLiveModelCatalog creates a cached live catalog backed by `agy models` and ~/.gemini/antigravity-cli/settings.json.
+func NewLiveModelCatalog() *LiveModelCatalog {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &LiveModelCatalog{
+		ttl:             10 * time.Minute,
+		failureCooldown: 30 * time.Second,
+		fetchTimeout:    8 * time.Second,
+		fetchAgyRaw:     runAgyModelsCLI,
+		readAgyCfg:      readAgyConfiguredModel,
+		baseCtx:         ctx,
+		cancelAll:       cancel,
+	}
+}
+
+// WarmAsync starts an asynchronous discovery of available Antigravity models on daemon startup.
+func (c *LiveModelCatalog) WarmAsync() {
+	if c == nil {
+		return
+	}
+	go func() {
+		_, _ = c.ensureAgyModels(c.baseCtx, false)
+	}()
+}
+
+// Close cancels any in-flight model discovery probes.
+func (c *LiveModelCatalog) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	cancel := c.cancelAll
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// CachedSnapshot returns the currently cached catalog without spawning a subprocess.
+func (c *LiveModelCatalog) CachedSnapshot(backendID string) BackendModelSnapshot {
+	if c == nil || strings.ToLower(strings.TrimSpace(backendID)) != "agy" {
+		return BackendModelSnapshot{}
+	}
+	c.mu.Lock()
+	models := cloneModelOptions(c.agyModels)
+	entries := append([]agyRawModelEntry(nil), c.agyRaw...)
+	c.mu.Unlock()
+	return c.buildAgySnapshot(models, entries)
+}
+
+// Snapshot returns discovered models for backendID, using a TTL cache unless forceRefresh is true.
+func (c *LiveModelCatalog) Snapshot(ctx context.Context, backendID string, forceRefresh bool) BackendModelSnapshot {
+	if c == nil || strings.ToLower(strings.TrimSpace(backendID)) != "agy" {
+		return BackendModelSnapshot{}
+	}
+	models, entries := c.ensureAgyModels(ctx, forceRefresh)
+	return c.buildAgySnapshot(models, entries)
+}
+
+func (c *LiveModelCatalog) buildAgySnapshot(models []ModelOption, entries []agyRawModelEntry) BackendModelSnapshot {
+	snap := BackendModelSnapshot{
+		Models:  models,
+		entries: entries,
+	}
+	if c.readAgyCfg != nil {
+		if cfgModel := strings.TrimSpace(c.readAgyCfg()); cfgModel != "" {
+			defModel, defEffort := resolveAgySelectionAgainstCatalog(cfgModel, "", models, entries)
+			snap.DefaultModel = defModel
+			snap.DefaultEffort = defEffort
+		}
+	}
+	return snap
+}
+
+func (c *LiveModelCatalog) ensureAgyModels(ctx context.Context, forceRefresh bool) ([]ModelOption, []agyRawModelEntry) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		c.mu.Lock()
+		if c.closed {
+			models := cloneModelOptions(c.agyModels)
+			entries := append([]agyRawModelEntry(nil), c.agyRaw...)
+			c.mu.Unlock()
+			return models, entries
+		}
+		fresh := c.hasData && !forceRefresh && time.Since(c.fetchedAt) < c.ttl
+		inCooldown := !forceRefresh && !c.lastAttemptAt.IsZero() && c.failureCooldown > 0 && time.Since(c.lastAttemptAt) < c.failureCooldown
+		if fresh || inCooldown {
+			models := cloneModelOptions(c.agyModels)
+			entries := append([]agyRawModelEntry(nil), c.agyRaw...)
+			c.mu.Unlock()
+			return models, entries
+		}
+		if c.inFlight != nil {
+			waitCh := c.inFlight
+			c.mu.Unlock()
+			select {
+			case <-waitCh:
+				// The in-flight fetch just finished; return the freshly updated cache without looping a forceRefresh.
+				forceRefresh = false
+				continue
+			case <-ctx.Done():
+				c.mu.Lock()
+				models := cloneModelOptions(c.agyModels)
+				entries := append([]agyRawModelEntry(nil), c.agyRaw...)
+				c.mu.Unlock()
+				return models, entries
+			}
+		}
+		doneCh := make(chan struct{})
+		c.inFlight = doneCh
+		fetchFn := c.fetchAgyRaw
+		timeout := c.fetchTimeout
+		baseCtx := c.baseCtx
+		c.mu.Unlock()
+
+		if timeout <= 0 {
+			timeout = 8 * time.Second
+		}
+		runCtx, cancel := context.WithTimeout(baseCtx, timeout)
+		var raw string
+		var fetchErr error
+		if fetchFn != nil {
+			raw, fetchErr = fetchFn(runCtx)
+		} else {
+			fetchErr = errors.New("no agy model fetcher configured")
+		}
+		cancel()
+
+		c.mu.Lock()
+		c.lastAttemptAt = time.Now()
+		if fetchErr == nil {
+			parsedModels, parsedEntries := parseAgyModelsRaw(raw)
+			if len(parsedModels) > 0 {
+				c.agyModels = parsedModels
+				c.agyRaw = parsedEntries
+				c.fetchedAt = time.Now()
+				c.hasData = true
+			}
+		}
+		models := cloneModelOptions(c.agyModels)
+		entries := append([]agyRawModelEntry(nil), c.agyRaw...)
+		c.inFlight = nil
+		close(doneCh)
+		c.mu.Unlock()
+		return models, entries
+	}
+}
+
+func cloneModelOptions(in []ModelOption) []ModelOption {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ModelOption, len(in))
+	for i, m := range in {
+		out[i] = ModelOption{
+			ID:            m.ID,
+			Name:          m.Name,
+			DefaultEffort: m.DefaultEffort,
+		}
+		if len(m.Efforts) > 0 {
+			out[i].Efforts = append([]string(nil), m.Efforts...)
+		}
+	}
+	return out
+}
+
+func runAgyModelsCLI(ctx context.Context) (string, error) {
+	bin, err := exec.LookPath("agy")
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, bin, "models")
+	cmd.Env = os.Environ()
+	var stdout bytes.Buffer
+	var stderr limitedBuffer
+	stderr.limit = 4096
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("agy models: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
+
+func readAgyConfiguredModel() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return readAgyConfiguredModelFromPath(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"))
+}
+
+func readAgyConfiguredModelFromPath(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var cfg struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(b, &cfg) != nil {
+		return ""
+	}
+	return strings.TrimSpace(cfg.Model)
+}
+
 // ListBackends inspects PATH and reports all supported coding agent CLIs.
 func ListBackends(defaultBackend, defaultModel string) []BackendInfo {
+	return listBackendsWithCatalog(context.Background(), defaultBackend, defaultModel, "", nil, false)
+}
+
+func listBackendsWithCatalog(
+	ctx context.Context,
+	defaultBackend string,
+	defaultModel string,
+	defaultEffort string,
+	catalog ModelCatalog,
+	forceRefresh bool,
+) []BackendInfo {
 	def, err := NormalizeBackend(defaultBackend, "agy")
 	if err != nil {
 		def = "agy"
 	}
+	normDefaultModel := strings.TrimSpace(defaultModel)
+	normDefaultEffort, _ := NormalizeEffort(defaultEffort)
+
 	out := make([]BackendInfo, 0, len(SupportedBackends))
 	for _, b := range SupportedBackends {
 		resolved, lookErr := exec.LookPath(b.Binary)
@@ -96,8 +609,34 @@ func ListBackends(defaultBackend, defaultModel string) []BackendInfo {
 			Available: avail,
 			IsDefault: b.ID == def,
 		}
-		if info.IsDefault && defaultModel != "" {
-			info.DefaultModel = defaultModel
+		if info.IsDefault {
+			info.DefaultModel = normDefaultModel
+			if b.ID == "agy" {
+				info.DefaultEffort = normDefaultEffort
+			}
+		}
+		if catalog != nil && info.Available {
+			snap := catalog.Snapshot(ctx, b.ID, forceRefresh)
+			if len(snap.Models) > 0 {
+				info.Models = snap.Models
+			}
+			if b.ID == "agy" {
+				if info.DefaultModel != "" {
+					resolvedModel, resolvedEffort := resolveAgySelectionAgainstCatalog(
+						info.DefaultModel,
+						info.DefaultEffort,
+						snap.Models,
+						snap.entries,
+					)
+					info.DefaultModel = resolvedModel
+					info.DefaultEffort = resolvedEffort
+				} else if snap.DefaultModel != "" {
+					info.DefaultModel = snap.DefaultModel
+					if info.DefaultEffort == "" {
+						info.DefaultEffort = snap.DefaultEffort
+					}
+				}
+			}
 		}
 		out = append(out, info)
 	}
@@ -121,12 +660,26 @@ func buildCLICommand(req RunRequest) (cliCommandSpec, error) {
 	if err != nil {
 		return cliCommandSpec{}, err
 	}
-	model := strings.TrimSpace(req.Model)
+	model, err := ValidateModelName(req.Model)
+	if err != nil {
+		return cliCommandSpec{}, err
+	}
+	effort, err := NormalizeEffort(req.Effort)
+	if err != nil {
+		return cliCommandSpec{}, err
+	}
 	switch backend {
 	case "agy":
 		bin, err := exec.LookPath("agy")
 		if err != nil {
 			return cliCommandSpec{}, fmt.Errorf("agy binary not found in PATH: %w", err)
+		}
+		// If both a suffixed model variant (e.g. "gemini-4-neon-high") and an explicit --effort
+		// are supplied, strip the suffix so agy does not reject the combination as conflicting.
+		if effort != "" && model != "" {
+			if base, _, ok := splitModelEffortSuffix(model); ok {
+				model = base
+			}
 		}
 		mode := "accept-edits"
 		if req.ReadOnly {
@@ -140,6 +693,9 @@ func buildCLICommand(req RunRequest) (cliCommandSpec, error) {
 		}
 		if model != "" {
 			args = append(args, "--model", model)
+		}
+		if effort != "" {
+			args = append(args, "--effort", effort)
 		}
 		// Attach prompt directly to --print=... so prompts starting with '-' are never parsed as flags.
 		args = append(args, "--print="+req.Prompt)

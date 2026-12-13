@@ -11,6 +11,8 @@ import UIKit
 @MainActor
 struct WorkQueueTabView: View {
     private static let lastRepoPathKey = "revue.workQueue.lastRepoPath"
+    private static let lastAgentModelKey = "revue.workQueue.lastAgentModel"
+    private static let lastAgentEffortKey = "revue.workQueue.lastAgentEffort"
 
     private enum QueueSelection: Hashable {
         case newThread
@@ -62,6 +64,8 @@ struct WorkQueueTabView: View {
     @State private var draftTitleText: String = ""
     @State private var draftPromptText: String = ""
     @State private var draftBackend: String
+    @State private var draftModel: String
+    @State private var draftEffort: String
     @State private var hasInitializedDraftBackend: Bool
     @State private var draftStartMode: String = "queue"
     @State private var isSubmittingDraft: Bool = false
@@ -110,16 +114,31 @@ struct WorkQueueTabView: View {
         }
 
         let savedPrefBackend = ReaderPreferencesStore.load().preferredAgentBackend
+        let resolvedInitialBackend: String
         if let savedPrefBackend, !savedPrefBackend.isEmpty {
+            resolvedInitialBackend = savedPrefBackend
             _draftBackend = State(initialValue: savedPrefBackend)
             _hasInitializedDraftBackend = State(initialValue: true)
         } else if let cachedBackends {
-            _draftBackend = State(initialValue: cachedBackends.defaultBackend.isEmpty ? "agy" : cachedBackends.defaultBackend)
+            resolvedInitialBackend = cachedBackends.defaultBackend.isEmpty ? "agy" : cachedBackends.defaultBackend
+            _draftBackend = State(initialValue: resolvedInitialBackend)
             _hasInitializedDraftBackend = State(initialValue: true)
         } else {
+            resolvedInitialBackend = "agy"
             _draftBackend = State(initialValue: "agy")
             _hasInitializedDraftBackend = State(initialValue: false)
         }
+
+        let savedModel = UserDefaults.standard.string(forKey: Self.lastAgentModelKey) ?? ""
+        let savedEffort = UserDefaults.standard.string(forKey: Self.lastAgentEffortKey) ?? ""
+        let initialSelection = WorkSessionQueueHelper.normalizedSelection(
+            backend: resolvedInitialBackend,
+            model: savedModel,
+            effort: savedEffort,
+            in: cachedBackends?.backends ?? []
+        )
+        _draftModel = State(initialValue: initialSelection.model)
+        _draftEffort = State(initialValue: initialSelection.effort)
     }
 
     // Sheets & confirmations
@@ -327,6 +346,14 @@ struct WorkQueueTabView: View {
                 repos = cachedRepos
                 availableBackends = cachedBackends?.backends ?? []
                 defaultBackend = cachedBackends?.defaultBackend ?? "agy"
+                let norm = WorkSessionQueueHelper.normalizedSelection(
+                    backend: draftBackend,
+                    model: draftModel,
+                    effort: draftEffort,
+                    in: cachedBackends?.backends ?? []
+                )
+                draftModel = norm.model
+                draftEffort = norm.effort
                 let lastPath = UserDefaults.standard.string(forKey: Self.lastRepoPathKey)
                 let preferred = cachedRepos.first(where: { $0.path == lastPath }) ?? cachedRepos.first
                 draftSelectedRepo = preferred
@@ -548,7 +575,7 @@ struct WorkQueueTabView: View {
                     )
                 }
                 Button {
-                    Task { await refreshAll() }
+                    Task { await refreshAll(forceRefreshBackends: true) }
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
@@ -678,7 +705,7 @@ struct WorkQueueTabView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
-            await refreshAll()
+            await refreshAll(forceRefreshBackends: true)
         }
     }
 
@@ -1149,7 +1176,7 @@ struct WorkQueueTabView: View {
                     .foregroundStyle(T3QueuePalette.textSecondary)
                 Spacer()
                 Button {
-                    Task { await refreshAll() }
+                    Task { await refreshAll(forceRefreshBackends: true) }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 12, weight: .semibold))
@@ -1245,6 +1272,8 @@ struct WorkQueueTabView: View {
             titleText: $draftTitleText,
             promptText: $draftPromptText,
             selectedBackend: $draftBackend,
+            selectedModel: $draftModel,
+            selectedEffort: $draftEffort,
             startMode: $draftStartMode,
             isSubmitting: isSubmittingDraft,
             submitError: draftSubmitError,
@@ -1254,6 +1283,9 @@ struct WorkQueueTabView: View {
                 }
             },
             onSelectWorkspaceTab: onSelectTab,
+            onModelSelectionChanged: { backend, model, effort in
+                persistDraftModelSelection(backend: backend, model: model, effort: effort)
+            },
             onOpenRepoPicker: {
                 showRepoPickerSheet = true
             },
@@ -1261,7 +1293,7 @@ struct WorkQueueTabView: View {
                 showBranchOptionsSheet = true
             },
             onRefreshRepos: {
-                Task { await refreshAll() }
+                Task { await refreshAll(forceRefreshBackends: true) }
             },
             onSubmit: {
                 submitNewThread()
@@ -1377,13 +1409,15 @@ struct WorkQueueTabView: View {
         T3QueuedSessionEditSheet(
             session: sess,
             availableBackends: availableBackends
-        ) { title, prompt, branch, backend in
+        ) { title, prompt, branch, backend, model, effort in
             await saveEditedQueuedSession(
                 sess,
                 title: title,
                 prompt: prompt,
                 branch: branch,
-                backend: backend
+                backend: backend,
+                model: model,
+                effort: effort
             )
         }
     }
@@ -1433,7 +1467,7 @@ struct WorkQueueTabView: View {
     }
 
     @discardableResult
-    private func refreshAll(silent: Bool = false) async -> Bool {
+    private func refreshAll(silent: Bool = false, forceRefreshBackends: Bool = false) async -> Bool {
         if !silent {
             isLoading = true
             isLoadingRepos = true
@@ -1448,7 +1482,7 @@ struct WorkQueueTabView: View {
         let client = RevueAPIClient(baseURLString: requestedURL)
         async let fetchedSessions = client.listWorkSessions()
         async let fetchedRepos = try? client.listRepos()
-        async let fetchedBackends = try? client.listAgentBackends()
+        async let fetchedBackends = try? client.listAgentBackends(refresh: forceRefreshBackends)
 
         do {
             let sessRes = try await fetchedSessions
@@ -1474,6 +1508,18 @@ struct WorkQueueTabView: View {
                 if !hasInitializedDraftBackend {
                     draftBackend = preferredInitialBackend
                     hasInitializedDraftBackend = true
+                }
+                let norm = WorkSessionQueueHelper.normalizedSelection(
+                    backend: draftBackend,
+                    model: draftModel,
+                    effort: draftEffort,
+                    in: backendRes.backends
+                )
+                if draftModel != norm.model {
+                    draftModel = norm.model
+                }
+                if draftEffort != norm.effort {
+                    draftEffort = norm.effort
                 }
             }
 
@@ -1614,6 +1660,23 @@ struct WorkQueueTabView: View {
         }
     }
 
+    private func persistDraftModelSelection(backend: String, model: String, effort: String) {
+        if backend.lowercased() == "agy" {
+            let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanEffort = effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if cleanModel.isEmpty {
+                UserDefaults.standard.removeObject(forKey: Self.lastAgentModelKey)
+            } else {
+                UserDefaults.standard.set(cleanModel, forKey: Self.lastAgentModelKey)
+            }
+            if cleanEffort.isEmpty {
+                UserDefaults.standard.removeObject(forKey: Self.lastAgentEffortKey)
+            } else {
+                UserDefaults.standard.set(cleanEffort, forKey: Self.lastAgentEffortKey)
+            }
+        }
+    }
+
     private func submitNewThread() {
         guard let repo = draftSelectedRepo, !trimmedDraftPrompt.isEmpty, !isSubmittingDraft else {
             return
@@ -1631,9 +1694,18 @@ struct WorkQueueTabView: View {
         let branchArg = (draftWorkspaceMode == "worktree" && !cleanBranch.isEmpty) ? cleanBranch : nil
         let modeArg = draftWorkspaceMode
         let backendArg = draftBackend
+        let modelAndEffort = WorkSessionQueueHelper.requestModelAndEffort(
+            backend: backendArg,
+            model: draftModel,
+            effort: draftEffort,
+            in: availableBackends
+        )
+        let modelArg = modelAndEffort.model
+        let effortArg = modelAndEffort.effort
         let startModeArg = draftStartMode
 
         UserDefaults.standard.set(repoPath, forKey: Self.lastRepoPathKey)
+        persistDraftModelSelection(backend: backendArg, model: draftModel, effort: draftEffort)
 
         Task {
             defer { isSubmittingDraft = false }
@@ -1647,6 +1719,8 @@ struct WorkQueueTabView: View {
                         branch: branchArg,
                         workspaceMode: modeArg,
                         backend: backendArg,
+                        model: modelArg,
+                        effort: effortArg,
                         startMode: startModeArg
                     )
                 }
@@ -1687,7 +1761,9 @@ struct WorkQueueTabView: View {
         title: String,
         prompt: String,
         branch: String?,
-        backend: String
+        backend: String,
+        model: String?,
+        effort: String?
     ) async -> String? {
         busySessionID = sess.id
         errorMessage = nil
@@ -1698,7 +1774,9 @@ struct WorkQueueTabView: View {
                 title: title,
                 prompt: prompt,
                 branch: branch,
-                backend: backend
+                backend: backend,
+                model: model,
+                effort: effort
             )
             upsertSession(updated)
             return nil

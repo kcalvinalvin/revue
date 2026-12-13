@@ -127,8 +127,10 @@ type Config struct {
 	Reviews        *review.Manager
 	Runner         Runner
 	DetachedRunner *DetachedRunner
+	ModelCatalog   ModelCatalog
 	DefaultBackend string
 	DefaultModel   string
+	DefaultEffort  string
 	Timeout        time.Duration
 	OnEvent        func(kind, message string)
 }
@@ -139,8 +141,10 @@ type Manager struct {
 	reviews        *review.Manager
 	runner         Runner
 	detached       *DetachedRunner
+	modelCatalog   ModelCatalog
 	defaultBackend string
 	defaultModel   string
+	defaultEffort  string
 	timeout        time.Duration
 	onEvent        func(kind, message string)
 
@@ -190,8 +194,22 @@ func NewManager(cfg Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	defModel, err := ValidateModelName(cfg.DefaultModel)
+	if err != nil {
+		return nil, err
+	}
+	defEffort, err := NormalizeEffort(cfg.DefaultEffort)
+	if err != nil {
+		return nil, err
+	}
 	runner := cfg.Runner
 	detached := cfg.DetachedRunner
+	modelCatalog := cfg.ModelCatalog
+	var liveCatalog *LiveModelCatalog
+	if modelCatalog == nil && detached == nil && runner == nil {
+		liveCatalog = NewLiveModelCatalog()
+		modelCatalog = liveCatalog
+	}
 	if detached == nil && runner == nil {
 		detached = newDetachedRunner(stateDir)
 	}
@@ -208,8 +226,10 @@ func NewManager(cfg Config) (*Manager, error) {
 		reviews:               cfg.Reviews,
 		runner:                runner,
 		detached:              detached,
+		modelCatalog:          modelCatalog,
 		defaultBackend:        defBackend,
-		defaultModel:          strings.TrimSpace(cfg.DefaultModel),
+		defaultModel:          defModel,
+		defaultEffort:         defEffort,
 		timeout:               timeout,
 		onEvent:               cfg.OnEvent,
 		shutdownCh:            make(chan struct{}),
@@ -270,6 +290,9 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 	m.scheduleAllPending(reposToSched, qToSched)
 	m.scheduleSessions()
+	if liveCatalog != nil {
+		liveCatalog.WarmAsync()
+	}
 	return m, nil
 }
 
@@ -281,6 +304,9 @@ func (m *Manager) Shutdown(ctx context.Context) {
 		close(m.shutdownCh)
 	})
 	m.mu.Unlock()
+	if closer, ok := m.modelCatalog.(interface{ Close() }); ok {
+		closer.Close()
+	}
 	done := make(chan struct{})
 	go func() {
 		m.criticalWG.Wait()
@@ -404,7 +430,12 @@ func (m *Manager) SetEventHandler(fn func(kind, message string)) {
 
 // Backends lists all supported coding agent CLIs and marks the configured default.
 func (m *Manager) Backends() []BackendInfo {
-	return ListBackends(m.defaultBackend, m.defaultModel)
+	return m.BackendsWithRefresh(context.Background(), false)
+}
+
+// BackendsWithRefresh lists all supported coding agent CLIs and discovers available models/efforts.
+func (m *Manager) BackendsWithRefresh(ctx context.Context, forceRefresh bool) []BackendInfo {
+	return listBackendsWithCatalog(ctx, m.defaultBackend, m.defaultModel, m.defaultEffort, m.modelCatalog, forceRefresh)
 }
 
 // DefaultBackend returns the configured default backend ID (e.g. "agy").

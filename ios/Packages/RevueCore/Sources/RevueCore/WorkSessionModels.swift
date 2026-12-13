@@ -86,6 +86,7 @@ public struct WorkSessionTurn: Codable, Equatable, Hashable, Identifiable, Senda
     public let summary: String?
     public let backend: String
     public let model: String?
+    public let effort: String?
     public let status: String // queued, running, succeeded, failed, cancelled
     public let stage: String?
     public let progress: [String]
@@ -119,6 +120,7 @@ public struct WorkSessionTurn: Codable, Equatable, Hashable, Identifiable, Senda
         summary: String? = nil,
         backend: String = "agy",
         model: String? = nil,
+        effort: String? = nil,
         status: String,
         stage: String? = nil,
         progress: [String] = [],
@@ -137,6 +139,7 @@ public struct WorkSessionTurn: Codable, Equatable, Hashable, Identifiable, Senda
         self.summary = summary
         self.backend = backend
         self.model = model
+        self.effort = effort
         self.status = status
         self.stage = stage
         self.progress = progress
@@ -158,6 +161,7 @@ public struct WorkSessionTurn: Codable, Equatable, Hashable, Identifiable, Senda
         self.summary = try c.decodeIfPresent(String.self, forKey: .summary)
         self.backend = try c.decodeIfPresent(String.self, forKey: .backend) ?? "agy"
         self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.effort = try c.decodeIfPresent(String.self, forKey: .effort)
         self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "queued"
         self.stage = try c.decodeIfPresent(String.self, forKey: .stage)
         self.progress = try c.decodeIfPresent([String].self, forKey: .progress) ?? []
@@ -186,6 +190,7 @@ public struct WorkSession: Codable, Equatable, Hashable, Identifiable, Sendable 
     public let reviewId: String?
     public let backend: String
     public let model: String?
+    public let effort: String?
     public let status: String // queued, running, completed, failed, cancelled
     public let settled: Bool
     public let stage: String?
@@ -315,6 +320,7 @@ public struct WorkSession: Codable, Equatable, Hashable, Identifiable, Sendable 
         reviewId: String? = nil,
         backend: String = "agy",
         model: String? = nil,
+        effort: String? = nil,
         status: String,
         settled: Bool = false,
         stage: String? = nil,
@@ -344,6 +350,7 @@ public struct WorkSession: Codable, Equatable, Hashable, Identifiable, Sendable 
         self.reviewId = reviewId
         self.backend = backend
         self.model = model
+        self.effort = effort
         self.status = status
         self.settled = settled
         self.stage = stage
@@ -377,6 +384,7 @@ public struct WorkSession: Codable, Equatable, Hashable, Identifiable, Sendable 
         self.reviewId = try c.decodeIfPresent(String.self, forKey: .reviewId)
         self.backend = try c.decodeIfPresent(String.self, forKey: .backend) ?? "agy"
         self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.effort = try c.decodeIfPresent(String.self, forKey: .effort)
         self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "queued"
         self.settled = try c.decodeIfPresent(Bool.self, forKey: .settled) ?? false
         self.stage = try c.decodeIfPresent(String.self, forKey: .stage)
@@ -707,6 +715,324 @@ public enum WorkSessionQueueHelper {
         case "": return "Agent"
         default: return backendId
         }
+    }
+
+    public static let supportedEffortOrder: [String] = ["low", "medium", "high", "xhigh", "max"]
+
+    /// Short display label for a reasoning effort level (`Low`, `Medium`, `High`, `XHigh`, `Max`).
+    public static func shortEffortLabel(for effort: String) -> String {
+        switch effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "low": return "Low"
+        case "medium": return "Medium"
+        case "high": return "High"
+        case "xhigh": return "XHigh"
+        case "max": return "Max"
+        case "": return "Auto"
+        default:
+            let cleaned = effort.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.prefix(1).uppercased() + cleaned.dropFirst()
+        }
+    }
+
+    public static func backendInfo(for backendId: String, in backends: [AgentBackendInfo]) -> AgentBackendInfo? {
+        let needle = backendId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return nil }
+        return backends.first { $0.id.lowercased() == needle }
+    }
+
+    public static func modelOptions(for backendId: String, in backends: [AgentBackendInfo]) -> [AgentModelOption] {
+        backendInfo(for: backendId, in: backends)?.models ?? []
+    }
+
+    public static func splitLegacyModelEffort(_ rawModel: String?) -> (baseModel: String, effort: String?) {
+        let trimmed = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty,
+              let dashIdx = trimmed.lastIndex(of: "-"),
+              dashIdx > trimmed.startIndex,
+              dashIdx < trimmed.index(before: trimmed.endIndex) else {
+            return (trimmed, nil)
+        }
+        let suffix = String(trimmed[trimmed.index(after: dashIdx)...]).lowercased()
+        guard supportedEffortOrder.contains(suffix) else {
+            return (trimmed, nil)
+        }
+        return (String(trimmed[..<dashIdx]), suffix)
+    }
+
+    public static func resolvedModelOption(
+        backend: String,
+        model: String?,
+        in backends: [AgentBackendInfo]
+    ) -> AgentModelOption? {
+        guard let info = backendInfo(for: backend, in: backends), !info.models.isEmpty else {
+            return nil
+        }
+        let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let candidate = trimmed.isEmpty ? (info.defaultModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : trimmed
+        guard !candidate.isEmpty else { return nil }
+
+        if let exact = info.models.first(where: {
+            $0.id.caseInsensitiveCompare(candidate) == .orderedSame
+                || $0.name.caseInsensitiveCompare(candidate) == .orderedSame
+        }) {
+            return exact
+        }
+        let split = splitLegacyModelEffort(candidate)
+        if split.effort != nil,
+           let baseMatch = info.models.first(where: { $0.id.caseInsensitiveCompare(split.baseModel) == .orderedSame }) {
+            return baseMatch
+        }
+        return nil
+    }
+
+    public static func isModelSelected(
+        _ option: AgentModelOption,
+        backend: String = "agy",
+        selectedBackend: String,
+        selectedModel: String?,
+        in backends: [AgentBackendInfo]
+    ) -> Bool {
+        guard selectedBackend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == backend.lowercased() else {
+            return false
+        }
+        guard let resolved = resolvedModelOption(backend: selectedBackend, model: selectedModel, in: backends) else {
+            let trimmed = selectedModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return !trimmed.isEmpty && trimmed.caseInsensitiveCompare(option.id) == .orderedSame
+        }
+        return resolved.id.caseInsensitiveCompare(option.id) == .orderedSame
+    }
+
+    public static func availableEfforts(
+        backend: String,
+        model: String?,
+        in backends: [AgentBackendInfo]
+    ) -> [String] {
+        resolvedModelOption(backend: backend, model: model, in: backends)?.efforts ?? []
+    }
+
+    /// Returns the currently active effort level to display for the selected model, or `nil` when
+    /// the selected model does not support reasoning effort levels.
+    public static func effectiveEffort(
+        backend: String,
+        model: String?,
+        effort: String?,
+        in backends: [AgentBackendInfo]
+    ) -> String? {
+        guard let resolved = resolvedModelOption(backend: backend, model: model, in: backends),
+              !resolved.efforts.isEmpty else {
+            return nil
+        }
+        let cleanEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if !cleanEffort.isEmpty && resolved.efforts.contains(cleanEffort) {
+            return cleanEffort
+        }
+        let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if cleanEffort.isEmpty, !cleanModel.isEmpty {
+            let split = splitLegacyModelEffort(cleanModel)
+            if let suff = split.effort, resolved.efforts.contains(suff) {
+                return suff
+            }
+        }
+        if cleanModel.isEmpty,
+           let backendDef = backendInfo(for: backend, in: backends)?.defaultEffort?.lowercased(),
+           resolved.efforts.contains(backendDef) {
+            return backendDef
+        }
+        if let modelDef = resolved.defaultEffort?.lowercased(), resolved.efforts.contains(modelDef) {
+            return modelDef
+        }
+        if resolved.efforts.contains("high") {
+            return "high"
+        }
+        return resolved.efforts.first
+    }
+
+    /// Reconciles `(model, effort)` when the user selects a specific model option in the composer.
+    public static func selectModel(
+        backend: String,
+        modelId: String,
+        currentEffort: String?,
+        in backends: [AgentBackendInfo]
+    ) -> (model: String, effort: String) {
+        let cleanModel = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanModel.isEmpty else {
+            return ("", "")
+        }
+        guard let resolved = resolvedModelOption(backend: backend, model: cleanModel, in: backends) else {
+            return (cleanModel, "")
+        }
+        guard !resolved.efforts.isEmpty else {
+            return (resolved.id, "")
+        }
+        let prev = currentEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if !prev.isEmpty && resolved.efforts.contains(prev) {
+            return (resolved.id, prev)
+        }
+        if (prev == "xhigh" || prev == "max") && resolved.efforts.contains("high") {
+            return (resolved.id, "high")
+        }
+        if let def = resolved.defaultEffort?.lowercased(), resolved.efforts.contains(def) {
+            return (resolved.id, def)
+        }
+        if resolved.efforts.contains("high") {
+            return (resolved.id, "high")
+        }
+        return (resolved.id, resolved.efforts.first ?? "")
+    }
+
+    /// Reconciles `(model, effort)` when the user selects a reasoning effort level.
+    /// Materializes the resolved model ID if `currentModel` was empty (server default) so `--effort`
+    /// is always paired with an explicit effort-capable model.
+    public static func selectEffort(
+        backend: String,
+        currentModel: String?,
+        newEffort: String,
+        in backends: [AgentBackendInfo]
+    ) -> (model: String, effort: String) {
+        let cleanEffort = newEffort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanModel = currentModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let resolved = resolvedModelOption(backend: backend, model: cleanModel, in: backends) else {
+            return (cleanModel, cleanEffort)
+        }
+        guard !resolved.efforts.isEmpty else {
+            return (resolved.id, "")
+        }
+        if resolved.efforts.contains(cleanEffort) {
+            return (resolved.id, cleanEffort)
+        }
+        let fallback = resolved.defaultEffort?.lowercased() ?? resolved.efforts.first ?? ""
+        return (resolved.id, fallback)
+    }
+
+    /// Normalizes a persisted or in-progress `(model, effort)` pair against the live backend catalog.
+    /// Preserves values untouched while the catalog has not yet been fetched so cold starts never wipe user choices.
+    public static func normalizedSelection(
+        backend: String,
+        model: String?,
+        effort: String?,
+        in backends: [AgentBackendInfo]
+    ) -> (model: String, effort: String) {
+        let cleanBackend = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+
+        let models = modelOptions(for: cleanBackend, in: backends)
+        if cleanBackend != "agy" {
+            return (cleanModel, "")
+        }
+        if models.isEmpty {
+            return (cleanModel, cleanEffort)
+        }
+
+        if !cleanModel.isEmpty {
+            guard let resolved = resolvedModelOption(backend: cleanBackend, model: cleanModel, in: backends) else {
+                return (cleanModel, cleanEffort)
+            }
+            guard !resolved.efforts.isEmpty else {
+                return (resolved.id, "")
+            }
+            if !cleanEffort.isEmpty && resolved.efforts.contains(cleanEffort) {
+                return (resolved.id, cleanEffort)
+            }
+            if cleanEffort.isEmpty {
+                let split = splitLegacyModelEffort(cleanModel)
+                if let suff = split.effort, resolved.efforts.contains(suff) {
+                    return (resolved.id, suff)
+                }
+                return (resolved.id, "")
+            }
+            if (cleanEffort == "xhigh" || cleanEffort == "max") && resolved.efforts.contains("high") {
+                return (resolved.id, "high")
+            }
+            let fallback = resolved.defaultEffort?.lowercased() ?? resolved.efforts.first ?? ""
+            return (resolved.id, fallback)
+        }
+
+        // Inheriting server default model.
+        if cleanEffort.isEmpty {
+            return ("", "")
+        }
+        if let resolved = resolvedModelOption(backend: cleanBackend, model: nil, in: backends),
+           !resolved.efforts.isEmpty,
+           resolved.efforts.contains(cleanEffort) {
+            return (resolved.id, cleanEffort)
+        }
+        return ("", "")
+    }
+
+    /// Produces optional request payload values `(model, effort)` for creating a session or follow-up turn.
+    public static func requestModelAndEffort(
+        backend: String,
+        model: String?,
+        effort: String?,
+        in backends: [AgentBackendInfo]
+    ) -> (model: String?, effort: String?) {
+        let norm = normalizedSelection(backend: backend, model: model, effort: effort, in: backends)
+        return (
+            norm.model.isEmpty ? nil : norm.model,
+            norm.effort.isEmpty ? nil : norm.effort
+        )
+    }
+
+    /// Compact label for the composer model/backend selector button (reflects live server default when unset).
+    public static func displayModelLabel(
+        backend: String,
+        model: String?,
+        in backends: [AgentBackendInfo]
+    ) -> String {
+        let cleanBackend = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let opt = resolvedModelOption(backend: cleanBackend, model: cleanModel, in: backends) {
+            return opt.name
+        }
+        if !cleanModel.isEmpty {
+            return cleanModel
+        }
+        return shortBackendLabel(for: cleanBackend)
+    }
+
+    /// Compact attribution label for a recorded thread turn (uses only the turn's recorded model/effort).
+    public static func displayTurnAttribution(
+        backend: String,
+        model: String?,
+        effort: String?,
+        in backends: [AgentBackendInfo]
+    ) -> String {
+        let cleanBackend = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+
+        if cleanBackend == "agy" {
+            if cleanModel.isEmpty && cleanEffort.isEmpty {
+                return shortBackendLabel(for: cleanBackend)
+            }
+            var modelLabel = shortBackendLabel(for: cleanBackend)
+            var resolvedEffort = cleanEffort
+            if !cleanModel.isEmpty {
+                if let opt = resolvedModelOption(backend: cleanBackend, model: cleanModel, in: backends) {
+                    modelLabel = opt.name
+                } else {
+                    let split = splitLegacyModelEffort(cleanModel)
+                    modelLabel = split.baseModel
+                }
+                if resolvedEffort.isEmpty {
+                    let split = splitLegacyModelEffort(cleanModel)
+                    if let suff = split.effort {
+                        resolvedEffort = suff
+                    }
+                }
+            }
+            if !resolvedEffort.isEmpty {
+                return "\(modelLabel) · \(shortEffortLabel(for: resolvedEffort))"
+            }
+            return modelLabel
+        }
+
+        let base = shortBackendLabel(for: cleanBackend)
+        if !cleanModel.isEmpty {
+            return "\(base) · \(cleanModel)"
+        }
+        return base
     }
 
     /// Generates a friendly preview of the auto-created git branch slug matching revued's `sanitizeBranchSlug`.

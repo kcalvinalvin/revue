@@ -36,6 +36,7 @@ type WorkerSpec struct {
 	Kind         string   `json:"kind"` // "question" or "edit"
 	Backend      string   `json:"backend"`
 	Model        string   `json:"model,omitempty"`
+	Effort       string   `json:"effort,omitempty"`
 	Workdir      string   `json:"workdir"`
 	ReadOnly     bool     `json:"readOnly"`
 	PromptPath   string   `json:"promptPath"`
@@ -110,6 +111,14 @@ func (r *DetachedRunner) PrepareRun(kind string, req RunRequest, timeout time.Du
 	if err != nil {
 		return WorkerSpec{}, "", err
 	}
+	model, err := ValidateModelName(req.Model)
+	if err != nil {
+		return WorkerSpec{}, "", err
+	}
+	effort, err := NormalizeEffort(req.Effort)
+	if err != nil {
+		return WorkerSpec{}, "", err
+	}
 	runID := newRunID()
 	runDir := r.RunDir(runID)
 	if err := os.MkdirAll(runDir, 0700); err != nil {
@@ -123,7 +132,8 @@ func (r *DetachedRunner) PrepareRun(kind string, req RunRequest, timeout time.Du
 		RunID:        runID,
 		Kind:         kind,
 		Backend:      backend,
-		Model:        strings.TrimSpace(req.Model),
+		Model:        model,
+		Effort:       effort,
 		Workdir:      req.Workdir,
 		ReadOnly:     req.ReadOnly,
 		PromptPath:   filepath.Join(runDir, "prompt.txt"),
@@ -516,6 +526,7 @@ func RunWorker(runDir string) error {
 	cmdSpec, err := buildCLICommand(RunRequest{
 		Backend:  spec.Backend,
 		Model:    spec.Model,
+		Effort:   spec.Effort,
 		Workdir:  spec.Workdir,
 		Prompt:   string(promptBytes),
 		ReadOnly: spec.ReadOnly,

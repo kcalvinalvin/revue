@@ -581,9 +581,11 @@ func (s *Server) handleListAgentBackends(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
+	rawRefresh := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh")))
+	forceRefresh := rawRefresh == "1" || rawRefresh == "true" || rawRefresh == "yes"
 	writeJSON(w, http.StatusOK, map[string]any{
 		"defaultBackend": s.cfg.AgentEdits.DefaultBackend(),
-		"backends":       s.cfg.AgentEdits.Backends(),
+		"backends":       s.cfg.AgentEdits.BackendsWithRefresh(r.Context(), forceRefresh),
 	})
 }
 

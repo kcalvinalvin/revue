@@ -305,8 +305,12 @@ final class RevueAPIClient: Sendable {
 
     // MARK: - Line Comments & Live Agent Commit Editing
 
-    func listAgentBackends() async throws -> AgentBackendsResponse {
-        let req = URLRequest(url: try makeURL("/v1/agent/backends"), timeoutInterval: 10)
+    func listAgentBackends(refresh: Bool = false) async throws -> AgentBackendsResponse {
+        var query: [URLQueryItem] = []
+        if refresh {
+            query.append(URLQueryItem(name: "refresh", value: "1"))
+        }
+        let req = URLRequest(url: try makeURL("/v1/agent/backends", query: query), timeoutInterval: refresh ? 15 : 10)
         return try await decode(AgentBackendsResponse.self, from: req)
     }
 
@@ -775,6 +779,8 @@ final class RevueAPIClient: Sendable {
         branch: String? = nil,
         workspaceMode: String = "worktree",
         backend: String? = nil,
+        model: String? = nil,
+        effort: String? = nil,
         startMode: String = "queue"
     ) async throws -> WorkSession {
         var req = URLRequest(url: try makeURL("/v1/sessions"), timeoutInterval: 25)
@@ -788,6 +794,8 @@ final class RevueAPIClient: Sendable {
             let branch: String?
             let workspaceMode: String
             let backend: String?
+            let model: String?
+            let effort: String?
             let startMode: String
         }
         req.httpBody = try JSONEncoder().encode(CreateSessionBody(
@@ -798,6 +806,8 @@ final class RevueAPIClient: Sendable {
             branch: branch,
             workspaceMode: workspaceMode,
             backend: backend,
+            model: model,
+            effort: effort,
             startMode: startMode
         ))
         return try await decode(WorkSession.self, from: req)
@@ -834,7 +844,9 @@ final class RevueAPIClient: Sendable {
         baseRef: String? = nil,
         branch: String? = nil,
         workspaceMode: String? = nil,
-        backend: String? = nil
+        backend: String? = nil,
+        model: String? = nil,
+        effort: String? = nil
     ) async throws -> WorkSession {
         var req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)"), timeoutInterval: 15)
         req.httpMethod = "PATCH"
@@ -847,6 +859,8 @@ final class RevueAPIClient: Sendable {
             let branch: String?
             let workspaceMode: String?
             let backend: String?
+            let model: String?
+            let effort: String?
         }
         req.httpBody = try JSONEncoder().encode(UpdateBody(
             title: title,
@@ -855,7 +869,9 @@ final class RevueAPIClient: Sendable {
             baseRef: baseRef,
             branch: branch,
             workspaceMode: workspaceMode,
-            backend: backend
+            backend: backend,
+            model: model,
+            effort: effort
         ))
         return try await decode(WorkSession.self, from: req)
     }
@@ -903,7 +919,9 @@ final class RevueAPIClient: Sendable {
     func addWorkSessionTurn(
         sessionId: String,
         prompt: String,
-        backend: String? = nil
+        backend: String? = nil,
+        model: String? = nil,
+        effort: String? = nil
     ) async throws -> WorkSession {
         var req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)/turns"), timeoutInterval: 20)
         req.httpMethod = "POST"
@@ -911,8 +929,15 @@ final class RevueAPIClient: Sendable {
         struct AddTurnBody: Encodable {
             let prompt: String
             let backend: String?
+            let model: String?
+            let effort: String?
         }
-        req.httpBody = try JSONEncoder().encode(AddTurnBody(prompt: prompt, backend: backend))
+        req.httpBody = try JSONEncoder().encode(AddTurnBody(
+            prompt: prompt,
+            backend: backend,
+            model: model,
+            effort: effort
+        ))
         return try await decode(WorkSession.self, from: req)
     }
 
@@ -920,7 +945,9 @@ final class RevueAPIClient: Sendable {
         sessionId: String,
         turnId: String,
         prompt: String? = nil,
-        backend: String? = nil
+        backend: String? = nil,
+        model: String? = nil,
+        effort: String? = nil
     ) async throws -> WorkSession {
         var req = URLRequest(url: try makeURL("/v1/sessions/\(sessionId)/turns/\(turnId)"), timeoutInterval: 15)
         req.httpMethod = "PATCH"
@@ -928,8 +955,15 @@ final class RevueAPIClient: Sendable {
         struct UpdateTurnBody: Encodable {
             let prompt: String?
             let backend: String?
+            let model: String?
+            let effort: String?
         }
-        req.httpBody = try JSONEncoder().encode(UpdateTurnBody(prompt: prompt, backend: backend))
+        req.httpBody = try JSONEncoder().encode(UpdateTurnBody(
+            prompt: prompt,
+            backend: backend,
+            model: model,
+            effort: effort
+        ))
         return try await decode(WorkSession.self, from: req)
     }
 

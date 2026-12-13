@@ -2,6 +2,37 @@ import Foundation
 
 // MARK: - Line Comments & Agent Commit Edit Wire Models
 
+public struct AgentModelOption: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    public let efforts: [String]
+    public let defaultEffort: String?
+
+    public var supportsEffort: Bool {
+        !efforts.isEmpty
+    }
+
+    public init(
+        id: String,
+        name: String,
+        efforts: [String] = [],
+        defaultEffort: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.efforts = efforts
+        self.defaultEffort = defaultEffort
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? self.id
+        self.efforts = try c.decodeIfPresent([String].self, forKey: .efforts) ?? []
+        self.defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
+    }
+}
+
 public struct AgentBackendInfo: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let name: String
@@ -9,6 +40,8 @@ public struct AgentBackendInfo: Codable, Equatable, Identifiable, Sendable {
     public let available: Bool
     public let isDefault: Bool
     public let defaultModel: String?
+    public let defaultEffort: String?
+    public let models: [AgentModelOption]
 
     public init(
         id: String,
@@ -16,7 +49,9 @@ public struct AgentBackendInfo: Codable, Equatable, Identifiable, Sendable {
         binary: String,
         available: Bool,
         isDefault: Bool,
-        defaultModel: String? = nil
+        defaultModel: String? = nil,
+        defaultEffort: String? = nil,
+        models: [AgentModelOption] = []
     ) {
         self.id = id
         self.name = name
@@ -24,6 +59,20 @@ public struct AgentBackendInfo: Codable, Equatable, Identifiable, Sendable {
         self.available = available
         self.isDefault = isDefault
         self.defaultModel = defaultModel
+        self.defaultEffort = defaultEffort
+        self.models = models
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? self.id
+        self.binary = try c.decodeIfPresent(String.self, forKey: .binary) ?? self.id
+        self.available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
+        self.isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        self.defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel)
+        self.defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
+        self.models = try c.decodeIfPresent([AgentModelOption].self, forKey: .models) ?? []
     }
 }
 

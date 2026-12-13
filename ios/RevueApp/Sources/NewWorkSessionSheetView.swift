@@ -30,12 +30,15 @@ struct T3NewThreadPane: View {
     @Binding var titleText: String
     @Binding var promptText: String
     @Binding var selectedBackend: String
+    @Binding var selectedModel: String
+    @Binding var selectedEffort: String
     @Binding var startMode: String
 
     let isSubmitting: Bool
     let submitError: String?
     let onToggleSidebar: @MainActor () -> Void
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
+    var onModelSelectionChanged: (@MainActor (String, String, String) -> Void)? = nil
     let onOpenRepoPicker: @MainActor () -> Void
     let onOpenBranchOptions: @MainActor () -> Void
     let onRefreshRepos: @MainActor () -> Void
@@ -450,8 +453,23 @@ struct T3NewThreadPane: View {
     private var composerBottomToolbar: some View {
         HStack(spacing: 8) {
             composerPlusMenu
+            T3AgentModelMenu(
+                backendChoices: backendChoices,
+                selectedBackend: $selectedBackend,
+                selectedModel: $selectedModel,
+                selectedEffort: $selectedEffort,
+                accessibilityID: "revue.newSession.backendPicker",
+                onSelectionChanged: onModelSelectionChanged
+            )
+            T3AgentEffortMenu(
+                backendChoices: backendChoices,
+                selectedBackend: selectedBackend,
+                selectedModel: $selectedModel,
+                selectedEffort: $selectedEffort,
+                accessibilityID: "revue.newSession.effortPicker",
+                onSelectionChanged: onModelSelectionChanged
+            )
             Spacer(minLength: 4)
-            composerBackendMenu
             composerStartModeMenu
             composerMicButton
             composerSendButton
@@ -503,34 +521,6 @@ struct T3NewThreadPane: View {
         }
     }
 
-    private var composerBackendMenu: some View {
-        Menu {
-            ForEach(backendChoices) { backend in
-                Button {
-                    selectedBackend = backend.id
-                } label: {
-                    let label = backend.available ? backend.name : "\(backend.name) (missing)"
-                    if backend.id == selectedBackend {
-                        Label(label, systemImage: "checkmark")
-                    } else {
-                        Text(label)
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 5) {
-                T3AgentBackendGlyph(backend: selectedBackend, size: 15)
-                Text(WorkSessionQueueHelper.shortBackendLabel(for: selectedBackend))
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(T3QueuePalette.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-            }
-            .padding(.vertical, 4)
-        }
-        .accessibilityIdentifier("revue.newSession.backendPicker")
-    }
-
     private var composerStartModeMenu: some View {
         Menu {
             Button {
@@ -566,6 +556,7 @@ struct T3NewThreadPane: View {
                     .foregroundStyle(T3QueuePalette.textTertiary)
             }
             .padding(.vertical, 4)
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -854,20 +845,22 @@ struct T3BranchOptionsSheet: View {
 struct T3QueuedSessionEditSheet: View {
     let session: WorkSession
     let availableBackends: [AgentBackendInfo]
-    let onSave: @MainActor (String, String, String?, String) async -> String?
+    let onSave: @MainActor (String, String, String?, String, String?, String?) async -> String?
 
     @Environment(\.dismiss) private var dismiss
     @State private var title: String
     @State private var prompt: String
     @State private var branch: String
     @State private var backend: String
+    @State private var model: String
+    @State private var effort: String
     @State private var isSaving = false
     @State private var errorMessage: String?
 
     init(
         session: WorkSession,
         availableBackends: [AgentBackendInfo],
-        onSave: @escaping @MainActor (String, String, String?, String) async -> String?
+        onSave: @escaping @MainActor (String, String, String?, String, String?, String?) async -> String?
     ) {
         self.session = session
         self.availableBackends = availableBackends
@@ -876,7 +869,18 @@ struct T3QueuedSessionEditSheet: View {
         _prompt = State(initialValue: session.queuedDisplayPrompt)
         _branch = State(initialValue: session.branch ?? "")
         let initialBackend = session.nextQueuedTurn?.backend ?? session.backend
-        _backend = State(initialValue: initialBackend.isEmpty ? "agy" : initialBackend)
+        let resolvedBackend = initialBackend.isEmpty ? "agy" : initialBackend
+        let rawModel = session.nextQueuedTurn?.model ?? session.model ?? ""
+        let rawEffort = session.nextQueuedTurn?.effort ?? session.effort ?? ""
+        let normalized = WorkSessionQueueHelper.normalizedSelection(
+            backend: resolvedBackend,
+            model: rawModel,
+            effort: rawEffort,
+            in: availableBackends
+        )
+        _backend = State(initialValue: resolvedBackend)
+        _model = State(initialValue: normalized.model)
+        _effort = State(initialValue: normalized.effort)
     }
 
     private var canEditBranch: Bool {
@@ -891,6 +895,21 @@ struct T3QueuedSessionEditSheet: View {
             AgentBackendInfo(id: "codex", name: "Codex CLI", binary: "codex", available: true, isDefault: false),
             AgentBackendInfo(id: "opencode", name: "OpenCode", binary: "opencode", available: true, isDefault: false),
         ]
+    }
+
+    private var availableModelsForBackend: [AgentModelOption] {
+        WorkSessionQueueHelper.modelOptions(for: backend, in: backendChoices)
+    }
+
+    private var availableEffortsForSelection: [String] {
+        WorkSessionQueueHelper.availableEfforts(backend: backend, model: model, in: backendChoices)
+    }
+
+    private var defaultModelOptionLabel: String {
+        if let def = WorkSessionQueueHelper.resolvedModelOption(backend: backend, model: nil, in: backendChoices) {
+            return "Server Default (\(def.name))"
+        }
+        return "Server Default"
     }
 
     private var trimmedPrompt: String {
@@ -929,6 +948,30 @@ struct T3QueuedSessionEditSheet: View {
                                 .tag(item.id)
                         }
                     }
+
+                    if !availableModelsForBackend.isEmpty {
+                        Picker("Model", selection: $model) {
+                            Text(defaultModelOptionLabel).tag("")
+                            if !model.isEmpty && !availableModelsForBackend.contains(where: { $0.id == model }) {
+                                Text(model).tag(model)
+                            }
+                            ForEach(availableModelsForBackend) { opt in
+                                Text(opt.name).tag(opt.id)
+                            }
+                        }
+
+                        if !availableEffortsForSelection.isEmpty {
+                            Picker("Effort", selection: $effort) {
+                                Text("Default").tag("")
+                                if !effort.isEmpty && !availableEffortsForSelection.contains(effort) {
+                                    Text(WorkSessionQueueHelper.shortEffortLabel(for: effort)).tag(effort)
+                                }
+                                ForEach(availableEffortsForSelection, id: \.self) { eff in
+                                    Text(WorkSessionQueueHelper.shortEffortLabel(for: eff)).tag(eff)
+                                }
+                            }
+                        }
+                    }
                 }
                 .listRowBackground(T3QueuePalette.elevatedSurface)
 
@@ -945,6 +988,35 @@ struct T3QueuedSessionEditSheet: View {
             .background(T3QueuePalette.canvasBackground.ignoresSafeArea())
             .navigationTitle("Edit Queued Thread")
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: backend) { _, _ in
+                model = ""
+                effort = ""
+            }
+            .onChange(of: model) { _, newModel in
+                if newModel.isEmpty {
+                    effort = ""
+                } else {
+                    let next = WorkSessionQueueHelper.selectModel(
+                        backend: backend,
+                        modelId: newModel,
+                        currentEffort: effort,
+                        in: backendChoices
+                    )
+                    effort = next.effort
+                }
+            }
+            .onChange(of: effort) { _, newEffort in
+                guard !newEffort.isEmpty, model.isEmpty else { return }
+                let next = WorkSessionQueueHelper.selectEffort(
+                    backend: backend,
+                    currentModel: model,
+                    newEffort: newEffort,
+                    in: backendChoices
+                )
+                if !next.model.isEmpty {
+                    model = next.model
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -967,9 +1039,18 @@ struct T3QueuedSessionEditSheet: View {
         let cleanPrompt = trimmedPrompt
         let cleanBranch: String? = canEditBranch ? branch.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         let chosenBackend = backend
+        let normalized = WorkSessionQueueHelper.normalizedSelection(
+            backend: chosenBackend,
+            model: model,
+            effort: effort,
+            in: backendChoices
+        )
+        // Pass explicit "" when clearing model/effort so PATCH resets stored overrides on revued.
+        let chosenModel: String? = normalized.model
+        let chosenEffort: String? = normalized.effort
         Task {
             defer { isSaving = false }
-            if let err = await onSave(cleanTitle, cleanPrompt, cleanBranch, chosenBackend) {
+            if let err = await onSave(cleanTitle, cleanPrompt, cleanBranch, chosenBackend, chosenModel, chosenEffort) {
                 errorMessage = err
             } else {
                 dismiss()

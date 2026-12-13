@@ -39,6 +39,7 @@ type WorkSessionTurn struct {
 	Summary     string   `json:"summary,omitempty"`
 	Backend     string   `json:"backend"`
 	Model       string   `json:"model,omitempty"`
+	Effort      string   `json:"effort,omitempty"`
 	Status      string   `json:"status"` // queued, running, succeeded, failed, cancelled
 	Stage       string   `json:"stage,omitempty"`
 	Progress    []string `json:"progress,omitempty"`
@@ -69,6 +70,7 @@ type WorkSession struct {
 	ReviewID        string            `json:"reviewId,omitempty"`
 	Backend         string            `json:"backend"`
 	Model           string            `json:"model,omitempty"`
+	Effort          string            `json:"effort,omitempty"`
 	Status          string            `json:"status"` // queued, running, completed, failed, cancelled
 	Settled         bool              `json:"settled,omitempty"`
 	Stage           string            `json:"stage,omitempty"`
@@ -102,6 +104,7 @@ type CreateWorkSessionRequest struct {
 	WorkspaceMode string `json:"workspaceMode,omitempty"` // "worktree" (default) or "local"
 	Backend       string `json:"backend,omitempty"`
 	Model         string `json:"model,omitempty"`
+	Effort        string `json:"effort,omitempty"`
 	StartMode     string `json:"startMode,omitempty"` // "queue" (default) or "now"
 }
 
@@ -115,6 +118,7 @@ type UpdateWorkSessionRequest struct {
 	WorkspaceMode *string `json:"workspaceMode,omitempty"`
 	Backend       *string `json:"backend,omitempty"`
 	Model         *string `json:"model,omitempty"`
+	Effort        *string `json:"effort,omitempty"`
 }
 
 // ReorderWorkSessionsRequest moves a queued session before beforeSessionId (or to the end when empty).
@@ -128,6 +132,7 @@ type AddWorkSessionTurnRequest struct {
 	Prompt  string `json:"prompt"`
 	Backend string `json:"backend,omitempty"`
 	Model   string `json:"model,omitempty"`
+	Effort  string `json:"effort,omitempty"`
 }
 
 // UpdateWorkSessionTurnRequest edits a queued follow-up turn's prompt/backend before it runs.
@@ -135,6 +140,7 @@ type UpdateWorkSessionTurnRequest struct {
 	Prompt  *string `json:"prompt,omitempty"`
 	Backend *string `json:"backend,omitempty"`
 	Model   *string `json:"model,omitempty"`
+	Effort  *string `json:"effort,omitempty"`
 }
 
 // ReorderWorkSessionTurnsRequest reorders queued follow-up turns within a session.
@@ -515,6 +521,152 @@ func (m *Manager) SetWorkQueuePaused(paused bool) (WorkSessionsState, error) {
 	return m.ListWorkSessions()
 }
 
+func (m *Manager) cachedModelSnapshot(backend string) BackendModelSnapshot {
+	if m.modelCatalog == nil {
+		return BackendModelSnapshot{}
+	}
+	return m.modelCatalog.CachedSnapshot(backend)
+}
+
+func findModelOptionInList(models []ModelOption, modelID string) (ModelOption, bool) {
+	for _, opt := range models {
+		if strings.EqualFold(opt.ID, modelID) {
+			return opt, true
+		}
+	}
+	return ModelOption{}, false
+}
+
+func (m *Manager) resolveSessionModelAndEffort(
+	backend string,
+	rawModel string,
+	rawEffort string,
+	fallbackModel string,
+	fallbackEffort string,
+	inheritFallback bool,
+) (string, string, error) {
+	model, err := ValidateModelName(rawModel)
+	if err != nil {
+		return "", "", err
+	}
+	effort, err := NormalizeEffort(rawEffort)
+	if err != nil {
+		return "", "", err
+	}
+
+	if backend != "agy" {
+		if effort != "" {
+			return "", "", fmt.Errorf("effort %q is supported only for Antigravity (agy)", effort)
+		}
+		if model == "" && inheritFallback {
+			model = strings.TrimSpace(fallbackModel)
+		}
+		if model == "" && inheritFallback && backend == m.defaultBackend {
+			model = m.defaultModel
+		}
+		return model, "", nil
+	}
+
+	snap := m.cachedModelSnapshot("agy")
+	if model != "" && len(snap.Models) > 0 {
+		model, effort = resolveAgySelectionAgainstCatalog(model, effort, snap.Models, snap.entries)
+	} else if model != "" && effort != "" {
+		if base, _, ok := splitModelEffortSuffix(model); ok {
+			model = base
+		}
+	}
+
+	if model == "" && effort == "" && inheritFallback {
+		model = strings.TrimSpace(fallbackModel)
+		effort = strings.ToLower(strings.TrimSpace(fallbackEffort))
+		if model == "" && effort == "" && backend == m.defaultBackend {
+			model = m.defaultModel
+			effort = m.defaultEffort
+		}
+		if model != "" && len(snap.Models) > 0 {
+			model, effort = resolveAgySelectionAgainstCatalog(model, effort, snap.Models, snap.entries)
+		}
+	} else if model == "" && effort != "" {
+		if inheritFallback && strings.TrimSpace(fallbackModel) != "" {
+			model = strings.TrimSpace(fallbackModel)
+		} else if backend == m.defaultBackend && m.defaultModel != "" {
+			model = m.defaultModel
+		} else if snap.DefaultModel != "" {
+			model = snap.DefaultModel
+		}
+		if model != "" && len(snap.Models) > 0 {
+			model, effort = resolveAgySelectionAgainstCatalog(model, effort, snap.Models, snap.entries)
+		}
+	}
+
+	if effort != "" && model != "" && len(snap.Models) > 0 {
+		if opt, found := findModelOptionInList(snap.Models, model); found {
+			if len(opt.Efforts) == 0 {
+				return "", "", fmt.Errorf("model %q does not support effort levels", opt.ID)
+			}
+			if !containsString(opt.Efforts, effort) {
+				return "", "", fmt.Errorf("effort %q is not supported for model %q (available: %s)", effort, opt.ID, strings.Join(opt.Efforts, ", "))
+			}
+		}
+	}
+
+	return model, effort, nil
+}
+
+func (m *Manager) resolvePatchedModelAndEffort(
+	prevBackend string,
+	prevModel string,
+	prevEffort string,
+	newBackend *string,
+	newModel *string,
+	newEffort *string,
+) (string, string, string, error) {
+	backend := prevBackend
+	if newBackend != nil {
+		b, err := NormalizeBackend(*newBackend, prevBackend)
+		if err != nil {
+			return "", "", "", err
+		}
+		backend = b
+	}
+	backendChanged := backend != prevBackend
+
+	targetModel := prevModel
+	if newModel != nil {
+		targetModel = strings.TrimSpace(*newModel)
+	} else if backendChanged {
+		targetModel = ""
+	}
+
+	targetEffort := prevEffort
+	if newEffort != nil {
+		targetEffort = strings.TrimSpace(*newEffort)
+	} else if backendChanged {
+		targetEffort = ""
+	} else if newModel != nil && targetModel != strings.TrimSpace(prevModel) {
+		// Model was changed without an explicit effort update: keep previous effort only if still valid.
+		if targetModel == "" {
+			targetEffort = ""
+		} else if backend == "agy" && targetEffort != "" {
+			snap := m.cachedModelSnapshot("agy")
+			resolvedM, resolvedEff := resolveAgySelectionAgainstCatalog(targetModel, "", snap.Models, snap.entries)
+			if resolvedEff != "" {
+				targetEffort = resolvedEff
+			} else if opt, found := findModelOptionInList(snap.Models, resolvedM); found {
+				if !containsString(opt.Efforts, strings.ToLower(strings.TrimSpace(targetEffort))) {
+					targetEffort = ""
+				}
+			}
+		}
+	}
+
+	model, effort, err := m.resolveSessionModelAndEffort(backend, targetModel, targetEffort, "", "", false)
+	if err != nil {
+		return "", "", "", err
+	}
+	return backend, model, effort, nil
+}
+
 // CreateWorkSession creates a new feature/task session on any discovered/registered repo,
 // queuing it in FIFO order by default or launching it immediately when StartMode == "now".
 func (m *Manager) CreateWorkSession(ctx context.Context, req CreateWorkSessionRequest) (WorkSession, error) {
@@ -540,9 +692,9 @@ func (m *Manager) CreateWorkSession(ctx context.Context, req CreateWorkSessionRe
 	if err != nil {
 		return WorkSession{}, err
 	}
-	model := strings.TrimSpace(req.Model)
-	if model == "" && backend == m.defaultBackend {
-		model = m.defaultModel
+	model, effort, err := m.resolveSessionModelAndEffort(backend, req.Model, req.Effort, "", "", true)
+	if err != nil {
+		return WorkSession{}, err
 	}
 
 	baseRef := strings.TrimSpace(req.BaseRef)
@@ -585,6 +737,7 @@ func (m *Manager) CreateWorkSession(ctx context.Context, req CreateWorkSessionRe
 		Prompt:    prompt,
 		Backend:   backend,
 		Model:     model,
+		Effort:    effort,
 		Status:    "queued",
 		Stage:     "queued",
 		Progress:  []string{"Queued — waiting to start..."},
@@ -603,6 +756,7 @@ func (m *Manager) CreateWorkSession(ctx context.Context, req CreateWorkSessionRe
 		Branch:          branch,
 		Backend:         backend,
 		Model:           model,
+		Effort:          effort,
 		Status:          "queued",
 		Stage:           "queued",
 		Progress:        []string{"Queued in Work Queue"},
@@ -725,6 +879,7 @@ func (m *Manager) StartQueuedWorkSession(sessionID string) (WorkSession, error) 
 	sess.Stage = "preparing"
 	sess.Backend = sess.Turns[turnIdx].Backend
 	sess.Model = sess.Turns[turnIdx].Model
+	sess.Effort = sess.Turns[turnIdx].Effort
 	sess.QueueOrder = 0
 	sess.QueuePosition = 0
 	sess.UpdatedAt = now
@@ -920,20 +1075,31 @@ func (m *Manager) UpdateQueuedWorkSession(ctx context.Context, sessionID string,
 		}
 		sess.Title = deriveSessionTitle(*req.Title, seedPrompt)
 	}
-	if req.Backend != nil {
-		b, err := NormalizeBackend(*req.Backend, sess.Backend)
+	if req.Backend != nil || req.Model != nil || req.Effort != nil {
+		prevBackend, prevModel, prevEffort := sess.Backend, sess.Model, sess.Effort
+		if nextTurnIdx >= 0 {
+			prevBackend = sess.Turns[nextTurnIdx].Backend
+			prevModel = sess.Turns[nextTurnIdx].Model
+			prevEffort = sess.Turns[nextTurnIdx].Effort
+		}
+		b, mod, eff, err := m.resolvePatchedModelAndEffort(
+			prevBackend,
+			prevModel,
+			prevEffort,
+			req.Backend,
+			req.Model,
+			req.Effort,
+		)
 		if err != nil {
 			return WorkSession{}, err
 		}
 		sess.Backend = b
+		sess.Model = mod
+		sess.Effort = eff
 		if nextTurnIdx >= 0 {
 			sess.Turns[nextTurnIdx].Backend = b
-		}
-	}
-	if req.Model != nil {
-		sess.Model = strings.TrimSpace(*req.Model)
-		if nextTurnIdx >= 0 {
-			sess.Turns[nextTurnIdx].Model = sess.Model
+			sess.Turns[nextTurnIdx].Model = mod
+			sess.Turns[nextTurnIdx].Effort = eff
 		}
 	}
 	sess.UpdatedAt = now
@@ -1213,12 +1379,22 @@ func (m *Manager) AddWorkSessionTurn(ctx context.Context, sessionID string, req 
 		m.mu.Unlock()
 		return WorkSession{}, err
 	}
-	model := strings.TrimSpace(req.Model)
-	if model == "" && backend == sess.Backend {
-		model = sess.Model
+	fallbackModel, fallbackEffort := "", ""
+	if backend == sess.Backend {
+		fallbackModel = sess.Model
+		fallbackEffort = sess.Effort
 	}
-	if model == "" && backend == m.defaultBackend {
-		model = m.defaultModel
+	model, effort, err := m.resolveSessionModelAndEffort(
+		backend,
+		req.Model,
+		req.Effort,
+		fallbackModel,
+		fallbackEffort,
+		true,
+	)
+	if err != nil {
+		m.mu.Unlock()
+		return WorkSession{}, err
 	}
 
 	order := nextSessionTurnOrder(sess.Turns)
@@ -1227,6 +1403,7 @@ func (m *Manager) AddWorkSessionTurn(ctx context.Context, sessionID string, req 
 		Prompt:    prompt,
 		Backend:   backend,
 		Model:     model,
+		Effort:    effort,
 		Status:    "queued",
 		Stage:     "queued",
 		Progress:  []string{"Queued — waiting for current turn to finish..."},
@@ -1255,6 +1432,7 @@ func (m *Manager) AddWorkSessionTurn(ctx context.Context, sessionID string, req 
 	sess.Error = ""
 	sess.Backend = backend
 	sess.Model = model
+	sess.Effort = effort
 	sess.UpdatedAt = now
 
 	if canStartWorkdir {
@@ -1334,18 +1512,26 @@ func (m *Manager) UpdateQueuedWorkSessionTurn(sessionID, turnID string, req Upda
 			sess.Title = deriveSessionTitle("", trimmed)
 		}
 	}
-	if req.Backend != nil {
-		b, err := NormalizeBackend(*req.Backend, turn.Backend)
+	if req.Backend != nil || req.Model != nil || req.Effort != nil {
+		b, mod, eff, err := m.resolvePatchedModelAndEffort(
+			turn.Backend,
+			turn.Model,
+			turn.Effort,
+			req.Backend,
+			req.Model,
+			req.Effort,
+		)
 		if err != nil {
 			return WorkSession{}, err
 		}
 		turn.Backend = b
+		turn.Model = mod
+		turn.Effort = eff
 		if tIdx == 0 {
 			sess.Backend = b
+			sess.Model = mod
+			sess.Effort = eff
 		}
-	}
-	if req.Model != nil {
-		turn.Model = strings.TrimSpace(*req.Model)
 	}
 	sess.UpdatedAt = now
 	if err := m.saveSessionsLocked(st); err != nil {
@@ -1412,6 +1598,7 @@ func (m *Manager) CancelWorkSessionTurn(sessionID, turnID string) (WorkSession, 
 			} else {
 				sess.Backend = sess.Turns[nextIdx].Backend
 				sess.Model = sess.Turns[nextIdx].Model
+				sess.Effort = sess.Turns[nextIdx].Effort
 			}
 		}
 		sess.UpdatedAt = now
@@ -1618,6 +1805,7 @@ func (m *Manager) scheduleSessions() {
 		sess.Stage = "preparing"
 		sess.Backend = sess.Turns[tIdx].Backend
 		sess.Model = sess.Turns[tIdx].Model
+		sess.Effort = sess.Turns[tIdx].Effort
 		sess.QueueOrder = 0
 		sess.QueuePosition = 0
 		sess.UpdatedAt = now
@@ -1756,6 +1944,7 @@ func (m *Manager) executeWorkSessionTurn(
 						s.Stage = "preparing"
 						s.Backend = s.Turns[nti].Backend
 						s.Model = s.Turns[nti].Model
+						s.Effort = s.Turns[nti].Effort
 						s.UpdatedAt = now
 						s.appendProgress(startMsg)
 						s.Turns[nti].Status = "running"
@@ -1881,6 +2070,7 @@ func (m *Manager) executeWorkSessionTurn(
 			spec, dir, prepErr := m.detached.PrepareRun("session", RunRequest{
 				Backend:  turnSnap.Backend,
 				Model:    turnSnap.Model,
+				Effort:   turnSnap.Effort,
 				Workdir:  workdir,
 				Prompt:   promptText,
 				ReadOnly: false,
@@ -1933,6 +2123,7 @@ func (m *Manager) executeWorkSessionTurn(
 		runRes, runErr = m.runner.Run(ctx, RunRequest{
 			Backend:  turnSnap.Backend,
 			Model:    turnSnap.Model,
+			Effort:   turnSnap.Effort,
 			Workdir:  workdir,
 			Prompt:   promptText,
 			ReadOnly: false,
@@ -2025,6 +2216,7 @@ func (m *Manager) executeWorkSessionTurn(
 				s.Stage = "preparing"
 				s.Backend = s.Turns[nti].Backend
 				s.Model = s.Turns[nti].Model
+				s.Effort = s.Turns[nti].Effort
 				s.appendProgress(startMsg)
 				s.Turns[nti].Status = "running"
 				s.Turns[nti].Stage = "preparing"

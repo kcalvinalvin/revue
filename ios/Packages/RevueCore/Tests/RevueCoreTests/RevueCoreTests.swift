@@ -5252,6 +5252,183 @@ final class RevueCoreTests: XCTestCase {
         ), "Explicit rightward reversal flick should cancel close and snap open")
     }
 
+    func testAntigravityModelAndEffortDecodingSelectionClampingAndAttribution() throws {
+        // 1. Decode new AgentBackendsResponse with models & defaultEffort, plus legacy payload without them.
+        let newBackendsJSON = """
+        {
+          "defaultBackend": "agy",
+          "backends": [
+            {
+              "id": "agy",
+              "name": "Antigravity (agy)",
+              "binary": "/usr/bin/agy",
+              "available": true,
+              "isDefault": true,
+              "defaultModel": "gemini-pro-orchestrator-neon",
+              "models": [
+                {"id": "gemini-4-neon", "name": "Gemini 4 Neon", "efforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "high"},
+                {"id": "gemini-4-carbon", "name": "Gemini 4 Carbon", "efforts": ["low", "medium", "high"], "defaultEffort": "medium"},
+                {"id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen", "efforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "high"},
+                {"id": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+                {"id": "claude-opus-5-5", "name": "Claude Opus 5.5", "efforts": ["low", "medium", "high"], "defaultEffort": "high"}
+              ]
+            },
+            {
+              "id": "claude",
+              "name": "Claude Code",
+              "binary": "/usr/bin/claude",
+              "available": true,
+              "isDefault": false
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(AgentBackendsResponse.self, from: Data(newBackendsJSON.utf8))
+        let backends = decoded.backends
+        XCTAssertEqual(backends.count, 2)
+        XCTAssertEqual(backends[0].models.count, 5)
+        XCTAssertEqual(backends[0].defaultModel, "gemini-pro-orchestrator-neon")
+        XCTAssertTrue(backends[0].models[0].supportsEffort)
+        XCTAssertFalse(backends[0].models[3].supportsEffort)
+
+        let legacyBackendsJSON = """
+        {
+          "defaultBackend": "agy",
+          "backends": [
+            {"id": "agy", "name": "Antigravity (agy)", "binary": "agy", "available": true, "isDefault": true}
+          ]
+        }
+        """
+        let legacyDecoded = try JSONDecoder().decode(AgentBackendsResponse.self, from: Data(legacyBackendsJSON.utf8))
+        XCTAssertEqual(legacyDecoded.backends.first?.models, [])
+        XCTAssertNil(legacyDecoded.backends.first?.defaultEffort)
+
+        // 2. Decode WorkSession & WorkSessionTurn with effort (and legacy JSON without effort).
+        let sessionJSON = """
+        {
+          "id": "sess_effort",
+          "title": "Add model picker",
+          "repoPath": "/repos/revue",
+          "repoName": "revue",
+          "backend": "agy",
+          "model": "gemini-4-neon",
+          "effort": "xhigh",
+          "status": "completed",
+          "turns": [
+            {
+              "id": "sturn_1",
+              "prompt": "Implement picker",
+              "backend": "agy",
+              "model": "gemini-4-neon",
+              "effort": "xhigh",
+              "status": "succeeded",
+              "createdAt": "2026-12-13T07:00:00Z"
+            }
+          ],
+          "createdAt": "2026-12-13T07:00:00Z",
+          "updatedAt": "2026-12-13T07:01:00Z"
+        }
+        """
+        let sess = try JSONDecoder().decode(WorkSession.self, from: Data(sessionJSON.utf8))
+        XCTAssertEqual(sess.model, "gemini-4-neon")
+        XCTAssertEqual(sess.effort, "xhigh")
+        XCTAssertEqual(sess.turns.first?.effort, "xhigh")
+
+        // 3. Server default display & selection checkmarks (Orchestrator (Neon) has no efforts).
+        XCTAssertEqual(WorkSessionQueueHelper.displayModelLabel(backend: "agy", model: "", in: backends), "Orchestrator (Neon)")
+        XCTAssertTrue(WorkSessionQueueHelper.isModelSelected(backends[0].models[3], selectedBackend: "agy", selectedModel: "", in: backends))
+        XCTAssertFalse(WorkSessionQueueHelper.isModelSelected(backends[0].models[0], selectedBackend: "agy", selectedModel: "", in: backends))
+        XCTAssertEqual(WorkSessionQueueHelper.availableEfforts(backend: "agy", model: "", in: backends), [])
+        XCTAssertNil(WorkSessionQueueHelper.effectiveEffort(backend: "agy", model: "", effort: "", in: backends))
+
+        // 4. Switching models reconciles effort cleanly:
+        //    - From Orchestrator -> Neon picks Neon's defaultEffort ("high")
+        let pickedNeon = WorkSessionQueueHelper.selectModel(backend: "agy", modelId: "gemini-4-neon", currentEffort: "", in: backends)
+        XCTAssertEqual(pickedNeon.model, "gemini-4-neon")
+        XCTAssertEqual(pickedNeon.effort, "high")
+
+        //    - Setting effort to xhigh on Neon -> switching to Hydrogen preserves xhigh
+        let pickedHydro = WorkSessionQueueHelper.selectModel(backend: "agy", modelId: "gemini-4-hydrogen", currentEffort: "xhigh", in: backends)
+        XCTAssertEqual(pickedHydro.model, "gemini-4-hydrogen")
+        XCTAssertEqual(pickedHydro.effort, "xhigh")
+
+        //    - Switching from xhigh to Carbon (no xhigh) clamps down to high
+        let pickedCarbon = WorkSessionQueueHelper.selectModel(backend: "agy", modelId: "gemini-4-carbon", currentEffort: "xhigh", in: backends)
+        XCTAssertEqual(pickedCarbon.model, "gemini-4-carbon")
+        XCTAssertEqual(pickedCarbon.effort, "high")
+
+        //    - Switching to Orchestrator clears effort completely
+        let pickedOrch = WorkSessionQueueHelper.selectModel(backend: "agy", modelId: "gemini-pro-orchestrator-neon", currentEffort: "xhigh", in: backends)
+        XCTAssertEqual(pickedOrch.model, "gemini-pro-orchestrator-neon")
+        XCTAssertEqual(pickedOrch.effort, "")
+
+        // 5. Selecting effort on a server-default effort-capable model materializes the explicit model ID.
+        let neonDefaultBackends = [
+            AgentBackendInfo(
+                id: "agy",
+                name: "Antigravity (agy)",
+                binary: "agy",
+                available: true,
+                isDefault: true,
+                defaultModel: "gemini-4-neon",
+                defaultEffort: "high",
+                models: backends[0].models
+            ),
+        ]
+        let effSel = WorkSessionQueueHelper.selectEffort(backend: "agy", currentModel: "", newEffort: "xhigh", in: neonDefaultBackends)
+        XCTAssertEqual(effSel.model, "gemini-4-neon")
+        XCTAssertEqual(effSel.effort, "xhigh")
+
+        // 6. Cold-start normalization preserves persisted model/effort when catalog is not yet loaded.
+        let coldNorm = WorkSessionQueueHelper.normalizedSelection(backend: "agy", model: "gemini-4-neon", effort: "xhigh", in: [])
+        XCTAssertEqual(coldNorm.model, "gemini-4-neon")
+        XCTAssertEqual(coldNorm.effort, "xhigh")
+
+        //    Once catalog loads, legacy suffixed model splits cleanly, and non-agy clears effort.
+        let legacyNorm = WorkSessionQueueHelper.normalizedSelection(backend: "agy", model: "gemini-4-neon-xhigh", effort: "", in: backends)
+        XCTAssertEqual(legacyNorm.model, "gemini-4-neon")
+        XCTAssertEqual(legacyNorm.effort, "xhigh")
+
+        let claudeNorm = WorkSessionQueueHelper.normalizedSelection(backend: "claude", model: "", effort: "xhigh", in: backends)
+        XCTAssertEqual(claudeNorm.model, "")
+        XCTAssertEqual(claudeNorm.effort, "")
+
+        // 7. Request payload and historical turn attribution vs composer display label.
+        let reqPair = WorkSessionQueueHelper.requestModelAndEffort(backend: "agy", model: "gemini-4-neon", effort: "xhigh", in: backends)
+        XCTAssertEqual(reqPair.model, "gemini-4-neon")
+        XCTAssertEqual(reqPair.effort, "xhigh")
+        let defaultReq = WorkSessionQueueHelper.requestModelAndEffort(backend: "agy", model: "", effort: "", in: backends)
+        XCTAssertNil(defaultReq.model)
+        XCTAssertNil(defaultReq.effort)
+
+        XCTAssertEqual(
+            WorkSessionQueueHelper.displayTurnAttribution(backend: "agy", model: "gemini-4-neon", effort: "xhigh", in: backends),
+            "Gemini 4 Neon · XHigh"
+        )
+        XCTAssertEqual(
+            WorkSessionQueueHelper.displayTurnAttribution(backend: "agy", model: "gemini-pro-orchestrator-neon", effort: nil, in: backends),
+            "Orchestrator (Neon)"
+        )
+        // Historical turn with no recorded model/effort stays "Antigravity" (never inherits current server default).
+        XCTAssertEqual(
+            WorkSessionQueueHelper.displayTurnAttribution(backend: "agy", model: nil, effort: nil, in: backends),
+            "Antigravity"
+        )
+        XCTAssertEqual(
+            WorkSessionQueueHelper.displayTurnAttribution(backend: "agy", model: "gemini-4-carbon-low", effort: nil, in: backends),
+            "Gemini 4 Carbon · Low"
+        )
+        XCTAssertEqual(WorkSessionQueueHelper.shortEffortLabel(for: "xhigh"), "XHigh")
+
+        // 8. LocalSnapshotCache round-trips AgentBackendsResponse including models & defaultEffort.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("revue-models-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let cache = LocalSnapshotCache(baseDirectory: tmpDir)
+        cache.saveAgentBackends(decoded, for: "https://revue.local:9443")
+        let reloaded = LocalSnapshotCache(baseDirectory: tmpDir).loadAgentBackends(for: "https://revue.local:9443")
+        XCTAssertEqual(reloaded, decoded)
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -5302,5 +5479,6 @@ final class RevueCoreTests: XCTestCase {
         ("testLocalSnapshotCachePersistenceServerIsolationExpiryAndDirectoryPruning", testLocalSnapshotCachePersistenceServerIsolationExpiryAndDirectoryPruning),
         ("testInterHunkSectionSuppressesVisibleUpperHeadingAndPreservesHiddenHeadings", testInterHunkSectionSuppressesVisibleUpperHeadingAndPreservesHiddenHeadings),
         ("testSidebarSwipePhysicsDirectionThresholdsAndCommitDecisions", testSidebarSwipePhysicsDirectionThresholdsAndCommitDecisions),
+        ("testAntigravityModelAndEffortDecodingSelectionClampingAndAttribution", testAntigravityModelAndEffortDecodingSelectionClampingAndAttribution),
     ]
 }

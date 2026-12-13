@@ -550,3 +550,230 @@ struct T3SidebarToggleButton: View {
         }
     }
 }
+
+/// Compact T3-style Agent + Antigravity Model menu shared across New Thread, Follow-Up, and Queued Turn composers.
+@MainActor
+struct T3AgentModelMenu: View {
+    let backendChoices: [AgentBackendInfo]
+    @Binding var selectedBackend: String
+    @Binding var selectedModel: String
+    @Binding var selectedEffort: String
+    var compact: Bool = false
+    var accessibilityID: String? = nil
+    var onSelectionChanged: (@MainActor (String, String, String) -> Void)? = nil
+
+    private var agyBackend: AgentBackendInfo? {
+        WorkSessionQueueHelper.backendInfo(for: "agy", in: backendChoices)
+    }
+
+    private var agyModels: [AgentModelOption] {
+        agyBackend?.models ?? []
+    }
+
+    private var otherBackends: [AgentBackendInfo] {
+        backendChoices.filter { $0.id.lowercased() != "agy" }
+    }
+
+    private var buttonTitle: String {
+        WorkSessionQueueHelper.displayModelLabel(
+            backend: selectedBackend,
+            model: selectedModel,
+            in: backendChoices
+        )
+    }
+
+    var body: some View {
+        let menu = Menu {
+            if !agyModels.isEmpty {
+                agyModelsSection
+                otherAgentsSection
+            } else {
+                fallbackBackendsSection
+            }
+        } label: {
+            HStack(spacing: compact ? 4 : 5) {
+                T3AgentBackendGlyph(backend: selectedBackend, size: compact ? 12 : 15)
+                Text(buttonTitle)
+                    .font(.system(size: compact ? 11.5 : 13, weight: .medium))
+                    .foregroundStyle(compact ? T3QueuePalette.textSecondary : T3QueuePalette.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: compact ? 8.5 : 9.5, weight: .semibold))
+                    .foregroundStyle(T3QueuePalette.textTertiary)
+            }
+            .padding(.vertical, compact ? 2 : 4)
+        }
+
+        if let accessibilityID {
+            menu.accessibilityIdentifier(accessibilityID)
+        } else {
+            menu
+        }
+    }
+
+    private var agyModelsSection: some View {
+        Section(agyBackend?.available == false ? "Antigravity (missing)" : "Antigravity") {
+            ForEach(agyModels) { option in
+                agyModelButton(option)
+            }
+        }
+    }
+
+    private func agyModelButton(_ option: AgentModelOption) -> some View {
+        let isSelected = WorkSessionQueueHelper.isModelSelected(
+            option,
+            backend: "agy",
+            selectedBackend: selectedBackend,
+            selectedModel: selectedModel,
+            in: backendChoices
+        )
+        return Button {
+            let next = WorkSessionQueueHelper.selectModel(
+                backend: "agy",
+                modelId: option.id,
+                currentEffort: selectedEffort,
+                in: backendChoices
+            )
+            selectedBackend = "agy"
+            selectedModel = next.model
+            selectedEffort = next.effort
+            onSelectionChanged?("agy", next.model, next.effort)
+        } label: {
+            if isSelected {
+                Label(option.name, systemImage: "checkmark")
+            } else {
+                Text(option.name)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var otherAgentsSection: some View {
+        if !otherBackends.isEmpty {
+            Section("Other Agents") {
+                ForEach(otherBackends) { backend in
+                    Button {
+                        selectedBackend = backend.id
+                        selectedModel = ""
+                        selectedEffort = ""
+                        onSelectionChanged?(backend.id, "", "")
+                    } label: {
+                        let label = backend.available ? backend.name : "\(backend.name) (missing)"
+                        if backend.id.caseInsensitiveCompare(selectedBackend) == .orderedSame {
+                            Label(label, systemImage: "checkmark")
+                        } else {
+                            Text(label)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var fallbackBackendsSection: some View {
+        ForEach(backendChoices) { backend in
+            Button {
+                let changed = backend.id.caseInsensitiveCompare(selectedBackend) != .orderedSame
+                let nextModel = changed ? "" : selectedModel
+                let nextEffort = changed ? "" : selectedEffort
+                selectedBackend = backend.id
+                selectedModel = nextModel
+                selectedEffort = nextEffort
+                onSelectionChanged?(backend.id, nextModel, nextEffort)
+            } label: {
+                let label = backend.available ? backend.name : "\(backend.name) (missing)"
+                if backend.id.caseInsensitiveCompare(selectedBackend) == .orderedSame {
+                    Label(label, systemImage: "checkmark")
+                } else {
+                    Text(label)
+                }
+            }
+        }
+    }
+}
+
+/// Compact T3-style reasoning effort selector pill shown alongside `T3AgentModelMenu`
+/// whenever the selected Antigravity model supports effort tiers (`Low`, `Medium`, `High`, `XHigh`, `Max`).
+@MainActor
+struct T3AgentEffortMenu: View {
+    let backendChoices: [AgentBackendInfo]
+    let selectedBackend: String
+    @Binding var selectedModel: String
+    @Binding var selectedEffort: String
+    var compact: Bool = false
+    var accessibilityID: String? = nil
+    var onSelectionChanged: (@MainActor (String, String, String) -> Void)? = nil
+
+    private var efforts: [String] {
+        WorkSessionQueueHelper.availableEfforts(
+            backend: selectedBackend,
+            model: selectedModel,
+            in: backendChoices
+        )
+    }
+
+    private var activeEffort: String? {
+        WorkSessionQueueHelper.effectiveEffort(
+            backend: selectedBackend,
+            model: selectedModel,
+            effort: selectedEffort,
+            in: backendChoices
+        )
+    }
+
+    @ViewBuilder
+    var body: some View {
+        if !efforts.isEmpty, let activeEffort {
+            let menu = Menu {
+                Section("Reasoning Effort") {
+                    ForEach(efforts, id: \.self) { eff in
+                        Button {
+                            let next = WorkSessionQueueHelper.selectEffort(
+                                backend: selectedBackend,
+                                currentModel: selectedModel,
+                                newEffort: eff,
+                                in: backendChoices
+                            )
+                            selectedModel = next.model
+                            selectedEffort = next.effort
+                            onSelectionChanged?(selectedBackend, next.model, next.effort)
+                        } label: {
+                            let title = WorkSessionQueueHelper.shortEffortLabel(for: eff)
+                            if eff == activeEffort {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(WorkSessionQueueHelper.shortEffortLabel(for: activeEffort))
+                        .font(.system(size: compact ? 11 : 12.5, weight: .medium))
+                        .foregroundStyle(T3QueuePalette.textSecondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: compact ? 8 : 9, weight: .semibold))
+                        .foregroundStyle(T3QueuePalette.textTertiary)
+                }
+                .padding(.horizontal, compact ? 6 : 8)
+                .padding(.vertical, compact ? 2.5 : 4)
+                .background(Color.white.opacity(0.06))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(T3QueuePalette.border, lineWidth: 0.75)
+                )
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            if let accessibilityID {
+                menu.accessibilityIdentifier(accessibilityID)
+            } else {
+                menu
+            }
+        }
+    }
+}

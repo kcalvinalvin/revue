@@ -41,6 +41,8 @@ struct WorkSessionDetailView: View {
     @State private var session: WorkSession
     @State private var followUpText: String = ""
     @State private var selectedBackend: String = "agy"
+    @State private var selectedModel: String = ""
+    @State private var selectedEffort: String = ""
     @State private var isSubmitting = false
     @State private var isMutating = false
     @State private var errorMessage: String?
@@ -53,6 +55,8 @@ struct WorkSessionDetailView: View {
     @State private var editingTurnID: String?
     @State private var editingTurnDraftText: String = ""
     @State private var editingTurnDraftBackend: String = "agy"
+    @State private var editingTurnDraftModel: String = ""
+    @State private var editingTurnDraftEffort: String = ""
     @State private var busyTurnID: String?
     @State private var showDeleteDialog = false
     @State private var showPushSheet = false
@@ -101,7 +105,18 @@ struct WorkSessionDetailView: View {
         self.onSessionDeleted = onSessionDeleted
         self.onOpenReview = onOpenReview
         _session = State(initialValue: initialSession)
-        _selectedBackend = State(initialValue: initialSession.backend.isEmpty ? "agy" : initialSession.backend)
+        let seedBackend = initialSession.backend.isEmpty ? "agy" : initialSession.backend
+        let rawSeedModel = initialSession.model ?? initialSession.turns.last?.model ?? ""
+        let rawSeedEffort = initialSession.effort ?? initialSession.turns.last?.effort ?? ""
+        let normalizedSeed = WorkSessionQueueHelper.normalizedSelection(
+            backend: seedBackend,
+            model: rawSeedModel,
+            effort: rawSeedEffort,
+            in: availableBackends
+        )
+        _selectedBackend = State(initialValue: seedBackend)
+        _selectedModel = State(initialValue: normalizedSeed.model)
+        _selectedEffort = State(initialValue: normalizedSeed.effort)
         _lastFlushedForegroundGeneration = State(initialValue: AppForegroundObserver.shared.foregroundGeneration)
     }
 
@@ -160,6 +175,20 @@ struct WorkSessionDetailView: View {
             reconcilePendingTurnRecovery(with: incoming)
             if becameActive {
                 pollGeneration += 1
+            }
+        }
+        .onChange(of: availableBackends) { _, updatedBackends in
+            let norm = WorkSessionQueueHelper.normalizedSelection(
+                backend: selectedBackend,
+                model: selectedModel,
+                effort: selectedEffort,
+                in: updatedBackends
+            )
+            if selectedModel != norm.model {
+                selectedModel = norm.model
+            }
+            if selectedEffort != norm.effort {
+                selectedEffort = norm.effort
             }
         }
         .onDisappear {
@@ -564,7 +593,10 @@ struct WorkSessionDetailView: View {
     }
 
     private var queuedPendingEmptyCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let queuedBackend = session.nextQueuedTurn?.backend ?? session.backend
+        let queuedModel = session.nextQueuedTurn?.model ?? session.model
+        let queuedEffort = session.nextQueuedTurn?.effort ?? session.effort
+        return VStack(alignment: .leading, spacing: 8) {
             Text(session.primaryPrompt)
                 .font(.system(size: 15))
                 .foregroundStyle(T3QueuePalette.textPrimary)
@@ -578,6 +610,22 @@ struct WorkSessionDetailView: View {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .stroke(T3QueuePalette.border, lineWidth: 1)
                 )
+
+            HStack(spacing: 6) {
+                T3AgentBackendGlyph(backend: queuedBackend, size: 12)
+                Text(
+                    WorkSessionQueueHelper.displayTurnAttribution(
+                        backend: queuedBackend,
+                        model: queuedModel,
+                        effort: queuedEffort,
+                        in: backendChoices
+                    )
+                )
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(T3QueuePalette.textSecondary)
+                .lineLimit(1)
+            }
+            .padding(.horizontal, 4)
 
             Text("Waiting in FIFO queue — will auto-create its workspace and start in order, or tap Run Now above.")
                 .font(.system(size: 12.5))
@@ -685,6 +733,22 @@ struct WorkSessionDetailView: View {
                 }
                 .padding(.leading, 22)
             }
+
+            HStack(spacing: 5) {
+                T3AgentBackendGlyph(backend: turn.backend, size: 11)
+                Text(
+                    WorkSessionQueueHelper.displayTurnAttribution(
+                        backend: turn.backend,
+                        model: turn.model,
+                        effort: turn.effort,
+                        in: backendChoices
+                    )
+                )
+                .font(.system(size: 11))
+                .foregroundStyle(T3QueuePalette.textSecondary)
+                .lineLimit(1)
+            }
+            .padding(.leading, 22)
         }
         .padding(.vertical, 4)
     }
@@ -696,9 +760,17 @@ struct WorkSessionDetailView: View {
             HStack(spacing: 10) {
                 HStack(spacing: 5) {
                     T3AgentBackendGlyph(backend: turn.backend, size: 12)
-                    Text(WorkSessionQueueHelper.shortBackendLabel(for: turn.backend))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(T3QueuePalette.textSecondary)
+                    Text(
+                        WorkSessionQueueHelper.displayTurnAttribution(
+                            backend: turn.backend,
+                            model: turn.model,
+                            effort: turn.effort,
+                            in: backendChoices
+                        )
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                    .lineLimit(1)
                 }
 
                 if turn.commitCount > 0 || (turn.diffStat?.isEmpty == false) {
@@ -857,11 +929,26 @@ struct WorkSessionDetailView: View {
                 T3AgentBackendGlyph(backend: turn.backend, size: 12)
 
                 if !isEditing {
-                    Text(turn.prompt)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(T3QueuePalette.textPrimary)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(turn.prompt)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(T3QueuePalette.textPrimary)
+                            .lineLimit(2)
+                        if (turn.model?.isEmpty == false) || (turn.effort?.isEmpty == false) {
+                            Text(
+                                WorkSessionQueueHelper.displayTurnAttribution(
+                                    backend: turn.backend,
+                                    model: turn.model,
+                                    effort: turn.effort,
+                                    in: backendChoices
+                                )
+                            )
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(T3QueuePalette.textSecondary)
+                            .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     Spacer()
                 }
@@ -917,7 +1004,16 @@ struct WorkSessionDetailView: View {
             Button {
                 editingTurnID = turn.id
                 editingTurnDraftText = turn.prompt
-                editingTurnDraftBackend = turn.backend.isEmpty ? selectedBackend : turn.backend
+                let turnBackend = turn.backend.isEmpty ? selectedBackend : turn.backend
+                let norm = WorkSessionQueueHelper.normalizedSelection(
+                    backend: turnBackend,
+                    model: turn.model,
+                    effort: turn.effort,
+                    in: backendChoices
+                )
+                editingTurnDraftBackend = turnBackend
+                editingTurnDraftModel = norm.model
+                editingTurnDraftEffort = norm.effort
                 errorMessage = nil
             } label: {
                 Image(systemName: "pencil")
@@ -958,29 +1054,22 @@ struct WorkSessionDetailView: View {
                 )
 
             HStack(spacing: 8) {
-                Menu {
-                    ForEach(backendChoices) { backend in
-                        Button {
-                            editingTurnDraftBackend = backend.id
-                        } label: {
-                            let label = backend.available ? backend.name : "\(backend.name) (missing)"
-                            if backend.id == editingTurnDraftBackend {
-                                Label(label, systemImage: "checkmark")
-                            } else {
-                                Text(label)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        T3AgentBackendGlyph(backend: editingTurnDraftBackend, size: 12)
-                        Text(WorkSessionQueueHelper.shortBackendLabel(for: editingTurnDraftBackend))
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(T3QueuePalette.textSecondary)
-                    }
-                }
+                T3AgentModelMenu(
+                    backendChoices: backendChoices,
+                    selectedBackend: $editingTurnDraftBackend,
+                    selectedModel: $editingTurnDraftModel,
+                    selectedEffort: $editingTurnDraftEffort,
+                    compact: true
+                )
+                T3AgentEffortMenu(
+                    backendChoices: backendChoices,
+                    selectedBackend: editingTurnDraftBackend,
+                    selectedModel: $editingTurnDraftModel,
+                    selectedEffort: $editingTurnDraftEffort,
+                    compact: true
+                )
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Button("Cancel") {
                     editingTurnID = nil
@@ -1095,9 +1184,22 @@ struct WorkSessionDetailView: View {
             .disabled(isSubmitting)
             .accessibilityIdentifier("revue.session.followUpField")
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                T3AgentModelMenu(
+                    backendChoices: backendChoices,
+                    selectedBackend: $selectedBackend,
+                    selectedModel: $selectedModel,
+                    selectedEffort: $selectedEffort,
+                    accessibilityID: "revue.session.backendPicker"
+                )
+                T3AgentEffortMenu(
+                    backendChoices: backendChoices,
+                    selectedBackend: selectedBackend,
+                    selectedModel: $selectedModel,
+                    selectedEffort: $selectedEffort,
+                    accessibilityID: "revue.session.effortPicker"
+                )
                 Spacer(minLength: 4)
-                composerBackendMenu
                 composerMicButton
                 composerSendButton(willQueue: willQueue, canSend: canSend)
             }
@@ -1115,33 +1217,6 @@ struct WorkSessionDetailView: View {
                 )
         )
         .padding(.horizontal, 14)
-    }
-
-    private var composerBackendMenu: some View {
-        Menu {
-            ForEach(backendChoices) { backend in
-                Button {
-                    selectedBackend = backend.id
-                } label: {
-                    let label = backend.available ? backend.name : "\(backend.name) (missing)"
-                    if backend.id == selectedBackend {
-                        Label(label, systemImage: "checkmark")
-                    } else {
-                        Text(label)
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                T3AgentBackendGlyph(backend: selectedBackend, size: 15)
-                Text(WorkSessionQueueHelper.shortBackendLabel(for: selectedBackend))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(T3QueuePalette.textPrimary)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(T3QueuePalette.textTertiary)
-            }
-        }
     }
 
     private var composerMicButton: some View {
@@ -1293,12 +1368,26 @@ struct WorkSessionDetailView: View {
         pendingTurnRecovery = nil
         let sid = session.id
         let backend = selectedBackend
+        let modelAndEffort = WorkSessionQueueHelper.requestModelAndEffort(
+            backend: backend,
+            model: selectedModel,
+            effort: selectedEffort,
+            in: backendChoices
+        )
+        let model = modelAndEffort.model
+        let effort = modelAndEffort.effort
         let previousTurnCount = session.turns.count
         Task {
             defer { isSubmitting = false }
             do {
                 let updated = try await RevueBackgroundTask.run(name: "RevueSessionFollowUp") {
-                    try await api.addWorkSessionTurn(sessionId: sid, prompt: prompt, backend: backend)
+                    try await api.addWorkSessionTurn(
+                        sessionId: sid,
+                        prompt: prompt,
+                        backend: backend,
+                        model: model,
+                        effort: effort
+                    )
                 }
                 followUpText = ""
                 applyUpdated(updated)
@@ -1332,6 +1421,15 @@ struct WorkSessionDetailView: View {
         let sid = session.id
         let tid = turn.id
         let backend = editingTurnDraftBackend
+        let norm = WorkSessionQueueHelper.normalizedSelection(
+            backend: backend,
+            model: editingTurnDraftModel,
+            effort: editingTurnDraftEffort,
+            in: backendChoices
+        )
+        // Send explicit "" when clearing model/effort so PATCH resets prior overrides on revued.
+        let model: String? = norm.model
+        let effort: String? = norm.effort
         Task {
             defer { busyTurnID = nil }
             do {
@@ -1339,7 +1437,9 @@ struct WorkSessionDetailView: View {
                     sessionId: sid,
                     turnId: tid,
                     prompt: trimmed,
-                    backend: backend
+                    backend: backend,
+                    model: model,
+                    effort: effort
                 )
                 editingTurnID = nil
                 applyUpdated(updated)

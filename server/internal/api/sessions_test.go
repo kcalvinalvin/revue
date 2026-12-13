@@ -200,4 +200,177 @@ func TestWorkSessionHTTPEndpoints(t *testing.T) {
 	if res.StatusCode != http.StatusOK || !settled.Settled {
 		t.Fatalf("settle status=%d settled=%v", res.StatusCode, settled.Settled)
 	}
+
+	// 5. Model & effort round-trip on POST/PATCH /v1/sessions and follow-up turns, plus 400 on invalid effort.
+	res = postJSON("POST", "/v1/sessions/queue/pause", map[string]any{"paused": true})
+	res.Body.Close()
+
+	res = postJSON("POST", "/v1/sessions", map[string]any{
+		"repoPath": repoDir,
+		"prompt":   "Bad effort check",
+		"backend":  "agy",
+		"model":    "gemini-4-neon",
+		"effort":   "ludicrous",
+	})
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid effort, got %d", res.StatusCode)
+	}
+
+	res = postJSON("POST", "/v1/sessions", map[string]any{
+		"repoPath": repoDir,
+		"prompt":   "Build with Neon XHigh",
+		"backend":  "agy",
+		"model":    "gemini-4-neon",
+		"effort":   "xhigh",
+	})
+	var s2 agentedit.WorkSession
+	if err := json.NewDecoder(res.Body).Decode(&s2); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusAccepted || s2.Model != "gemini-4-neon" || s2.Effort != "xhigh" {
+		t.Fatalf("create s2 with model/effort status=%d model=%q effort=%q", res.StatusCode, s2.Model, s2.Effort)
+	}
+
+	res = postJSON("PATCH", "/v1/sessions/"+s2.ID, map[string]any{
+		"model":  "claude-opus-5-5",
+		"effort": "high",
+	})
+	var s2Patched agentedit.WorkSession
+	if err := json.NewDecoder(res.Body).Decode(&s2Patched); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || s2Patched.Model != "claude-opus-5-5" || s2Patched.Effort != "high" || s2Patched.Turns[0].Model != "claude-opus-5-5" || s2Patched.Turns[0].Effort != "high" {
+		t.Fatalf("patch s2 model/effort status=%d sess=%+v", res.StatusCode, s2Patched)
+	}
+
+	res = postJSON("POST", "/v1/sessions/"+s2.ID+"/turns", map[string]any{
+		"prompt":  "Follow-up with Carbon Low",
+		"backend": "agy",
+		"model":   "gemini-4-carbon",
+		"effort":  "low",
+	})
+	var s2WithTurn agentedit.WorkSession
+	if err := json.NewDecoder(res.Body).Decode(&s2WithTurn); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusAccepted || len(s2WithTurn.Turns) != 2 || s2WithTurn.Turns[1].Model != "gemini-4-carbon" || s2WithTurn.Turns[1].Effort != "low" {
+		t.Fatalf("add turn with model/effort status=%d turns=%+v", res.StatusCode, s2WithTurn.Turns)
+	}
+
+	res = postJSON("PATCH", "/v1/sessions/"+s2.ID+"/turns/"+s2WithTurn.Turns[1].ID, map[string]any{
+		"model":  "gemini-pro-orchestrator-neon",
+		"effort": "",
+	})
+	var s2TurnPatched agentedit.WorkSession
+	if err := json.NewDecoder(res.Body).Decode(&s2TurnPatched); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || s2TurnPatched.Turns[1].Model != "gemini-pro-orchestrator-neon" || s2TurnPatched.Turns[1].Effort != "" {
+		t.Fatalf("patch turn model/effort status=%d turn=%+v", res.StatusCode, s2TurnPatched.Turns[1])
+	}
+}
+
+type stubModelCatalog struct {
+	models        []agentedit.ModelOption
+	defaultModel  string
+	defaultEffort string
+	refreshCalls  int
+}
+
+func (s *stubModelCatalog) Snapshot(_ context.Context, backendID string, forceRefresh bool) agentedit.BackendModelSnapshot {
+	if backendID != "agy" {
+		return agentedit.BackendModelSnapshot{}
+	}
+	if forceRefresh {
+		s.refreshCalls++
+	}
+	return agentedit.BackendModelSnapshot{
+		Models:        s.models,
+		DefaultModel:  s.defaultModel,
+		DefaultEffort: s.defaultEffort,
+	}
+}
+
+func (s *stubModelCatalog) CachedSnapshot(backendID string) agentedit.BackendModelSnapshot {
+	if backendID != "agy" {
+		return agentedit.BackendModelSnapshot{}
+	}
+	return agentedit.BackendModelSnapshot{
+		Models:        s.models,
+		DefaultModel:  s.defaultModel,
+		DefaultEffort: s.defaultEffort,
+	}
+}
+
+func TestListAgentBackendsIncludesAgyModelsAndRefreshFlag(t *testing.T) {
+	binDir := t.TempDir()
+	fakeAgy := filepath.Join(binDir, "agy")
+	if err := os.WriteFile(fakeAgy, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	stateDir := t.TempDir()
+	revMgr, err := review.NewManager(stateDir, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := &stubModelCatalog{
+		models: []agentedit.ModelOption{
+			{ID: "gemini-4-neon", Name: "Gemini 4 Neon", Efforts: []string{"low", "medium", "high", "xhigh"}, DefaultEffort: "high"},
+			{ID: "gemini-pro-orchestrator-neon", Name: "Orchestrator (Neon)"},
+		},
+		defaultModel:  "gemini-4-neon",
+		defaultEffort: "xhigh",
+	}
+	editMgr, err := agentedit.NewManager(agentedit.Config{
+		StateDir:       stateDir,
+		Reviews:        revMgr,
+		ModelCatalog:   cat,
+		DefaultBackend: "agy",
+		Runner:         apiMockRunner{fn: func(context.Context, agentedit.RunRequest) (agentedit.RunResult, error) { return agentedit.RunResult{}, nil }},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer editMgr.Shutdown(context.Background())
+
+	srv := NewServer(Config{Reviews: revMgr, AgentEdits: editMgr})
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/agent/backends", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/agent/backends status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		DefaultBackend string                  `json:"defaultBackend"`
+		Backends       []agentedit.BackendInfo `json:"backends"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.DefaultBackend != "agy" || len(payload.Backends) == 0 {
+		t.Fatalf("unexpected payload: %+v", payload)
+	}
+	agy := payload.Backends[0]
+	if agy.ID != "agy" || agy.DefaultModel != "gemini-4-neon" || agy.DefaultEffort != "xhigh" || len(agy.Models) != 2 {
+		t.Fatalf("unexpected agy backend info: %+v", agy)
+	}
+	if cat.refreshCalls != 0 {
+		t.Fatalf("expected 0 refresh calls without ?refresh=1, got %d", cat.refreshCalls)
+	}
+
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, httptest.NewRequest("GET", "/v1/agent/backends?refresh=1", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /v1/agent/backends?refresh=1 status=%d", rec2.Code)
+	}
+	if cat.refreshCalls != 1 {
+		t.Fatalf("expected 1 refresh call with ?refresh=1, got %d", cat.refreshCalls)
+	}
 }

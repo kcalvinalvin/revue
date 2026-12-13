@@ -38,6 +38,7 @@ func main() {
 	tokenFile := flag.String("token-file", "", "optional path to bearer token file (mode 0600)")
 	agentBackend := flag.String("agent-backend", "agy", "default coding agent CLI for in-app commit edits (agy, claude, codex, opencode)")
 	agentModel := flag.String("agent-model", "", "optional default model override for the coding agent")
+	agentEffort := flag.String("agent-effort", "", "optional default reasoning effort for Antigravity (low, medium, high, xhigh, max)")
 	agentTimeout := flag.Duration("agent-timeout", 10*time.Minute, "timeout per in-app agent edit job")
 	whisperURL := flag.String("whisper-url", "http://127.0.0.1:8791", "loopback whisper-server URL for POST /v1/transcribe (empty disables)")
 	whisperModel := flag.String("whisper-model", "large-v3-turbo-q8_0", "display name of the whisper model served at -whisper-url")
@@ -99,6 +100,7 @@ func main() {
 		Reviews:        mgr,
 		DefaultBackend: *agentBackend,
 		DefaultModel:   *agentModel,
+		DefaultEffort:  *agentEffort,
 		Timeout:        *agentTimeout,
 	})
 	if err != nil {
