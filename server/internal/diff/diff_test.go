@@ -151,6 +151,29 @@ func TestHunkSections(t *testing.T) {
 	if len(sections) != 2 || sections[3] != "def first(self):" || sections[5] != long {
 		t.Fatalf("unexpected hunk sections: %q", sections)
 	}
+
+	// End line is emitted even when unchanged so callers probing end+1 can
+	// distinguish an unchanged section from an older server response.
+	sameSections, err := HunkSections(context.Background(), repo, "HEAD:example.py", []byte(source), 3, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sameSections) != 2 || sameSections[3] != "def first(self):" || sameSections[4] != "def first(self):" {
+		t.Fatalf("expected both start and end boundary sections, got %q", sameSections)
+	}
+
+	// CRLF files without a trailing newline align line numbers cleanly.
+	crlfSource := "package m\r\nfunc Alpha() {\r\n\tx := 1\r\n}"
+	writeFile(t, repo, "crlf.go", crlfSource)
+	run("add", "crlf.go")
+	run("commit", "-m", "add crlf go file")
+	crlfSections, err := HunkSections(context.Background(), repo, "HEAD:crlf.go", []byte(crlfSource), 2, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if crlfSections[2] != "package m" || crlfSections[3] != "func Alpha() {" || crlfSections[4] != "func Alpha() {" {
+		t.Fatalf("unexpected CRLF hunk sections: %q", crlfSections)
+	}
 }
 
 func TestHighlightLinesMultiLineAndLanguages(t *testing.T) {

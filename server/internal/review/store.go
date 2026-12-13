@@ -112,7 +112,9 @@ type FileContent struct {
 	EndLine    int         `json:"endLine,omitempty"`
 	Lines      []diff.Line `json:"lines"`
 
-	// Section at StartLine and each subsequent line where the heading changes.
+	// Section at StartLine, each subsequent line where the heading changes,
+	// and EndLine+1 when EndLine < TotalLines so downward expansion knows the
+	// heading active immediately after the fetched slice.
 	Sections map[int]string `json:"sections,omitempty"`
 }
 
@@ -807,7 +809,11 @@ func (m *Manager) ReadFileRangeAtCommit(ctx context.Context, id, sha, relPath st
 		}
 	}
 
-	sections, err := diff.HunkSections(ctx, reg.RepoPath, revPath, raw, effStart, effEnd)
+	sectionEnd := effEnd
+	if effEnd < totalLines {
+		sectionEnd = effEnd + 1
+	}
+	sections, err := diff.HunkSections(ctx, reg.RepoPath, revPath, raw, effStart, sectionEnd)
 	if err != nil {
 		return nil, fmt.Errorf("read hunk sections: %w", err)
 	}

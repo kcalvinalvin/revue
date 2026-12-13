@@ -110,6 +110,9 @@ func TestReviewRegisterDecideRebaseAndReadFile(t *testing.T) {
 	if sliceFC.Lines[0].NewNo != 2 || sliceFC.Lines[1].NewNo != 3 {
 		t.Fatalf("expected line numbers 2..3, got %d..%d", sliceFC.Lines[0].NewNo, sliceFC.Lines[1].NewNo)
 	}
+	if sliceFC.Sections[2] != "package m" || sliceFC.Sections[4] != "func One() int { return 1 }" {
+		t.Fatalf("expected sections at start (2) and end+1 (4) when end line is a func header, got %v", sliceFC.Sections)
+	}
 
 	// End past EOF clamps cleanly
 	clampedFC, err := mgr.ReadFileRangeAtCommit(ctx, reg.ID, sha1, "math.go", 3, 99)

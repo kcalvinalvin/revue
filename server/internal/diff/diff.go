@@ -388,8 +388,8 @@ func parseDiffGitHeader(line string) (string, string) {
 	return rest, rest
 }
 
-// HunkSections returns the section at the start of the requested range and
-// each line where it changes. Git selects the diff driver from the blob path.
+// HunkSections returns the section at the start and end of the requested range
+// and each line where it changes. Git selects the diff driver from the blob path.
 func HunkSections(ctx context.Context, repoDir, revPath string, raw []byte, start, end int) (map[int]string, error) {
 	// A single insertion before each possible hunk start makes Git emit
 	// all the headings for this slice in one zero-context diff.
@@ -436,7 +436,7 @@ func HunkSections(ctx context.Context, repoDir, revPath string, raw []byte, star
 			return nil, err
 		}
 		lineNo := hunk.OldStart + 1
-		if lineNo == start || hunk.Section != previous {
+		if lineNo == start || lineNo == end || hunk.Section != previous {
 			sections[lineNo] = hunk.Section
 			previous = hunk.Section
 		}
