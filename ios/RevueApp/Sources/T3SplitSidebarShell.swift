@@ -2,6 +2,13 @@ import RevueCore
 import SwiftUI
 import UIKit
 
+/// Shared identifier for nested overlay close-pan recognizers (such as
+/// `ReviewShellViewController`'s slide-over Navigator drawer) that should take
+/// precedence over the outer split sidebar's close pan when open.
+enum SidebarSwipeGestureNames {
+    static let overlayClosePan = "revue.overlayClosePan"
+}
+
 /// Shared T3-Code responsive split-pane container used across Reviews, Files, and Threads.
 /// Supports interactive left-swipe to close the sidebar (in both wide split-pane and
 /// compact overlay drawer modes) and left-edge swipe to open when the sidebar is hidden.
@@ -96,7 +103,6 @@ struct T3SplitSidebarShell<Sidebar: View, Detail: View>: View {
                 SidebarSwipeGestureBridge(
                     isTabActive: isTabActive,
                     isSidebarVisible: isSidebarVisible,
-                    isWide: isWide,
                     sidebarWidth: sidebarWidth,
                     allowsEdgeOpen: allowsEdgeOpen,
                     onCloseDragChanged: { offset in
@@ -203,7 +209,6 @@ struct T3SplitSidebarShell<Sidebar: View, Detail: View>: View {
 private struct SidebarSwipeGestureBridge: UIViewRepresentable {
     let isTabActive: Bool
     let isSidebarVisible: Bool
-    let isWide: Bool
     let sidebarWidth: CGFloat
     let allowsEdgeOpen: Bool
     let onCloseDragChanged: @MainActor (CGFloat) -> Void
@@ -230,7 +235,6 @@ private struct SidebarSwipeGestureBridge: UIViewRepresentable {
     private func sync(_ view: SidebarSwipeAnchorView) {
         view.isTabActive = isTabActive
         view.isSidebarVisible = isSidebarVisible
-        view.isWide = isWide
         view.sidebarWidth = sidebarWidth
         view.allowsEdgeOpen = allowsEdgeOpen
         view.onCloseDragChanged = onCloseDragChanged
@@ -246,7 +250,6 @@ private struct SidebarSwipeGestureBridge: UIViewRepresentable {
 private final class SidebarSwipeAnchorView: UIView {
     var isTabActive: Bool = false
     var isSidebarVisible: Bool = false
-    var isWide: Bool = true
     var sidebarWidth: CGFloat = 280
     var allowsEdgeOpen: Bool = true
 
@@ -258,6 +261,8 @@ private final class SidebarSwipeAnchorView: UIView {
     private weak var attachedHostView: UIView?
     private var isTrackingCloseDrag: Bool = false
     private var gestureDelegate: SidebarSwipeGestureDelegate?
+    fileprivate weak var lastClosePanTouchView: UIView?
+    fileprivate weak var lastEdgeOpenTouchView: UIView?
 
     fileprivate let closePanGesture: UIPanGestureRecognizer
     fileprivate let edgeOpenGesture: UIScreenEdgePanGestureRecognizer
@@ -305,6 +310,13 @@ private final class SidebarSwipeAnchorView: UIView {
         }
     }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if attachedHostView == nil, window != nil {
+            attachGesturesIfNeeded()
+        }
+    }
+
     func attachGesturesIfNeeded() {
         guard window != nil else { return }
         guard let targetHost = findHostView() else { return }
@@ -321,6 +333,8 @@ private final class SidebarSwipeAnchorView: UIView {
 
     func detachGestures() {
         isTrackingCloseDrag = false
+        lastClosePanTouchView = nil
+        lastEdgeOpenTouchView = nil
         if let host = attachedHostView {
             host.removeGestureRecognizer(closePanGesture)
             host.removeGestureRecognizer(edgeOpenGesture)
@@ -331,25 +345,33 @@ private final class SidebarSwipeAnchorView: UIView {
 
     func syncEnabledState() {
         let hasHost = (attachedHostView != nil)
-        closePanGesture.isEnabled = hasHost && isTabActive && isSidebarVisible
-        edgeOpenGesture.isEnabled = hasHost && isTabActive && !isSidebarVisible && allowsEdgeOpen
+        let shouldEnableClose = hasHost && isTabActive && isSidebarVisible
+        if closePanGesture.isEnabled != shouldEnableClose {
+            closePanGesture.isEnabled = shouldEnableClose
+        }
+        let shouldEnableEdgeOpen = hasHost && isTabActive && !isSidebarVisible && allowsEdgeOpen
+        if edgeOpenGesture.isEnabled != shouldEnableEdgeOpen {
+            edgeOpenGesture.isEnabled = shouldEnableEdgeOpen
+        }
     }
 
     fileprivate var hostView: UIView? {
         attachedHostView
     }
 
-    fileprivate var activeCloseRect: CGRect {
-        if isWide {
-            let hitWidth = min(bounds.width, safeAreaInsets.left + sidebarWidth)
-            return CGRect(x: 0, y: 0, width: max(0, hitWidth), height: bounds.height)
-        }
-        return bounds
+    fileprivate var hostViewController: UIViewController? {
+        attachedHostView?.next as? UIViewController
     }
 
     fileprivate func isHorizontallyScrollable(_ scrollView: UIScrollView) -> Bool {
         guard scrollView.isScrollEnabled else { return false }
-        return scrollView.alwaysBounceHorizontal || scrollView.contentSize.width > scrollView.bounds.width + 1
+        if scrollView.alwaysBounceHorizontal {
+            return true
+        }
+        let visibleWidth = scrollView.bounds.width
+            - scrollView.adjustedContentInset.left
+            - scrollView.adjustedContentInset.right
+        return visibleWidth > 0 && scrollView.contentSize.width > visibleWidth + 4
     }
 
     fileprivate func shouldYieldTouchToInteractiveSubview(_ startView: UIView?) -> Bool {
@@ -361,12 +383,68 @@ private final class SidebarSwipeAnchorView: UIView {
             if (view is UITextField || view is UITextView) && view.isFirstResponder {
                 return true
             }
+            if let textView = view as? UITextView, textView.selectedRange.length > 0 {
+                return true
+            }
             if let scrollView = view as? UIScrollView, isHorizontallyScrollable(scrollView) {
                 return true
             }
             cursor = view.superview
         }
         return false
+    }
+
+    private func cancelCompetingNonPanGestures(
+        startingFrom startView: UIView?,
+        upTo rootView: UIView,
+        excluding activeRecognizer: UIGestureRecognizer
+    ) {
+        var visited = Set<ObjectIdentifier>()
+        var cursor = startView
+        while let view = cursor {
+            cancelNonPanGestures(on: view, excluding: activeRecognizer, visited: &visited)
+            if view === rootView {
+                break
+            }
+            cursor = view.superview
+        }
+        cancelNonPanGestures(on: rootView, excluding: activeRecognizer, visited: &visited)
+    }
+
+    private func cancelNonPanGestures(
+        on view: UIView,
+        excluding activeRecognizer: UIGestureRecognizer,
+        visited: inout Set<ObjectIdentifier>
+    ) {
+        guard let recognizers = view.gestureRecognizers else { return }
+        for recognizer in recognizers {
+            let id = ObjectIdentifier(recognizer)
+            guard visited.insert(id).inserted else { continue }
+            guard recognizer !== activeRecognizer, recognizer.isEnabled else { continue }
+            // Mirror `shouldRecognizeSimultaneouslyWith`: standard UIKit gestures are already
+            // failed by UIKit's exclusivity/failure rules, so only cancel simultaneous
+            // non-standard recognizers (like SwiftUI's UIKitGestureRecognizer) and instant
+            // touch-down press recognizers to prevent stray taps on finger-up.
+            guard !(recognizer is UIPanGestureRecognizer),
+                  !(recognizer is UITapGestureRecognizer),
+                  !(recognizer is UISwipeGestureRecognizer),
+                  !(recognizer is UIPinchGestureRecognizer),
+                  !(recognizer is UIRotationGestureRecognizer),
+                  !(recognizer is UIHoverGestureRecognizer) else {
+                continue
+            }
+            if let longPress = recognizer as? UILongPressGestureRecognizer,
+               longPress.minimumPressDuration > 0.05 {
+                continue
+            }
+            let isParticipating = recognizer.numberOfTouches > 0
+                || recognizer.state == .began
+                || recognizer.state == .changed
+            if isParticipating {
+                recognizer.isEnabled = false
+                recognizer.isEnabled = true
+            }
+        }
     }
 
     private func findHostView() -> UIView? {
@@ -388,6 +466,11 @@ private final class SidebarSwipeAnchorView: UIView {
         switch gr.state {
         case .began:
             isTrackingCloseDrag = true
+            cancelCompetingNonPanGestures(
+                startingFrom: lastClosePanTouchView,
+                upTo: host,
+                excluding: gr
+            )
             let clamped = CGFloat(
                 SidebarSwipePhysics.clampedCloseOffset(
                     translationX: Double(translation.x),
@@ -407,13 +490,17 @@ private final class SidebarSwipeAnchorView: UIView {
             onCloseDragChanged?(clamped)
 
         case .ended:
-            guard isTrackingCloseDrag else { return }
+            let wasTracking = isTrackingCloseDrag
             isTrackingCloseDrag = false
+            lastClosePanTouchView = nil
+            guard wasTracking else { return }
             onCloseDragEnded?(translation.x, velocity.x)
 
         case .cancelled, .failed:
-            guard isTrackingCloseDrag else { return }
+            let wasTracking = isTrackingCloseDrag
             isTrackingCloseDrag = false
+            lastClosePanTouchView = nil
+            guard wasTracking else { return }
             onCloseDragCancelled?()
 
         default:
@@ -422,13 +509,30 @@ private final class SidebarSwipeAnchorView: UIView {
     }
 
     @objc private func handleEdgeOpen(_ gr: UIScreenEdgePanGestureRecognizer) {
-        guard gr.state == .began,
-              isTabActive,
-              !isSidebarVisible,
-              allowsEdgeOpen else {
-            return
+        switch gr.state {
+        case .began:
+            guard isTabActive,
+                  !isSidebarVisible,
+                  allowsEdgeOpen else {
+                lastEdgeOpenTouchView = nil
+                return
+            }
+            if let host = attachedHostView {
+                cancelCompetingNonPanGestures(
+                    startingFrom: lastEdgeOpenTouchView,
+                    upTo: host,
+                    excluding: gr
+                )
+            }
+            lastEdgeOpenTouchView = nil
+            onEdgeOpen?()
+
+        case .ended, .cancelled, .failed:
+            lastEdgeOpenTouchView = nil
+
+        default:
+            break
         }
-        onEdgeOpen?()
     }
 }
 
@@ -444,21 +548,31 @@ private final class SidebarSwipeGestureDelegate: NSObject, UIGestureRecognizerDe
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard let anchor = anchorView,
               anchor.isTabActive,
-              anchor.window != nil,
-              anchor.bounds.width > 1,
-              anchor.bounds.height > 1 else {
+              let hostView = anchor.hostView,
+              hostView.window != nil,
+              hostView.bounds.width > 1,
+              hostView.bounds.height > 1 else {
+            return false
+        }
+        if anchor.hostViewController?.presentedViewController != nil {
             return false
         }
         if gestureRecognizer === anchor.closePanGesture {
             guard anchor.isSidebarVisible else { return false }
-            let pt = touch.location(in: anchor)
-            guard anchor.activeCloseRect.contains(pt) else { return false }
-            return !anchor.shouldYieldTouchToInteractiveSubview(touch.view)
+            let pt = touch.location(in: hostView)
+            guard hostView.bounds.contains(pt) else { return false }
+            guard !anchor.shouldYieldTouchToInteractiveSubview(touch.view) else {
+                return false
+            }
+            anchor.lastClosePanTouchView = touch.view
+            return true
         }
         if gestureRecognizer === anchor.edgeOpenGesture {
             guard !anchor.isSidebarVisible, anchor.allowsEdgeOpen else { return false }
-            let edgeZone = max(44, anchor.safeAreaInsets.left + 44)
-            return touch.location(in: anchor).x <= edgeZone
+            let edgeZone = max(44, hostView.safeAreaInsets.left + 44)
+            guard touch.location(in: hostView).x <= edgeZone else { return false }
+            anchor.lastEdgeOpenTouchView = touch.view
+            return true
         }
         return true
     }
@@ -496,40 +610,104 @@ private final class SidebarSwipeGestureDelegate: NSObject, UIGestureRecognizerDe
 
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
+        shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard let anchor = anchorView,
+              anchor.isTabActive,
+              let hostView = anchor.hostView,
+              gestureRecognizer === anchor.closePanGesture,
+              anchor.isSidebarVisible,
+              otherGestureRecognizer.isEnabled else {
+            return false
+        }
+        // Only yield to explicitly tagged nested overlay close-pan recognizers (such as
+        // ReviewShellViewController's Navigator drawer) — never to arbitrary private UIKit
+        // UIPanGestureRecognizer subclasses (e.g. UIContextMenuInteraction / UITextInteraction).
+        guard otherGestureRecognizer.name == SidebarSwipeGestureNames.overlayClosePan,
+              let otherView = otherGestureRecognizer.view,
+              otherView !== hostView,
+              otherView.isDescendant(of: hostView) else {
+            return false
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard let anchor = anchorView,
+              anchor.isTabActive,
+              gestureRecognizer.isEnabled,
+              let hostView = anchor.hostView,
+              let window = hostView.window else {
+            return false
+        }
+        if gestureRecognizer === anchor.closePanGesture {
+            guard anchor.isSidebarVisible else { return false }
+            if let scrollView = otherGestureRecognizer.view as? UIScrollView,
+               scrollView.window === window,
+               otherGestureRecognizer === scrollView.panGestureRecognizer {
+                return !anchor.isHorizontallyScrollable(scrollView)
+            }
+            if otherGestureRecognizer is UITapGestureRecognizer,
+               let otherView = otherGestureRecognizer.view,
+               otherView.window === window,
+               otherView.isDescendant(of: hostView) {
+                return true
+            }
+            return false
+        }
+        if gestureRecognizer === anchor.edgeOpenGesture {
+            guard !anchor.isSidebarVisible,
+                  anchor.allowsEdgeOpen else {
+                return false
+            }
+            if let scrollView = otherGestureRecognizer.view as? UIScrollView,
+               scrollView.window === window,
+               otherGestureRecognizer === scrollView.panGestureRecognizer {
+                return true
+            }
+            if otherGestureRecognizer is UITapGestureRecognizer,
+               let otherView = otherGestureRecognizer.view,
+               otherView.window === window,
+               otherView.isDescendant(of: hostView) {
+                return true
+            }
+            return false
+        }
+        return false
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         guard let anchor = anchorView,
               anchor.isTabActive,
               gestureRecognizer.isEnabled else {
             return false
         }
-        if gestureRecognizer === anchor.closePanGesture {
-            guard anchor.isSidebarVisible,
-                  anchor.window != nil,
-                  let scrollView = otherGestureRecognizer.view as? UIScrollView,
-                  scrollView.window === anchor.window,
-                  otherGestureRecognizer === scrollView.panGestureRecognizer,
-                  !anchor.isHorizontallyScrollable(scrollView) else {
-                return false
-            }
-            let scrollFrame = scrollView.convert(scrollView.bounds, to: anchor)
-            if anchor.isWide {
-                let trailingEdge = anchor.safeAreaInsets.left + anchor.sidebarWidth
-                return scrollFrame.minX < trailingEdge - 1 && anchor.activeCloseRect.intersects(scrollFrame)
-            }
-            return anchor.activeCloseRect.intersects(scrollFrame)
+        let isTrackedGesture = (gestureRecognizer === anchor.closePanGesture && anchor.isSidebarVisible)
+            || (gestureRecognizer === anchor.edgeOpenGesture && !anchor.isSidebarVisible && anchor.allowsEdgeOpen)
+        guard isTrackedGesture else { return false }
+
+        // Never run simultaneously with pan, edge-pan, tap, swipe, pinch, or rotation gestures.
+        // Scroll pans, taps, and child overlay pans are coordinated via failure requirements above.
+        if otherGestureRecognizer is UIPanGestureRecognizer
+            || otherGestureRecognizer is UITapGestureRecognizer
+            || otherGestureRecognizer is UISwipeGestureRecognizer
+            || otherGestureRecognizer is UIPinchGestureRecognizer
+            || otherGestureRecognizer is UIRotationGestureRecognizer {
+            return false
         }
-        if gestureRecognizer === anchor.edgeOpenGesture {
-            guard !anchor.isSidebarVisible,
-                  anchor.allowsEdgeOpen,
-                  anchor.window != nil,
-                  let scrollView = otherGestureRecognizer.view as? UIScrollView,
-                  scrollView.window === anchor.window,
-                  otherGestureRecognizer === scrollView.panGestureRecognizer else {
-                return false
-            }
-            return true
+        // Preserve intentional long presses (e.g., CodeCanvas loupe and row .contextMenu),
+        // while allowing instant touch-down/SwiftUI recognizers so SwiftUI.UIKitGestureRecognizer
+        // on _UIHostingView never kills our pan on touch-down before pan hysteresis is reached.
+        if let longPress = otherGestureRecognizer as? UILongPressGestureRecognizer,
+           longPress.minimumPressDuration > 0.05 {
+            return false
         }
-        return false
+        return true
     }
 }

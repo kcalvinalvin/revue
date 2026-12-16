@@ -4,14 +4,19 @@ import Foundation
 /// and left-edge swipe-to-open gestures.
 public enum SidebarSwipePhysics: Sendable {
     /// Minimum horizontal-to-vertical dominance ratio to lock onto a horizontal
-    /// close swipe instead of letting a vertical list scroll proceed (~39.8° max angle).
-    public static let closeHorizontalDominanceRatio: Double = 1.2
+    /// close swipe instead of letting a vertical list scroll proceed (~43.6° max angle).
+    public static let closeHorizontalDominanceRatio: Double = 1.05
 
     /// Minimum horizontal-to-vertical dominance ratio to accept a left-edge open swipe.
     public static let edgeOpenHorizontalDominanceRatio: Double = 1.0
 
-    /// Velocity magnitude (pt/s) above which instantaneous velocity is preferred over
-    /// cumulative translation when judging initial pan direction.
+    /// Minimum cumulative translation magnitude (pt) above which cumulative displacement
+    /// is preferred over instantaneous velocity when judging initial pan direction.
+    /// Avoids 1-frame digitizer velocity jitter falsely rejecting steady horizontal drags.
+    public static let directionTranslationMinDistancePt: Double = 6.0
+
+    /// Velocity magnitude (pt/s) above which instantaneous velocity is used when
+    /// cumulative translation is still below `directionTranslationMinDistancePt`.
     public static let directionVelocityMinSpeedPtPerSec: Double = 20.0
 
     /// Fraction of sidebar width that commits a close on slow drags without flick velocity.
@@ -39,10 +44,14 @@ public enum SidebarSwipePhysics: Sendable {
         velocityX: Double,
         velocityY: Double
     ) -> Bool {
+        let travel = hypot(translationX, translationY)
         let speed = hypot(velocityX, velocityY)
         let dx: Double
         let dy: Double
-        if speed >= directionVelocityMinSpeedPtPerSec {
+        if travel >= directionTranslationMinDistancePt {
+            dx = translationX
+            dy = translationY
+        } else if speed >= directionVelocityMinSpeedPtPerSec {
             dx = velocityX
             dy = velocityY
         } else {
@@ -63,10 +72,14 @@ public enum SidebarSwipePhysics: Sendable {
         velocityX: Double,
         velocityY: Double
     ) -> Bool {
+        let travel = hypot(translationX, translationY)
         let speed = hypot(velocityX, velocityY)
         let dx: Double
         let dy: Double
-        if speed >= directionVelocityMinSpeedPtPerSec {
+        if travel >= directionTranslationMinDistancePt {
+            dx = translationX
+            dy = translationY
+        } else if speed >= directionVelocityMinSpeedPtPerSec {
             dx = velocityX
             dy = velocityY
         } else {

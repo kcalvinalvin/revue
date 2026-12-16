@@ -52,6 +52,22 @@ final class RevueUITests: XCTestCase {
             evaluatedWith: threadsButton
         )
         wait(for: [expectClosed], timeout: 3)
+
+        // Reopen sidebar via toggle and verify swiping left from the right pane also closes it.
+        let sidebarToggle = app.buttons["revue.overview.sidebarButton"]
+        XCTAssertTrue(sidebarToggle.waitForExistence(timeout: 3))
+        sidebarToggle.tap()
+        XCTAssertTrue(threadsButton.waitForExistence(timeout: 3), "Sidebar should reopen")
+
+        let rightStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.5))
+        let rightEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5))
+        rightStart.press(forDuration: 0.05, thenDragTo: rightEnd, withVelocity: .fast, thenHoldForDuration: 0)
+
+        let expectClosedFromRightPane = expectation(
+            for: NSPredicate(format: "exists == false"),
+            evaluatedWith: threadsButton
+        )
+        wait(for: [expectClosedFromRightPane], timeout: 3)
     }
 
     @MainActor
@@ -92,6 +108,20 @@ final class RevueUITests: XCTestCase {
         let closeNav = app.buttons["revue.navigator.close"]
         XCTAssertTrue(closeNav.waitForExistence(timeout: 3), "Slide-over Navigator drawer should open")
         closeNav.tap()
+
+        // Reopen Navigator and verify left-swipe over a SwiftUI commit row closes only the Navigator
+        // without collapsing the outer split sidebar behind it.
+        navButton.tap()
+        let firstCommitRow = app.buttons["revue.navigator.commit.0"]
+        XCTAssertTrue(firstCommitRow.waitForExistence(timeout: 3), "Navigator commit row should appear")
+        let navDragStart = firstCommitRow.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+        let navDragEnd = firstCommitRow.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.5))
+        navDragStart.press(forDuration: 0.05, thenDragTo: navDragEnd, withVelocity: .fast, thenHoldForDuration: 0)
+        let expectNavSwipedClosed = expectation(
+            for: NSPredicate(format: "exists == false"),
+            evaluatedWith: closeNav
+        )
+        wait(for: [expectNavSwipedClosed], timeout: 3)
 
         nextCommitButton.tap()
     }

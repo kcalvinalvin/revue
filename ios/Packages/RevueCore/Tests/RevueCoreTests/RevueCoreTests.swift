@@ -5202,6 +5202,19 @@ final class RevueCoreTests: XCTestCase {
             translationX: -6, translationY: 14, velocityX: -2, velocityY: 6
         ))
 
+        // Steady horizontal leftward drag must not be rejected by 1-frame vertical velocity jitter
+        XCTAssertTrue(SidebarSwipePhysics.shouldBeginClosePan(
+            translationX: -12, translationY: 2, velocityX: -18, velocityY: 30
+        ))
+        // Zero-translation synthetic fast flick still falls back to velocity
+        XCTAssertTrue(SidebarSwipePhysics.shouldBeginClosePan(
+            translationX: 0, translationY: 0, velocityX: -360, velocityY: 20
+        ))
+        // Natural ~40° thumb arc locks close pan while exact 45° diagonal stays rejected
+        XCTAssertTrue(SidebarSwipePhysics.shouldBeginClosePan(
+            translationX: -24, translationY: 20, velocityX: -240, velocityY: 200
+        ))
+
         // Left-edge open pan allows rightward swipes and near-zero initial deltas, rejects vertical/leftward
         XCTAssertTrue(SidebarSwipePhysics.shouldBeginEdgeOpenPan(
             translationX: 18, translationY: 4, velocityX: 320, velocityY: 30

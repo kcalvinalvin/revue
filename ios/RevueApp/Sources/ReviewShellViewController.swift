@@ -234,6 +234,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private var navigatorActiveTab: NavigatorTab = .commits
     private var leftEdgePanGesture: UIScreenEdgePanGestureRecognizer?
     private var navigatorClosePanGesture: UIPanGestureRecognizer?
+    private weak var lastNavigatorPanTouchView: UIView?
     private var isDraggingNavigatorClose = false
     private var navigatorCloseDragOffset: CGFloat = 0
 
@@ -1261,6 +1262,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         view.addSubview(navigatorContainer)
 
         let navClosePan = UIPanGestureRecognizer(target: self, action: #selector(handleNavigatorClosePan(_:)))
+        navClosePan.name = SidebarSwipeGestureNames.overlayClosePan
         navClosePan.maximumNumberOfTouches = 1
         navClosePan.cancelsTouchesInView = true
         navClosePan.delaysTouchesBegan = false
@@ -4075,9 +4077,26 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let velocity = gr.velocity(in: view)
 
         switch gr.state {
-        case .began, .changed:
+        case .began:
             guard isNavigatorOpen else { return }
             isDraggingNavigatorClose = true
+            cancelCompetingNavigatorNonPanGestures(startingFrom: lastNavigatorPanTouchView, excluding: gr)
+            let offset = CGFloat(
+                SidebarSwipePhysics.clampedCloseOffset(
+                    translationX: Double(translation.x),
+                    sidebarWidth: Double(drawerW)
+                )
+            )
+            navigatorCloseDragOffset = offset
+            let progress = SidebarSwipePhysics.dismissProgress(
+                dragOffset: Double(offset),
+                sidebarWidth: Double(drawerW)
+            )
+            navigatorContainer.frame = CGRect(x: offset, y: topY, width: drawerW, height: h)
+            navigatorBackdrop.alpha = CGFloat(1.0 - progress)
+
+        case .changed:
+            guard isNavigatorOpen, isDraggingNavigatorClose else { return }
             let offset = CGFloat(
                 SidebarSwipePhysics.clampedCloseOffset(
                     translationX: Double(translation.x),
@@ -4093,9 +4112,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             navigatorBackdrop.alpha = CGFloat(1.0 - progress)
 
         case .ended:
-            guard isDraggingNavigatorClose else { return }
+            let wasDragging = isDraggingNavigatorClose
             isDraggingNavigatorClose = false
             navigatorCloseDragOffset = 0
+            lastNavigatorPanTouchView = nil
+            guard wasDragging else { return }
             if SidebarSwipePhysics.shouldCommitClose(
                 translationX: Double(translation.x),
                 velocityX: Double(velocity.x),
@@ -4116,9 +4137,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             }
 
         case .cancelled, .failed:
-            guard isDraggingNavigatorClose else { return }
+            let wasDragging = isDraggingNavigatorClose
             isDraggingNavigatorClose = false
             navigatorCloseDragOffset = 0
+            lastNavigatorPanTouchView = nil
+            guard wasDragging else { return }
             if isNavigatorOpen {
                 UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
                     self.navigatorBackdrop.alpha = 1
@@ -4131,6 +4154,72 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
     }
 
+    private func isHorizontallyScrollable(_ scrollView: UIScrollView) -> Bool {
+        guard scrollView.isScrollEnabled else { return false }
+        if scrollView.alwaysBounceHorizontal {
+            return true
+        }
+        let visibleWidth = scrollView.bounds.width
+            - scrollView.adjustedContentInset.left
+            - scrollView.adjustedContentInset.right
+        return visibleWidth > 0 && scrollView.contentSize.width > visibleWidth + 4
+    }
+
+    private func cancelCompetingNavigatorNonPanGestures(
+        startingFrom startView: UIView?,
+        excluding activeRecognizer: UIGestureRecognizer
+    ) {
+        var visited = Set<ObjectIdentifier>()
+        var cursor = startView
+        while let current = cursor {
+            cancelNonPanGestures(on: current, excluding: activeRecognizer, visited: &visited)
+            if current === view {
+                break
+            }
+            cursor = current.superview
+        }
+        if let navRootView = navigatorHostVC?.view {
+            cancelNonPanGestures(on: navRootView, excluding: activeRecognizer, visited: &visited)
+        }
+        cancelNonPanGestures(on: view, excluding: activeRecognizer, visited: &visited)
+    }
+
+    private func cancelNonPanGestures(
+        on targetView: UIView,
+        excluding activeRecognizer: UIGestureRecognizer,
+        visited: inout Set<ObjectIdentifier>
+    ) {
+        guard let recognizers = targetView.gestureRecognizers else { return }
+        for recognizer in recognizers {
+            let id = ObjectIdentifier(recognizer)
+            guard visited.insert(id).inserted else { continue }
+            guard recognizer !== activeRecognizer, recognizer.isEnabled else { continue }
+            // Mirror `shouldRecognizeSimultaneouslyWith`: standard UIKit gestures are already
+            // failed by UIKit's exclusivity/failure rules, so only cancel simultaneous
+            // non-standard recognizers (like SwiftUI's UIKitGestureRecognizer) and instant
+            // touch-down press recognizers to prevent stray taps on finger-up.
+            guard !(recognizer is UIPanGestureRecognizer),
+                  !(recognizer is UITapGestureRecognizer),
+                  !(recognizer is UISwipeGestureRecognizer),
+                  !(recognizer is UIPinchGestureRecognizer),
+                  !(recognizer is UIRotationGestureRecognizer),
+                  !(recognizer is UIHoverGestureRecognizer) else {
+                continue
+            }
+            if let longPress = recognizer as? UILongPressGestureRecognizer,
+               longPress.minimumPressDuration > 0.05 {
+                continue
+            }
+            let isParticipating = recognizer.numberOfTouches > 0
+                || recognizer.state == .began
+                || recognizer.state == .changed
+            if isParticipating {
+                recognizer.isEnabled = false
+                recognizer.isEnabled = true
+            }
+        }
+    }
+
     private func shouldYieldNavigatorPanToSubview(_ startView: UIView?) -> Bool {
         var cursor = startView
         while let current = cursor, current !== view {
@@ -4140,9 +4229,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             if (current is UITextField || current is UITextView) && current.isFirstResponder {
                 return true
             }
-            if let scrollView = current as? UIScrollView,
-               scrollView.isScrollEnabled,
-               scrollView.alwaysBounceHorizontal || scrollView.contentSize.width > scrollView.bounds.width + 1 {
+            if let textView = current as? UITextView, textView.selectedRange.length > 0 {
+                return true
+            }
+            if let scrollView = current as? UIScrollView, isHorizontallyScrollable(scrollView) {
                 return true
             }
             cursor = current.superview
@@ -4154,10 +4244,30 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         if embeddedInSplitView && !isEmbeddedTabActive {
             return false
         }
+        if presentedViewController != nil {
+            return false
+        }
         if gestureRecognizer === navigatorClosePanGesture {
             guard isNavigatorOpen, !navigatorContainer.isHidden else { return false }
             guard touch.location(in: view).y >= CGFloat(layoutMetrics.statusHeight) else { return false }
-            return !shouldYieldNavigatorPanToSubview(touch.view)
+            guard !shouldYieldNavigatorPanToSubview(touch.view) else {
+                return false
+            }
+            lastNavigatorPanTouchView = touch.view
+            return true
+        }
+        if gestureRecognizer === leftEdgePanGesture {
+            if embeddedInSplitView && isSplitSidebarVisible {
+                return false
+            }
+            guard !preferences.showThumbRail,
+                  !isNavigatorOpen,
+                  !edgeAuditEnabled,
+                  state.screen == .code else {
+                return false
+            }
+            let edgeZone = max(44, view.safeAreaInsets.left + 44)
+            return touch.location(in: view).x <= edgeZone
         }
         return true
     }
@@ -4167,6 +4277,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             return false
         }
         if gestureRecognizer === leftEdgePanGesture {
+            if embeddedInSplitView && isSplitSidebarVisible {
+                return false
+            }
             return !preferences.showThumbRail && !isNavigatorOpen && !edgeAuditEnabled && state.screen == .code
         }
         if gestureRecognizer === navigatorClosePanGesture {
@@ -4191,15 +4304,31 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         if gestureRecognizer === navigatorClosePanGesture {
-            guard isNavigatorOpen,
+            guard isNavigatorOpen else { return false }
+            if let scrollView = otherGestureRecognizer.view as? UIScrollView,
+               otherGestureRecognizer === scrollView.panGestureRecognizer,
+               scrollView.isDescendant(of: navigatorContainer) {
+                return !isHorizontallyScrollable(scrollView)
+            }
+            if otherGestureRecognizer is UITapGestureRecognizer,
+               let otherView = otherGestureRecognizer.view,
+               otherView.isDescendant(of: view) {
+                return true
+            }
+            return false
+        }
+        if gestureRecognizer === leftEdgePanGesture {
+            guard !(embeddedInSplitView && isSplitSidebarVisible),
+                  !preferences.showThumbRail,
+                  !isNavigatorOpen,
+                  !edgeAuditEnabled,
+                  state.screen == .code,
                   let scrollView = otherGestureRecognizer.view as? UIScrollView,
                   otherGestureRecognizer === scrollView.panGestureRecognizer,
-                  scrollView.isDescendant(of: navigatorContainer) else {
+                  scrollView.isDescendant(of: view) else {
                 return false
             }
-            let isHorizontallyScrollable = scrollView.isScrollEnabled
-                && (scrollView.alwaysBounceHorizontal || scrollView.contentSize.width > scrollView.bounds.width + 1)
-            return !isHorizontallyScrollable
+            return true
         }
         return false
     }
@@ -4216,6 +4345,20 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             return true
         }
         if otherGestureRecognizer === peekPinchGesture && peekPans.contains(where: { $0 === gestureRecognizer }) {
+            return true
+        }
+        if gestureRecognizer === navigatorClosePanGesture && isNavigatorOpen {
+            if otherGestureRecognizer is UIPanGestureRecognizer
+                || otherGestureRecognizer is UITapGestureRecognizer
+                || otherGestureRecognizer is UISwipeGestureRecognizer
+                || otherGestureRecognizer is UIPinchGestureRecognizer
+                || otherGestureRecognizer is UIRotationGestureRecognizer {
+                return false
+            }
+            if let longPress = otherGestureRecognizer as? UILongPressGestureRecognizer,
+               longPress.minimumPressDuration > 0.05 {
+                return false
+            }
             return true
         }
         return false
@@ -5693,6 +5836,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         navigatorActiveTab = tab
         isDraggingNavigatorClose = false
         navigatorCloseDragOffset = 0
+        lastNavigatorPanTouchView = nil
         if state.pane != .closed {
             state.pane = .closed
             peekPane.isHidden = true
@@ -5733,6 +5877,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         isNavigatorOpen = false
         isDraggingNavigatorClose = false
         navigatorCloseDragOffset = 0
+        lastNavigatorPanTouchView = nil
         let topY = CGFloat(layoutMetrics.statusHeight)
         let h = max(120, view.bounds.height - topY)
         let drawerW = navigatorContainer.bounds.width > 0 ? navigatorContainer.bounds.width : 310
