@@ -26,13 +26,14 @@ type ModelOption struct {
 	DefaultEffort string   `json:"defaultEffort,omitempty"`
 }
 
-// BackendInfo describes one coding agent CLI available to revued.
+// BackendInfo describes one coding agent CLI or local model endpoint available to revued.
 type BackendInfo struct {
 	ID            string        `json:"id"`
 	Name          string        `json:"name"`
 	Binary        string        `json:"binary"`
 	Available     bool          `json:"available"`
 	IsDefault     bool          `json:"isDefault"`
+	ReadOnly      bool          `json:"readOnly,omitempty"`
 	DefaultModel  string        `json:"defaultModel,omitempty"`
 	DefaultEffort string        `json:"defaultEffort,omitempty"`
 	Models        []ModelOption `json:"models,omitempty"`
@@ -63,14 +64,27 @@ type Runner interface {
 
 // SupportedBackends defines the canonical backend order, with Antigravity (`agy`) first.
 var SupportedBackends = []struct {
-	ID     string
-	Name   string
-	Binary string
+	ID       string
+	Name     string
+	Binary   string
+	ReadOnly bool
 }{
 	{ID: "agy", Name: "Antigravity (agy)", Binary: "agy"},
+	{ID: "qwen", Name: "Qwen Local", Binary: "llama-swap", ReadOnly: true},
 	{ID: "claude", Name: "Claude Code", Binary: "claude"},
 	{ID: "codex", Name: "Codex CLI", Binary: "codex"},
 	{ID: "opencode", Name: "OpenCode", Binary: "opencode"},
+}
+
+// IsReadOnlyBackend reports whether backendID only supports read-only Ask AI questions.
+func IsReadOnlyBackend(backendID string) bool {
+	id := strings.ToLower(strings.TrimSpace(backendID))
+	for _, b := range SupportedBackends {
+		if b.ID == id {
+			return b.ReadOnly
+		}
+	}
+	return false
 }
 
 // NormalizeBackend validates and normalizes a backend identifier.
@@ -87,24 +101,26 @@ func NormalizeBackend(raw, fallback string) (string, error) {
 			return b.ID, nil
 		}
 	}
-	return "", fmt.Errorf("unsupported agent backend %q (supported: agy, claude, codex, opencode)", raw)
+	return "", fmt.Errorf("unsupported agent backend %q (supported: agy, qwen, claude, codex, opencode)", raw)
 }
 
-// SupportedEfforts defines the canonical reasoning effort order supported by Antigravity (`agy --effort`).
-var SupportedEfforts = []string{"low", "medium", "high", "xhigh", "max"}
+// SupportedEfforts defines the canonical reasoning/thinking effort order across backends.
+var SupportedEfforts = []string{"off", "low", "medium", "high", "xhigh", "max"}
 
 func effortRank(effort string) int {
 	switch effort {
-	case "low":
+	case "off":
 		return 0
-	case "medium":
+	case "low":
 		return 1
-	case "high":
+	case "medium":
 		return 2
-	case "xhigh":
+	case "high":
 		return 3
-	case "max":
+	case "xhigh":
 		return 4
+	case "max":
+		return 5
 	default:
 		return 99
 	}
@@ -114,16 +130,19 @@ func isSupportedEffort(raw string) bool {
 	return effortRank(strings.ToLower(strings.TrimSpace(raw))) < 99
 }
 
-// NormalizeEffort validates and normalizes a reasoning effort level (empty = default/unset).
+// NormalizeEffort validates and normalizes a reasoning/thinking effort level (empty = default/unset).
 func NormalizeEffort(raw string) (string, error) {
 	e := strings.ToLower(strings.TrimSpace(raw))
 	if e == "" {
 		return "", nil
 	}
+	if e == "none" {
+		return "off", nil
+	}
 	if isSupportedEffort(e) {
 		return e, nil
 	}
-	return "", fmt.Errorf("unsupported effort %q (supported: low, medium, high, xhigh, max)", raw)
+	return "", fmt.Errorf("unsupported effort %q (supported: off, low, medium, high, xhigh, max)", raw)
 }
 
 // ValidateModelName trims and validates an optional model override string.
@@ -145,7 +164,7 @@ func splitModelEffortSuffix(modelID string) (baseID string, effort string, ok bo
 		return trimmed, "", false
 	}
 	suffix := strings.ToLower(trimmed[idx+1:])
-	if !isSupportedEffort(suffix) {
+	if suffix == "off" || !isSupportedEffort(suffix) {
 		return trimmed, "", false
 	}
 	return trimmed[:idx], suffix, true
@@ -576,7 +595,7 @@ func readAgyConfiguredModelFromPath(path string) string {
 
 // ListBackends inspects PATH and reports all supported coding agent CLIs.
 func ListBackends(defaultBackend, defaultModel string) []BackendInfo {
-	return listBackendsWithCatalog(context.Background(), defaultBackend, defaultModel, "", nil, false)
+	return listBackendsWithCatalog(context.Background(), defaultBackend, defaultModel, "", nil, QwenConfig{}, false)
 }
 
 func listBackendsWithCatalog(
@@ -585,6 +604,7 @@ func listBackendsWithCatalog(
 	defaultModel string,
 	defaultEffort string,
 	catalog ModelCatalog,
+	qwenCfg QwenConfig,
 	forceRefresh bool,
 ) []BackendInfo {
 	def, err := NormalizeBackend(defaultBackend, "agy")
@@ -596,6 +616,26 @@ func listBackendsWithCatalog(
 
 	out := make([]BackendInfo, 0, len(SupportedBackends))
 	for _, b := range SupportedBackends {
+		if b.ID == "qwen" {
+			bin := b.Binary
+			if u := strings.TrimSpace(qwenCfg.BaseURL); u != "" {
+				bin = u
+			}
+			info := BackendInfo{
+				ID:            b.ID,
+				Name:          b.Name,
+				Binary:        bin,
+				Available:     qwenCfg.Enabled(),
+				IsDefault:     b.ID == def,
+				ReadOnly:      true,
+				DefaultModel:  qwenCfg.ResolvedModel(),
+				DefaultEffort: DefaultQwenEffort,
+				Models:        qwenCfg.ModelOptions(),
+			}
+			out = append(out, info)
+			continue
+		}
+
 		resolved, lookErr := exec.LookPath(b.Binary)
 		bin := b.Binary
 		avail := lookErr == nil
@@ -608,6 +648,7 @@ func listBackendsWithCatalog(
 			Binary:    bin,
 			Available: avail,
 			IsDefault: b.ID == def,
+			ReadOnly:  b.ReadOnly,
 		}
 		if info.IsDefault {
 			info.DefaultModel = normDefaultModel
@@ -669,7 +710,12 @@ func buildCLICommand(req RunRequest) (cliCommandSpec, error) {
 		return cliCommandSpec{}, err
 	}
 	switch backend {
+	case "qwen":
+		return cliCommandSpec{}, fmt.Errorf("qwen backend runs directly over HTTP for read-only questions only")
 	case "agy":
+		if effort == "off" {
+			return cliCommandSpec{}, fmt.Errorf("effort %q is not supported for Antigravity (agy)", effort)
+		}
 		bin, err := exec.LookPath("agy")
 		if err != nil {
 			return cliCommandSpec{}, fmt.Errorf("agy binary not found in PATH: %w", err)

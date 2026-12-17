@@ -39,6 +39,7 @@ public struct AgentBackendInfo: Codable, Equatable, Identifiable, Sendable {
     public let binary: String
     public let available: Bool
     public let isDefault: Bool
+    public let readOnly: Bool
     public let defaultModel: String?
     public let defaultEffort: String?
     public let models: [AgentModelOption]
@@ -49,6 +50,7 @@ public struct AgentBackendInfo: Codable, Equatable, Identifiable, Sendable {
         binary: String,
         available: Bool,
         isDefault: Bool,
+        readOnly: Bool = false,
         defaultModel: String? = nil,
         defaultEffort: String? = nil,
         models: [AgentModelOption] = []
@@ -58,6 +60,7 @@ public struct AgentBackendInfo: Codable, Equatable, Identifiable, Sendable {
         self.binary = binary
         self.available = available
         self.isDefault = isDefault
+        self.readOnly = readOnly
         self.defaultModel = defaultModel
         self.defaultEffort = defaultEffort
         self.models = models
@@ -70,6 +73,7 @@ public struct AgentBackendInfo: Codable, Equatable, Identifiable, Sendable {
         self.binary = try c.decodeIfPresent(String.self, forKey: .binary) ?? self.id
         self.available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
         self.isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        self.readOnly = try c.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
         self.defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel)
         self.defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
         self.models = try c.decodeIfPresent([AgentModelOption].self, forKey: .models) ?? []
@@ -412,6 +416,7 @@ public struct AgentQuestionTurn: Codable, Equatable, Identifiable, Sendable {
     public let answer: String?
     public let backend: String
     public let model: String?
+    public let effort: String?
     public let status: String // queued, running, succeeded, failed, cancelled
     public let stage: String?
     public let progress: [String]
@@ -448,6 +453,7 @@ public struct AgentQuestionTurn: Codable, Equatable, Identifiable, Sendable {
         answer: String? = nil,
         backend: String,
         model: String? = nil,
+        effort: String? = nil,
         status: String,
         stage: String? = nil,
         progress: [String] = [],
@@ -461,6 +467,7 @@ public struct AgentQuestionTurn: Codable, Equatable, Identifiable, Sendable {
         self.answer = answer
         self.backend = backend
         self.model = model
+        self.effort = effort
         self.status = status
         self.stage = stage
         self.progress = progress
@@ -477,6 +484,7 @@ public struct AgentQuestionTurn: Codable, Equatable, Identifiable, Sendable {
         self.answer = try c.decodeIfPresent(String.self, forKey: .answer)
         self.backend = try c.decodeIfPresent(String.self, forKey: .backend) ?? "agy"
         self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.effort = try c.decodeIfPresent(String.self, forKey: .effort)
         self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "running"
         self.stage = try c.decodeIfPresent(String.self, forKey: .stage)
         self.progress = try c.decodeIfPresent([String].self, forKey: .progress) ?? []
@@ -496,6 +504,7 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
     public let branch: String
     public let backend: String
     public let model: String?
+    public let effort: String?
     public let targetSha: String
     public let targetShortSha: String
     public let targetSubject: String
@@ -663,6 +672,7 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
         branch: String = "",
         backend: String = "agy",
         model: String? = nil,
+        effort: String? = nil,
         targetSha: String,
         targetShortSha: String,
         targetSubject: String = "",
@@ -692,6 +702,7 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
         self.branch = branch
         self.backend = backend
         self.model = model
+        self.effort = effort
         self.targetSha = targetSha
         self.targetShortSha = targetShortSha
         self.targetSubject = targetSubject
@@ -724,6 +735,7 @@ public struct AgentQuestion: Codable, Equatable, Identifiable, Sendable {
         self.branch = try c.decodeIfPresent(String.self, forKey: .branch) ?? ""
         self.backend = try c.decodeIfPresent(String.self, forKey: .backend) ?? "agy"
         self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.effort = try c.decodeIfPresent(String.self, forKey: .effort)
         self.targetSha = try c.decode(String.self, forKey: .targetSha)
         self.targetShortSha = try c.decodeIfPresent(String.self, forKey: .targetShortSha) ?? String(self.targetSha.prefix(10))
         self.targetSubject = try c.decodeIfPresent(String.self, forKey: .targetSubject) ?? ""
@@ -808,6 +820,20 @@ public enum QueuedThreadItem: Equatable, Identifiable, Sendable {
         switch self {
         case let .turn(t): return t.backend
         case let .edit(j): return j.backend
+        }
+    }
+
+    public var model: String? {
+        switch self {
+        case let .turn(t): return t.model
+        case let .edit(j): return j.model
+        }
+    }
+
+    public var effort: String? {
+        switch self {
+        case let .turn(t): return t.effort
+        case .edit: return nil
         }
     }
 
@@ -904,6 +930,7 @@ public enum QuestionThreadTimeline {
                 answer: question.answer,
                 backend: question.backend,
                 model: question.model,
+                effort: question.effort,
                 status: question.status,
                 stage: question.stage,
                 progress: question.progress,

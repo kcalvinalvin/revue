@@ -554,6 +554,9 @@ func (m *Manager) resolveSessionModelAndEffort(
 		return "", "", err
 	}
 
+	if IsReadOnlyBackend(backend) {
+		return "", "", fmt.Errorf("backend %q is read-only and only supports Ask AI questions", backend)
+	}
 	if backend != "agy" {
 		if effort != "" {
 			return "", "", fmt.Errorf("effort %q is supported only for Antigravity (agy)", effort)
@@ -565,6 +568,9 @@ func (m *Manager) resolveSessionModelAndEffort(
 			model = m.defaultModel
 		}
 		return model, "", nil
+	}
+	if effort == "off" {
+		return "", "", fmt.Errorf("effort %q is not supported for Antigravity (agy)", effort)
 	}
 
 	snap := m.cachedModelSnapshot("agy")

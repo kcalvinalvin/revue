@@ -76,7 +76,8 @@ struct T3NewThreadPane: View {
     }
 
     private var backendChoices: [AgentBackendInfo] {
-        if !availableBackends.isEmpty { return availableBackends }
+        let writable = WorkSessionQueueHelper.writeCapableBackends(from: availableBackends)
+        if !writable.isEmpty { return writable }
         return [
             AgentBackendInfo(id: "agy", name: "Antigravity (agy)", binary: "agy", available: true, isDefault: true),
             AgentBackendInfo(id: "claude", name: "Claude Code", binary: "claude", available: true, isDefault: false),
@@ -888,7 +889,8 @@ struct T3QueuedSessionEditSheet: View {
     }
 
     private var backendChoices: [AgentBackendInfo] {
-        if !availableBackends.isEmpty { return availableBackends }
+        let writable = WorkSessionQueueHelper.writeCapableBackends(from: availableBackends)
+        if !writable.isEmpty { return writable }
         return [
             AgentBackendInfo(id: "agy", name: "Antigravity (agy)", binary: "agy", available: true, isDefault: true),
             AgentBackendInfo(id: "claude", name: "Claude Code", binary: "claude", available: true, isDefault: false),

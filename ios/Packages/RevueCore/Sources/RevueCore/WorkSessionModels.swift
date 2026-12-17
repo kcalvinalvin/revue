@@ -709,6 +709,7 @@ public enum WorkSessionQueueHelper {
     public static func shortBackendLabel(for backendId: String) -> String {
         switch backendId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "agy": return "Antigravity"
+        case "qwen": return "Qwen"
         case "claude": return "Claude"
         case "codex": return "Codex"
         case "opencode": return "OpenCode"
@@ -717,11 +718,33 @@ public enum WorkSessionQueueHelper {
         }
     }
 
-    public static let supportedEffortOrder: [String] = ["low", "medium", "high", "xhigh", "max"]
+    /// Filters a backend list down to write-capable backends (excluding read-only Q&A backends like `qwen`).
+    public static func writeCapableBackends(from backends: [AgentBackendInfo]) -> [AgentBackendInfo] {
+        backends.filter { !$0.readOnly }
+    }
 
-    /// Short display label for a reasoning effort level (`Low`, `Medium`, `High`, `XHigh`, `Max`).
+    /// Resolves the best write-capable backend ID when escalating from a read-only backend (e.g. `qwen`) to Fix Commit.
+    public static func defaultWriteBackend(from backends: [AgentBackendInfo], fallback: String = "agy") -> String {
+        let writable = writeCapableBackends(from: backends)
+        if let def = writable.first(where: { $0.isDefault && $0.available }) {
+            return def.id
+        }
+        if let avail = writable.first(where: \.available) {
+            return avail.id
+        }
+        if let first = writable.first {
+            return first.id
+        }
+        let cleanFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleanFallback.isEmpty || cleanFallback.lowercased() == "qwen") ? "agy" : cleanFallback
+    }
+
+    public static let supportedEffortOrder: [String] = ["off", "low", "medium", "high", "xhigh", "max"]
+
+    /// Short display label for a reasoning/thinking effort level (`Off`, `Low`, `Medium`, `High`, `XHigh`, `Max`).
     public static func shortEffortLabel(for effort: String) -> String {
         switch effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "off", "none": return "Off"
         case "low": return "Low"
         case "medium": return "Medium"
         case "high": return "High"
@@ -753,7 +776,7 @@ public enum WorkSessionQueueHelper {
             return (trimmed, nil)
         }
         let suffix = String(trimmed[trimmed.index(after: dashIdx)...]).lowercased()
-        guard supportedEffortOrder.contains(suffix) else {
+        guard suffix != "off" && supportedEffortOrder.contains(suffix) else {
             return (trimmed, nil)
         }
         return (String(trimmed[..<dashIdx]), suffix)
@@ -917,7 +940,8 @@ public enum WorkSessionQueueHelper {
         let cleanEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 
         let models = modelOptions(for: cleanBackend, in: backends)
-        if cleanBackend != "agy" {
+        let supportsModelEffort = (cleanBackend == "agy" || cleanBackend == "qwen" || models.contains(where: \.supportsEffort))
+        if !supportsModelEffort {
             return (cleanModel, "")
         }
         if models.isEmpty {
@@ -1002,7 +1026,7 @@ public enum WorkSessionQueueHelper {
         let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let cleanEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 
-        if cleanBackend == "agy" {
+        if cleanBackend == "agy" || cleanBackend == "qwen" {
             if cleanModel.isEmpty && cleanEffort.isEmpty {
                 return shortBackendLabel(for: cleanBackend)
             }

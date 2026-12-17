@@ -104,7 +104,7 @@ func TestAgentEditHTTPLifecycle(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &backendsResp); err != nil {
 		t.Fatal(err)
 	}
-	if backendsResp.DefaultBackend != "agy" || len(backendsResp.Backends) != 4 {
+	if backendsResp.DefaultBackend != "agy" || len(backendsResp.Backends) != len(agentedit.SupportedBackends) {
 		t.Fatalf("unexpected backends response: %+v", backendsResp)
 	}
 

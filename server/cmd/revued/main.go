@@ -40,6 +40,10 @@ func main() {
 	agentModel := flag.String("agent-model", "", "optional default model override for the coding agent")
 	agentEffort := flag.String("agent-effort", "", "optional default reasoning effort for Antigravity (low, medium, high, xhigh, max)")
 	agentTimeout := flag.Duration("agent-timeout", 10*time.Minute, "timeout per in-app agent edit job")
+	qwenURL := flag.String("qwen-url", agentedit.DefaultQwenURL, "loopback OpenAI-compatible Qwen endpoint URL for fast read-only Ask AI (empty disables)")
+	qwenKeyFile := flag.String("qwen-api-key-file", "", "optional path to local Qwen API key file (mode 0600; defaults to <state>/qwen.key if present; REVUE_QWEN_API_KEY overrides)")
+	qwenModel := flag.String("qwen-model", agentedit.DefaultQwenModel, "model ID served at -qwen-url")
+	qwenModelName := flag.String("qwen-model-name", agentedit.DefaultQwenModelName, "display name for -qwen-model in Revue")
 	whisperURL := flag.String("whisper-url", "http://127.0.0.1:8791", "loopback whisper-server URL for POST /v1/transcribe (empty disables)")
 	whisperModel := flag.String("whisper-model", "large-v3-turbo-q8_0", "display name of the whisper model served at -whisper-url")
 	flag.Parse()
@@ -95,9 +99,15 @@ func main() {
 	lspBroker := broker.NewBroker(*stateDir, *shellsDir)
 	defer lspBroker.Close()
 
+	qwenCfg, err := resolveQwenConfig(*stateDir, *qwenURL, *qwenKeyFile, *qwenModel, *qwenModelName)
+	if err != nil {
+		log.Fatalf("init qwen config: %v", err)
+	}
+
 	agentMgr, err := agentedit.NewManager(agentedit.Config{
 		StateDir:       *stateDir,
 		Reviews:        mgr,
+		Qwen:           qwenCfg,
 		DefaultBackend: *agentBackend,
 		DefaultModel:   *agentModel,
 		DefaultEffort:  *agentEffort,
@@ -129,7 +139,11 @@ func main() {
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	fmt.Printf("revued (Stage 2+Edit) listening on http://%s (state=%s, scan=%s, agent=%s, whisper=%s)\n", *listen, *stateDir, *scanRootsCSV, agentMgr.DefaultBackend(), strings.TrimSpace(*whisperURL))
+	qwenStatus := "disabled"
+	if qwenCfg.Enabled() {
+		qwenStatus = fmt.Sprintf("%s (%s)", qwenCfg.BaseURL, qwenCfg.ResolvedModel())
+	}
+	fmt.Printf("revued (Stage 2+Edit) listening on http://%s (state=%s, scan=%s, agent=%s, qwen=%s, whisper=%s)\n", *listen, *stateDir, *scanRootsCSV, agentMgr.DefaultBackend(), qwenStatus, strings.TrimSpace(*whisperURL))
 
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
@@ -160,6 +174,52 @@ func main() {
 		agentMgr.Shutdown(agentCtx)
 		agentCancel()
 	}
+}
+
+func resolveQwenConfig(stateDir, rawURL, rawKeyFile, rawModel, rawModelName string) (agentedit.QwenConfig, error) {
+	baseURL := strings.TrimSpace(rawURL)
+	if baseURL == "" {
+		return agentedit.QwenConfig{}, nil
+	}
+
+	apiKey := strings.TrimSpace(os.Getenv("REVUE_QWEN_API_KEY"))
+	keyFile := strings.TrimSpace(rawKeyFile)
+	explicitKeyFile := keyFile != ""
+	if apiKey == "" {
+		if keyFile == "" {
+			keyFile = filepath.Join(stateDir, "qwen.key")
+		}
+		fi, err := os.Stat(keyFile)
+		if err != nil {
+			if os.IsNotExist(err) && !explicitKeyFile {
+				// Default loopback llama-swap requires a key; disable cleanly on machines without qwen.key.
+				if baseURL == agentedit.DefaultQwenURL {
+					return agentedit.QwenConfig{}, nil
+				}
+				return agentedit.QwenConfig{
+					BaseURL:   baseURL,
+					Model:     strings.TrimSpace(rawModel),
+					ModelName: strings.TrimSpace(rawModelName),
+				}, nil
+			}
+			return agentedit.QwenConfig{}, fmt.Errorf("stat qwen api key file %s: %w", keyFile, err)
+		}
+		if fi.Mode().Perm()&0077 != 0 {
+			return agentedit.QwenConfig{}, fmt.Errorf("refusing qwen api key file %s with group/world permissions %o", keyFile, fi.Mode().Perm())
+		}
+		b, err := os.ReadFile(keyFile)
+		if err != nil {
+			return agentedit.QwenConfig{}, fmt.Errorf("read qwen api key file %s: %w", keyFile, err)
+		}
+		apiKey = strings.TrimSpace(string(b))
+	}
+
+	return agentedit.QwenConfig{
+		BaseURL:   baseURL,
+		APIKey:    apiKey,
+		Model:     strings.TrimSpace(rawModel),
+		ModelName: strings.TrimSpace(rawModelName),
+	}, nil
 }
 
 func splitCSV(s string) []string {

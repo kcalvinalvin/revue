@@ -51,6 +51,8 @@ struct AgentQuestionSheetView: View {
     @State private var questionText: String = ""
     @State private var followUpText: String = ""
     @State private var selectedBackend: String = "agy"
+    @State private var selectedModel: String = ""
+    @State private var selectedEffort: String = ""
     @State private var isSubmitting = false
     @State private var isCancelling = false
     @State private var busyJobActionID: String?
@@ -64,9 +66,15 @@ struct AgentQuestionSheetView: View {
     @State private var editingQueueItemID: String?
     @State private var editingQueueDraftText: String = ""
     @State private var editingQueueDraftBackend: String = "agy"
+    @State private var editingQueueDraftModel: String = ""
+    @State private var editingQueueDraftEffort: String = ""
     @State private var busyQueueItemID: String?
     @FocusState private var isComposerFocused: Bool
     @FocusState private var isFollowUpFocused: Bool
+
+    private static let askBackendDefaultsKey = "revue.askAI.preferredBackend"
+    private static let askModelDefaultsKey = "revue.askAI.preferredModel"
+    private static let askEffortDefaultsKey = "revue.askAI.preferredEffort"
 
     private static let codeQuickChips = [
         "Explain what this does",
@@ -147,8 +155,38 @@ struct AgentQuestionSheetView: View {
         _localExistingQuestions = State(initialValue: existingQuestions)
         _localEditJobs = State(initialValue: initialEditJobs)
         _lastFlushedForegroundGeneration = State(initialValue: AppForegroundObserver.shared.foregroundGeneration)
-        let preferred = initialQuestion?.backend ?? initialBackend
-        _selectedBackend = State(initialValue: preferred.isEmpty ? "agy" : preferred)
+
+        let savedBackend = UserDefaults.standard.string(forKey: Self.askBackendDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let savedModel = UserDefaults.standard.string(forKey: Self.askModelDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let savedEffort = UserDefaults.standard.string(forKey: Self.askEffortDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let resolvedBackend: String
+        let rawModel: String?
+        let rawEffort: String?
+        if let initialQuestion, !initialQuestion.backend.isEmpty {
+            resolvedBackend = initialQuestion.backend
+            rawModel = initialQuestion.turns.last?.model ?? initialQuestion.model
+            rawEffort = initialQuestion.turns.last?.effort ?? initialQuestion.effort
+        } else if !savedBackend.isEmpty,
+                  availableBackends.isEmpty || availableBackends.contains(where: { $0.id.caseInsensitiveCompare(savedBackend) == .orderedSame && $0.available }) {
+            resolvedBackend = savedBackend
+            rawModel = savedModel
+            rawEffort = savedEffort
+        } else {
+            resolvedBackend = initialBackend.isEmpty ? "agy" : initialBackend
+            rawModel = nil
+            rawEffort = nil
+        }
+
+        let norm = WorkSessionQueueHelper.normalizedSelection(
+            backend: resolvedBackend,
+            model: rawModel,
+            effort: rawEffort,
+            in: availableBackends
+        )
+        _selectedBackend = State(initialValue: resolvedBackend)
+        _selectedModel = State(initialValue: norm.model)
+        _selectedEffort = State(initialValue: norm.effort)
     }
 
     private var activeQuickChips: [String] {
@@ -180,6 +218,126 @@ struct AgentQuestionSheetView: View {
             AgentBackendInfo(id: "codex", name: "Codex CLI", binary: "codex", available: true, isDefault: false),
             AgentBackendInfo(id: "opencode", name: "OpenCode", binary: "opencode", available: true, isDefault: false),
         ]
+    }
+
+    private var fixBackendChoices: [AgentBackendInfo] {
+        let writable = WorkSessionQueueHelper.writeCapableBackends(from: backendChoices)
+        return writable.isEmpty ? backendChoices : writable
+    }
+
+    private var isSelectedBackendReadOnly: Bool {
+        if let info = WorkSessionQueueHelper.backendInfo(for: selectedBackend, in: backendChoices) {
+            return info.readOnly
+        }
+        return selectedBackend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "qwen"
+    }
+
+    private var effectiveFixBackend: String {
+        if isSelectedBackendReadOnly {
+            return WorkSessionQueueHelper.defaultWriteBackend(from: backendChoices, fallback: initialBackend)
+        }
+        return selectedBackend.isEmpty ? "agy" : selectedBackend
+    }
+
+    private var availableModelsForSelectedBackend: [AgentModelOption] {
+        WorkSessionQueueHelper.modelOptions(for: selectedBackend, in: backendChoices)
+    }
+
+    private var availableEffortsForSelectedBackend: [String] {
+        WorkSessionQueueHelper.availableEfforts(
+            backend: selectedBackend,
+            model: selectedModel,
+            in: backendChoices
+        )
+    }
+
+    private var activeEffortForSelectedBackend: String? {
+        WorkSessionQueueHelper.effectiveEffort(
+            backend: selectedBackend,
+            model: selectedModel,
+            effort: selectedEffort,
+            in: backendChoices
+        )
+    }
+
+    private func persistAskSelection(backend: String, model: String, effort: String) {
+        let defaults = UserDefaults.standard
+        defaults.set(backend, forKey: Self.askBackendDefaultsKey)
+        if model.isEmpty {
+            defaults.removeObject(forKey: Self.askModelDefaultsKey)
+        } else {
+            defaults.set(model, forKey: Self.askModelDefaultsKey)
+        }
+        if effort.isEmpty {
+            defaults.removeObject(forKey: Self.askEffortDefaultsKey)
+        } else {
+            defaults.set(effort, forKey: Self.askEffortDefaultsKey)
+        }
+    }
+
+    private func selectAskBackend(_ newBackend: String, persist: Bool = true) {
+        let clean = newBackend.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let changed = clean.caseInsensitiveCompare(selectedBackend) != .orderedSame
+        selectedBackend = clean
+        if changed {
+            if let info = WorkSessionQueueHelper.backendInfo(for: clean, in: backendChoices),
+               let defModel = info.defaultModel, !defModel.isEmpty {
+                let next = WorkSessionQueueHelper.selectModel(
+                    backend: clean,
+                    modelId: defModel,
+                    currentEffort: info.defaultEffort,
+                    in: backendChoices
+                )
+                selectedModel = next.model
+                selectedEffort = next.effort
+            } else {
+                selectedModel = ""
+                selectedEffort = ""
+            }
+        }
+        if persist {
+            persistAskSelection(backend: selectedBackend, model: selectedModel, effort: selectedEffort)
+        }
+    }
+
+    private func selectAskModel(_ newModelId: String) {
+        let next = WorkSessionQueueHelper.selectModel(
+            backend: selectedBackend,
+            modelId: newModelId,
+            currentEffort: selectedEffort,
+            in: backendChoices
+        )
+        selectedModel = next.model
+        selectedEffort = next.effort
+        persistAskSelection(backend: selectedBackend, model: selectedModel, effort: selectedEffort)
+    }
+
+    private func selectAskEffort(_ newEffort: String) {
+        let next = WorkSessionQueueHelper.selectEffort(
+            backend: selectedBackend,
+            currentModel: selectedModel,
+            newEffort: newEffort,
+            in: backendChoices
+        )
+        selectedModel = next.model
+        selectedEffort = next.effort
+        persistAskSelection(backend: selectedBackend, model: selectedModel, effort: selectedEffort)
+    }
+
+    private func resolvedAskRequestModelAndEffort() -> (model: String?, effort: String?) {
+        var pair = WorkSessionQueueHelper.requestModelAndEffort(
+            backend: selectedBackend,
+            model: selectedModel,
+            effort: selectedEffort,
+            in: backendChoices
+        )
+        if selectedBackend.lowercased() == "qwen",
+           pair.effort == nil,
+           let active = activeEffortForSelectedBackend {
+            pair.effort = active
+        }
+        return pair
     }
 
     private var navigationTitleText: String {
@@ -241,10 +399,9 @@ struct AgentQuestionSheetView: View {
     }
 
     private func currentBackendDisplayName() -> String {
-        if let match = backendChoices.first(where: { $0.id == selectedBackend }) {
-            return match.id
-        }
-        return selectedBackend.isEmpty ? "agy" : selectedBackend
+        let targetId = (composerMode == .fix) ? effectiveFixBackend : selectedBackend
+        let label = WorkSessionQueueHelper.shortBackendLabel(for: targetId)
+        return label.isEmpty ? "agy" : label
     }
 
     var body: some View {
@@ -667,21 +824,93 @@ struct AgentQuestionSheetView: View {
     }
 
     private var backendSelector: some View {
-        HStack {
-            Label("Agent", systemImage: "questionmark.bubble")
-                .font(.subheadline.weight(.semibold))
-            Spacer()
-            Picker("Agent", selection: $selectedBackend) {
-                ForEach(backendChoices) { backend in
-                    let label = backend.available ? backend.name : "\(backend.name) (missing)"
-                    Text(label).tag(backend.id)
+        let backendBinding = Binding<String>(
+            get: { selectedBackend },
+            set: { selectAskBackend($0) }
+        )
+        let models = availableModelsForSelectedBackend
+        let efforts = availableEffortsForSelectedBackend
+        let currentEffort = activeEffortForSelectedBackend ?? efforts.first ?? ""
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Agent", systemImage: "questionmark.bubble")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Picker("Agent", selection: backendBinding) {
+                    ForEach(backendChoices) { backend in
+                        let label = backend.available ? backend.name : "\(backend.name) (missing)"
+                        Text(label).tag(backend.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("revue.question.backendPicker")
+            }
+
+            if models.count > 1 {
+                let resolvedModelId = WorkSessionQueueHelper.resolvedModelOption(
+                    backend: selectedBackend,
+                    model: selectedModel,
+                    in: backendChoices
+                )?.id ?? models.first?.id ?? ""
+                let modelBinding = Binding<String>(
+                    get: { resolvedModelId },
+                    set: { selectAskModel($0) }
+                )
+                Divider()
+                HStack {
+                    Label("Model", systemImage: "cpu")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Picker("Model", selection: modelBinding) {
+                        ForEach(models) { opt in
+                            Text(opt.name).tag(opt.id)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .accessibilityIdentifier("revue.question.modelPicker")
                 }
             }
-            .pickerStyle(.menu)
-            .accessibilityIdentifier("revue.question.backendPicker")
+
+            if !efforts.isEmpty {
+                let effortBinding = Binding<String>(
+                    get: { currentEffort },
+                    set: { selectAskEffort($0) }
+                )
+                Divider()
+                HStack(spacing: 10) {
+                    Label(
+                        "Thinking",
+                        systemImage: currentEffort == "off" ? "bolt.fill" : "brain"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(currentEffort == "off" ? Color.indigo : Color.primary)
+                    Spacer(minLength: 8)
+                    if efforts.count <= 4 {
+                        Picker("Thinking", selection: effortBinding) {
+                            ForEach(efforts, id: \.self) { eff in
+                                Text(WorkSessionQueueHelper.shortEffortLabel(for: eff))
+                                    .tag(eff)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 260)
+                        .accessibilityIdentifier("revue.question.effortPicker")
+                    } else {
+                        Picker("Thinking", selection: effortBinding) {
+                            ForEach(efforts, id: \.self) { eff in
+                                Text(WorkSessionQueueHelper.shortEffortLabel(for: eff))
+                                    .tag(eff)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier("revue.question.effortPicker")
+                    }
+                }
+            }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 10)
         .background(Color(uiColor: .secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
@@ -710,7 +939,18 @@ struct AgentQuestionSheetView: View {
                     speech.stopRecording()
                     activeQuestion = item
                     composerMode = .ask
-                    selectedBackend = item.backend.isEmpty ? selectedBackend : item.backend
+                    let nextBackend = item.backend.isEmpty ? selectedBackend : item.backend
+                    let nextModel = item.turns.last?.model ?? item.model
+                    let nextEffort = item.turns.last?.effort ?? item.effort
+                    let norm = WorkSessionQueueHelper.normalizedSelection(
+                        backend: nextBackend,
+                        model: nextModel,
+                        effort: nextEffort,
+                        in: backendChoices
+                    )
+                    selectedBackend = nextBackend
+                    selectedModel = norm.model
+                    selectedEffort = norm.effort
                     submitError = nil
                     queueFeedbackMessage = nil
                 } label: {
@@ -1013,7 +1253,14 @@ struct AgentQuestionSheetView: View {
                         .background(Color.indigo.opacity(0.24))
                         .foregroundStyle(.indigo)
                         .clipShape(RoundedRectangle(cornerRadius: 4))
-                    Text(turn.backend)
+                    Text(
+                        WorkSessionQueueHelper.displayTurnAttribution(
+                            backend: turn.backend,
+                            model: turn.model,
+                            effort: turn.effort,
+                            in: backendChoices
+                        )
+                    )
                         .font(.system(.caption2, design: .monospaced).weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -1537,10 +1784,27 @@ struct AgentQuestionSheetView: View {
                 )
 
             HStack(spacing: 8) {
+                let draftBackendChoices = (item.itemKind == "edit") ? fixBackendChoices : backendChoices
                 Menu {
-                    ForEach(backendChoices) { backend in
+                    ForEach(draftBackendChoices) { backend in
                         Button {
+                            let changed = backend.id.caseInsensitiveCompare(editingQueueDraftBackend) != .orderedSame
                             editingQueueDraftBackend = backend.id
+                            if changed {
+                                if let defModel = backend.defaultModel, !defModel.isEmpty {
+                                    let next = WorkSessionQueueHelper.selectModel(
+                                        backend: backend.id,
+                                        modelId: defModel,
+                                        currentEffort: backend.defaultEffort,
+                                        in: backendChoices
+                                    )
+                                    editingQueueDraftModel = next.model
+                                    editingQueueDraftEffort = next.effort
+                                } else {
+                                    editingQueueDraftModel = ""
+                                    editingQueueDraftEffort = ""
+                                }
+                            }
                         } label: {
                             let label = backend.available ? backend.name : "\(backend.name) (missing)"
                             if backend.id == editingQueueDraftBackend {
@@ -1552,7 +1816,7 @@ struct AgentQuestionSheetView: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(editingQueueDraftBackend)
+                        Text(WorkSessionQueueHelper.shortBackendLabel(for: editingQueueDraftBackend))
                             .font(.system(.caption2, design: .monospaced).weight(.semibold))
                         Image(systemName: "chevron.up.chevron.down")
                             .font(.system(size: 8, weight: .semibold))
@@ -1562,6 +1826,59 @@ struct AgentQuestionSheetView: View {
                     .background(Color(uiColor: .secondarySystemBackground))
                     .foregroundStyle(.secondary)
                     .clipShape(Capsule())
+                }
+
+                if item.itemKind == "turn" {
+                    let draftEfforts = WorkSessionQueueHelper.availableEfforts(
+                        backend: editingQueueDraftBackend,
+                        model: editingQueueDraftModel,
+                        in: backendChoices
+                    )
+                    let activeDraftEffort = WorkSessionQueueHelper.effectiveEffort(
+                        backend: editingQueueDraftBackend,
+                        model: editingQueueDraftModel,
+                        effort: editingQueueDraftEffort,
+                        in: backendChoices
+                    )
+                    if !draftEfforts.isEmpty, let activeDraftEffort {
+                        Menu {
+                            Section("Thinking") {
+                                ForEach(draftEfforts, id: \.self) { eff in
+                                    Button {
+                                        let next = WorkSessionQueueHelper.selectEffort(
+                                            backend: editingQueueDraftBackend,
+                                            currentModel: editingQueueDraftModel,
+                                            newEffort: eff,
+                                            in: backendChoices
+                                        )
+                                        editingQueueDraftModel = next.model
+                                        editingQueueDraftEffort = next.effort
+                                    } label: {
+                                        let title = WorkSessionQueueHelper.shortEffortLabel(for: eff)
+                                        if eff == activeDraftEffort {
+                                            Label(title, systemImage: "checkmark")
+                                        } else {
+                                            Text(title)
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: activeDraftEffort == "off" ? "bolt.fill" : "brain")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text(WorkSessionQueueHelper.shortEffortLabel(for: activeDraftEffort))
+                                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 7.5, weight: .semibold))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Color(uiColor: .secondarySystemBackground))
+                            .foregroundStyle(.secondary)
+                            .clipShape(Capsule())
+                        }
+                    }
                 }
 
                 Spacer()
@@ -1677,13 +1994,16 @@ struct AgentQuestionSheetView: View {
 
                 Spacer()
 
+                let menuChoices = isFixMode ? fixBackendChoices : backendChoices
+                let currentMenuBackend = isFixMode ? effectiveFixBackend : selectedBackend
+
                 Menu {
-                    ForEach(backendChoices) { backend in
+                    ForEach(menuChoices) { backend in
                         Button {
-                            selectedBackend = backend.id
+                            selectAskBackend(backend.id, persist: !isFixMode)
                         } label: {
                             let label = backend.available ? backend.name : "\(backend.name) (missing)"
-                            if backend.id == selectedBackend {
+                            if backend.id.caseInsensitiveCompare(currentMenuBackend) == .orderedSame {
                                 Label(label, systemImage: "checkmark")
                             } else {
                                 Text(label)
@@ -1704,6 +2024,46 @@ struct AgentQuestionSheetView: View {
                     .clipShape(Capsule())
                 }
                 .accessibilityIdentifier("revue.question.chatBackendMenu")
+
+                if !isFixMode,
+                   !availableEffortsForSelectedBackend.isEmpty,
+                   let activeEff = activeEffortForSelectedBackend {
+                    Menu {
+                        Section("Thinking") {
+                            ForEach(availableEffortsForSelectedBackend, id: \.self) { eff in
+                                Button {
+                                    selectAskEffort(eff)
+                                } label: {
+                                    let title = WorkSessionQueueHelper.shortEffortLabel(for: eff)
+                                    if eff == activeEff {
+                                        Label(title, systemImage: "checkmark")
+                                    } else {
+                                        Text(title)
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: activeEff == "off" ? "bolt.fill" : "brain")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(WorkSessionQueueHelper.shortEffortLabel(for: activeEff))
+                                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            activeEff == "off"
+                                ? Color.indigo.opacity(0.16)
+                                : Color(uiColor: .secondarySystemBackground)
+                        )
+                        .foregroundStyle(activeEff == "off" ? Color.indigo : Color.secondary)
+                        .clipShape(Capsule())
+                    }
+                    .accessibilityIdentifier("revue.question.chatEffortMenu")
+                }
             }
             .padding(.horizontal, 16)
 
@@ -1921,7 +2281,7 @@ struct AgentQuestionSheetView: View {
         isComposerFocused = false
         isSubmitting = true
         submitError = nil
-        let backend = selectedBackend
+        let backend = effectiveFixBackend
         let rawHead = getExpectedHeadSha?() ?? ""
         let expectedHead = QuestionThreadTimeline.effectiveExpectedHeadSha(
             currentHeadSha: rawHead,
@@ -1956,6 +2316,7 @@ struct AgentQuestionSheetView: View {
         isSubmitting = true
         submitError = nil
         let backend = selectedBackend
+        let reqModelEffort = resolvedAskRequestModelAndEffort()
         Task {
             defer { isSubmitting = false }
             do {
@@ -1963,6 +2324,8 @@ struct AgentQuestionSheetView: View {
                     try await api.startQuestion(
                         reviewId: reviewId,
                         backend: backend,
+                        model: reqModelEffort.model,
+                        effort: reqModelEffort.effort,
                         anchor: anchor,
                         question: text
                     )
@@ -1991,6 +2354,7 @@ struct AgentQuestionSheetView: View {
         queueFeedbackMessage = nil
         pendingFollowUpRecovery = nil
         let backend = selectedBackend
+        let reqModelEffort = resolvedAskRequestModelAndEffort()
         let questionID = q.id
         let previousTurnCount = q.turns.count
         Task {
@@ -2001,6 +2365,8 @@ struct AgentQuestionSheetView: View {
                         reviewId: reviewId,
                         questionId: questionID,
                         backend: backend,
+                        model: reqModelEffort.model,
+                        effort: reqModelEffort.effort,
                         question: text
                     )
                 }
@@ -2040,7 +2406,7 @@ struct AgentQuestionSheetView: View {
         isSubmitting = true
         submitError = nil
         queueFeedbackMessage = nil
-        let backend = selectedBackend
+        let backend = effectiveFixBackend
         let questionID = q.id
         let targetSha = q.targetSha
         let rawHead = getExpectedHeadSha?() ?? ""
@@ -2084,7 +2450,23 @@ struct AgentQuestionSheetView: View {
     private func beginEditingQueueItem(_ item: QueuedThreadItem) {
         editingQueueItemID = item.id
         editingQueueDraftText = item.text
-        editingQueueDraftBackend = item.backend.isEmpty ? selectedBackend : item.backend
+        let rawBackend = item.backend.isEmpty ? selectedBackend : item.backend
+        if item.itemKind == "edit",
+           WorkSessionQueueHelper.backendInfo(for: rawBackend, in: backendChoices)?.readOnly == true {
+            editingQueueDraftBackend = WorkSessionQueueHelper.defaultWriteBackend(from: backendChoices, fallback: initialBackend)
+            editingQueueDraftModel = ""
+            editingQueueDraftEffort = ""
+        } else {
+            editingQueueDraftBackend = rawBackend
+            let norm = WorkSessionQueueHelper.normalizedSelection(
+                backend: rawBackend,
+                model: item.model,
+                effort: item.effort,
+                in: backendChoices
+            )
+            editingQueueDraftModel = norm.model
+            editingQueueDraftEffort = norm.effort
+        }
         submitError = nil
     }
 
@@ -2092,6 +2474,22 @@ struct AgentQuestionSheetView: View {
         let trimmed = editingQueueDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let draftBackend = editingQueueDraftBackend
+        var draftReq = WorkSessionQueueHelper.requestModelAndEffort(
+            backend: draftBackend,
+            model: editingQueueDraftModel,
+            effort: editingQueueDraftEffort,
+            in: backendChoices
+        )
+        if draftBackend.lowercased() == "qwen",
+           draftReq.effort == nil,
+           let active = WorkSessionQueueHelper.effectiveEffort(
+               backend: draftBackend,
+               model: editingQueueDraftModel,
+               effort: editingQueueDraftEffort,
+               in: backendChoices
+           ) {
+            draftReq.effort = active
+        }
         busyQueueItemID = item.id
         submitError = nil
         let qID = q.id
@@ -2105,7 +2503,9 @@ struct AgentQuestionSheetView: View {
                         questionId: qID,
                         turnId: turn.id,
                         question: trimmed,
-                        backend: draftBackend
+                        backend: draftBackend,
+                        model: draftReq.model,
+                        effort: draftReq.effort
                     )
                     if activeQuestion?.id == updated.id {
                         activeQuestion = updated
@@ -2539,7 +2939,8 @@ struct AgentQuestionSheetView: View {
             guard qRunning || hasInFlightJobs else { return }
 
             let anyActive = (curQ?.isActivelyRunning == true) || localEditJobs.contains(where: \.isActivelyRunning)
-            let baseNs: UInt64 = anyActive ? 1_200_000_000 : 2_500_000_000
+            let isFastLocalQwenActive = curQ?.turns.contains(where: { $0.isActivelyRunning && $0.backend.lowercased() == "qwen" }) == true
+            let baseNs: UInt64 = isFastLocalQwenActive ? 400_000_000 : (anyActive ? 1_200_000_000 : 2_500_000_000)
             let delayNs = PollBackoffPolicy.delayNanoseconds(
                 baseNs: baseNs,
                 consecutiveFailures: consecutiveFailures,

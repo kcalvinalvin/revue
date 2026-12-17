@@ -127,6 +127,7 @@ type Config struct {
 	Reviews        *review.Manager
 	Runner         Runner
 	DetachedRunner *DetachedRunner
+	Qwen           QwenConfig
 	ModelCatalog   ModelCatalog
 	DefaultBackend string
 	DefaultModel   string
@@ -141,6 +142,7 @@ type Manager struct {
 	reviews        *review.Manager
 	runner         Runner
 	detached       *DetachedRunner
+	qwenRunner     *QwenRunner
 	modelCatalog   ModelCatalog
 	defaultBackend string
 	defaultModel   string
@@ -216,6 +218,10 @@ func NewManager(cfg Config) (*Manager, error) {
 	if runner == nil {
 		runner = CLIRunner{}
 	}
+	var qwenRunner *QwenRunner
+	if cfg.Qwen.Enabled() {
+		qwenRunner = NewQwenRunner(cfg.Qwen)
+	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
@@ -226,6 +232,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		reviews:               cfg.Reviews,
 		runner:                runner,
 		detached:              detached,
+		qwenRunner:            qwenRunner,
 		modelCatalog:          modelCatalog,
 		defaultBackend:        defBackend,
 		defaultModel:          defModel,
@@ -435,7 +442,7 @@ func (m *Manager) Backends() []BackendInfo {
 
 // BackendsWithRefresh lists all supported coding agent CLIs and discovers available models/efforts.
 func (m *Manager) BackendsWithRefresh(ctx context.Context, forceRefresh bool) []BackendInfo {
-	return listBackendsWithCatalog(ctx, m.defaultBackend, m.defaultModel, m.defaultEffort, m.modelCatalog, forceRefresh)
+	return listBackendsWithCatalog(ctx, m.defaultBackend, m.defaultModel, m.defaultEffort, m.modelCatalog, m.qwenRunner.Config(), forceRefresh)
 }
 
 // DefaultBackend returns the configured default backend ID (e.g. "agy").
@@ -458,6 +465,9 @@ func (m *Manager) StartEdit(ctx context.Context, reviewID string, req StartEditR
 	backend, err := NormalizeBackend(req.Backend, m.defaultBackend)
 	if err != nil {
 		return Job{}, err
+	}
+	if IsReadOnlyBackend(backend) {
+		return Job{}, fmt.Errorf("backend %q is read-only and only supports Ask AI questions", backend)
 	}
 	model := strings.TrimSpace(req.Model)
 	if model == "" && backend == m.defaultBackend {

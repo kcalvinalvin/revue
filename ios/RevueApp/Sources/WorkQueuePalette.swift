@@ -76,6 +76,10 @@ struct T3AgentBackendGlyph: View {
             switch normalized {
             case "agy":
                 antigravityMark
+            case "qwen":
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: size * 0.85, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.62, green: 0.48, blue: 0.98))
             case "claude":
                 Image(systemName: "sun.max.fill")
                     .font(.system(size: size * 0.85, weight: .semibold))
@@ -571,7 +575,7 @@ struct T3AgentModelMenu: View {
     }
 
     private var otherBackends: [AgentBackendInfo] {
-        backendChoices.filter { $0.id.lowercased() != "agy" }
+        WorkSessionQueueHelper.writeCapableBackends(from: backendChoices).filter { $0.id.lowercased() != "agy" }
     }
 
     private var buttonTitle: String {
@@ -672,7 +676,7 @@ struct T3AgentModelMenu: View {
     }
 
     private var fallbackBackendsSection: some View {
-        ForEach(backendChoices) { backend in
+        ForEach(WorkSessionQueueHelper.writeCapableBackends(from: backendChoices)) { backend in
             Button {
                 let changed = backend.id.caseInsensitiveCompare(selectedBackend) != .orderedSame
                 let nextModel = changed ? "" : selectedModel

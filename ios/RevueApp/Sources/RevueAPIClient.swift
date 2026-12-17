@@ -61,18 +61,30 @@ final class RevueAPIClient: Sendable {
     }
 
     func listReviews() async throws -> [ReviewSummary] {
-        let req = URLRequest(url: try makeURL("/v1/reviews"), timeoutInterval: 15)
+        let req = URLRequest(
+            url: try makeURL("/v1/reviews"),
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 15
+        )
         let resp = try await decode(ReviewListResponse.self, from: req)
         return resp.reviews
     }
 
     func loadReview(id: String) async throws -> ReviewDetail {
-        let req = URLRequest(url: try makeURL("/v1/reviews/\(id)"), timeoutInterval: 30)
+        let req = URLRequest(
+            url: try makeURL("/v1/reviews/\(id)"),
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 30
+        )
         return try await decode(ReviewDetail.self, from: req)
     }
 
     func listCompareTargets(reviewId: String) async throws -> CompareTargetsResponse {
-        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/compare-targets"), timeoutInterval: 20)
+        let req = URLRequest(
+            url: try makeURL("/v1/reviews/\(reviewId)/compare-targets"),
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 20
+        )
         return try await decode(CompareTargetsResponse.self, from: req)
     }
 
@@ -82,7 +94,7 @@ final class RevueAPIClient: Sendable {
             query.append(URLQueryItem(name: "direct", value: "true"))
         }
         let url = try makeURL("/v1/reviews/\(reviewId)/compare", query: query)
-        let req = URLRequest(url: url, timeoutInterval: 45)
+        let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
         return try await decode(ReviewCompareResponse.self, from: req)
     }
 
@@ -186,7 +198,11 @@ final class RevueAPIClient: Sendable {
         if let remoteBranch, !remoteBranch.isEmpty {
             query.append(URLQueryItem(name: "remoteBranch", value: remoteBranch))
         }
-        let req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/push-status", query: query), timeoutInterval: 20)
+        let req = URLRequest(
+            url: try makeURL("/v1/reviews/\(reviewId)/push-status", query: query),
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 20
+        )
         return try await decode(PushStatus.self, from: req)
     }
 
@@ -528,6 +544,8 @@ final class RevueAPIClient: Sendable {
     func startQuestion(
         reviewId: String,
         backend: String?,
+        model: String? = nil,
+        effort: String? = nil,
         anchor: LineCommentAnchor,
         question: String
     ) async throws -> AgentQuestion {
@@ -537,6 +555,8 @@ final class RevueAPIClient: Sendable {
         struct StartQuestionBody: Encodable {
             let commitSha: String
             let backend: String?
+            let model: String?
+            let effort: String?
             let filePath: String?
             let line: Int?
             let oldLine: Int?
@@ -549,6 +569,8 @@ final class RevueAPIClient: Sendable {
         let body = StartQuestionBody(
             commitSha: anchor.commitSha,
             backend: backend,
+            model: model,
+            effort: effort,
             filePath: anchor.isCommitLevel ? nil : anchor.filePath,
             line: anchor.isCommitLevel ? nil : anchor.line,
             oldLine: anchor.oldLine,
@@ -571,6 +593,8 @@ final class RevueAPIClient: Sendable {
         reviewId: String,
         questionId: String,
         backend: String?,
+        model: String? = nil,
+        effort: String? = nil,
         question: String
     ) async throws -> AgentQuestion {
         var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)/followup"), timeoutInterval: 20)
@@ -578,9 +602,16 @@ final class RevueAPIClient: Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         struct FollowUpBody: Encodable {
             let backend: String?
+            let model: String?
+            let effort: String?
             let question: String
         }
-        req.httpBody = try JSONEncoder().encode(FollowUpBody(backend: backend, question: question))
+        req.httpBody = try JSONEncoder().encode(FollowUpBody(
+            backend: backend,
+            model: model,
+            effort: effort,
+            question: question
+        ))
         return try await decode(AgentQuestion.self, from: req)
     }
 
@@ -621,7 +652,9 @@ final class RevueAPIClient: Sendable {
         questionId: String,
         turnId: String,
         question: String?,
-        backend: String? = nil
+        backend: String? = nil,
+        model: String? = nil,
+        effort: String? = nil
     ) async throws -> AgentQuestion {
         var req = URLRequest(url: try makeURL("/v1/reviews/\(reviewId)/questions/\(questionId)/turns/\(turnId)"), timeoutInterval: 15)
         req.httpMethod = "PATCH"
@@ -629,8 +662,15 @@ final class RevueAPIClient: Sendable {
         struct UpdateTurnBody: Encodable {
             let question: String?
             let backend: String?
+            let model: String?
+            let effort: String?
         }
-        req.httpBody = try JSONEncoder().encode(UpdateTurnBody(question: question, backend: backend))
+        req.httpBody = try JSONEncoder().encode(UpdateTurnBody(
+            question: question,
+            backend: backend,
+            model: model,
+            effort: effort
+        ))
         return try await decode(AgentQuestion.self, from: req)
     }
 

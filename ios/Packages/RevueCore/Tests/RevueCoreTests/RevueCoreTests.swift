@@ -5442,6 +5442,122 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(reloaded, decoded)
     }
 
+    func testQwenLocalReadOnlyBackendAndThinkingEffortControls() throws {
+        let json = """
+        {
+          "defaultBackend": "agy",
+          "backends": [
+            {
+              "id": "agy",
+              "name": "Antigravity (agy)",
+              "binary": "/usr/bin/agy",
+              "available": true,
+              "isDefault": true,
+              "defaultModel": "gemini-4-neon",
+              "defaultEffort": "high",
+              "models": [
+                {"id": "gemini-4-neon", "name": "Gemini 4 Neon", "efforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "high"}
+              ]
+            },
+            {
+              "id": "qwen",
+              "name": "Qwen Local",
+              "binary": "http://127.0.0.1:8000",
+              "available": true,
+              "isDefault": false,
+              "readOnly": true,
+              "defaultModel": "qwen4-35b-a3b-uncensored",
+              "defaultEffort": "off",
+              "models": [
+                {"id": "qwen4-35b-a3b-uncensored", "name": "Qwen4 35B-A3B", "efforts": ["off", "low", "high", "xhigh"], "defaultEffort": "off"}
+              ]
+            },
+            {
+              "id": "claude",
+              "name": "Claude Code",
+              "binary": "/usr/bin/claude",
+              "available": true,
+              "isDefault": false
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(AgentBackendsResponse.self, from: Data(json.utf8))
+        let backends = decoded.backends
+        XCTAssertEqual(backends.count, 3)
+
+        let qwen = try XCTUnwrap(WorkSessionQueueHelper.backendInfo(for: "qwen", in: backends))
+        XCTAssertTrue(qwen.readOnly)
+        XCTAssertTrue(qwen.available)
+        XCTAssertEqual(qwen.defaultEffort, "off")
+        XCTAssertEqual(qwen.models.first?.efforts, ["off", "low", "high", "xhigh"])
+
+        // Write-capable filtering excludes read-only Qwen and resolves default write backend to agy.
+        let writable = WorkSessionQueueHelper.writeCapableBackends(from: backends)
+        XCTAssertEqual(writable.map(\.id), ["agy", "claude"])
+        XCTAssertEqual(WorkSessionQueueHelper.defaultWriteBackend(from: backends), "agy")
+
+        // Thinking effort selection and request payloads for Qwen (including explicit "off").
+        XCTAssertEqual(
+            WorkSessionQueueHelper.effectiveEffort(backend: "qwen", model: "", effort: "", in: backends),
+            "off"
+        )
+        let selOff = WorkSessionQueueHelper.selectEffort(backend: "qwen", currentModel: "", newEffort: "off", in: backends)
+        XCTAssertEqual(selOff.model, "qwen4-35b-a3b-uncensored")
+        XCTAssertEqual(selOff.effort, "off")
+        let reqOff = WorkSessionQueueHelper.requestModelAndEffort(backend: "qwen", model: selOff.model, effort: selOff.effort, in: backends)
+        XCTAssertEqual(reqOff.model, "qwen4-35b-a3b-uncensored")
+        XCTAssertEqual(reqOff.effort, "off")
+
+        let selHigh = WorkSessionQueueHelper.selectEffort(backend: "qwen", currentModel: selOff.model, newEffort: "high", in: backends)
+        XCTAssertEqual(selHigh.effort, "high")
+        XCTAssertEqual(
+            WorkSessionQueueHelper.displayTurnAttribution(backend: "qwen", model: selHigh.model, effort: selHigh.effort, in: backends),
+            "Qwen4 35B-A3B · High"
+        )
+        XCTAssertEqual(
+            WorkSessionQueueHelper.displayTurnAttribution(backend: "qwen", model: selOff.model, effort: "off", in: backends),
+            "Qwen4 35B-A3B · Off"
+        )
+        XCTAssertEqual(WorkSessionQueueHelper.shortEffortLabel(for: "off"), "Off")
+        XCTAssertEqual(WorkSessionQueueHelper.shortBackendLabel(for: "qwen"), "Qwen")
+
+        // AgentQuestion + AgentQuestionTurn decode effort cleanly.
+        let qJSON = """
+        {
+          "id": "q_1",
+          "reviewId": "rev_1",
+          "backend": "qwen",
+          "model": "qwen4-35b-a3b-uncensored",
+          "effort": "low",
+          "targetSha": "abcdef1234567890",
+          "targetShortSha": "abcdef1234",
+          "side": "commit",
+          "question": "Explain this diff",
+          "status": "succeeded",
+          "turns": [
+            {
+              "id": "t_1",
+              "question": "Explain this diff",
+              "answer": "It updates config.",
+              "backend": "qwen",
+              "model": "qwen4-35b-a3b-uncensored",
+              "effort": "low",
+              "status": "succeeded",
+              "createdAt": "2026-12-17T03:00:00Z"
+            }
+          ],
+          "createdAt": "2026-12-17T03:00:00Z",
+          "updatedAt": "2026-12-17T03:00:01Z"
+        }
+        """
+        let q = try JSONDecoder().decode(AgentQuestion.self, from: Data(qJSON.utf8))
+        XCTAssertEqual(q.backend, "qwen")
+        XCTAssertEqual(q.effort, "low")
+        XCTAssertEqual(q.turns.first?.effort, "low")
+    }
+
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -5493,5 +5609,6 @@ final class RevueCoreTests: XCTestCase {
         ("testInterHunkSectionSuppressesVisibleUpperHeadingAndPreservesHiddenHeadings", testInterHunkSectionSuppressesVisibleUpperHeadingAndPreservesHiddenHeadings),
         ("testSidebarSwipePhysicsDirectionThresholdsAndCommitDecisions", testSidebarSwipePhysicsDirectionThresholdsAndCommitDecisions),
         ("testAntigravityModelAndEffortDecodingSelectionClampingAndAttribution", testAntigravityModelAndEffortDecodingSelectionClampingAndAttribution),
+        ("testQwenLocalReadOnlyBackendAndThinkingEffortControls", testQwenLocalReadOnlyBackendAndThinkingEffortControls),
     ]
 }

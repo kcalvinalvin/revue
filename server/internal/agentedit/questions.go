@@ -37,6 +37,7 @@ type QuestionTurn struct {
 	Answer      string   `json:"answer,omitempty"`
 	Backend     string   `json:"backend"`
 	Model       string   `json:"model,omitempty"`
+	Effort      string   `json:"effort,omitempty"`
 	Status      string   `json:"status"` // queued, running, succeeded, failed, cancelled
 	Stage       string   `json:"stage,omitempty"`
 	Progress    []string `json:"progress,omitempty"`
@@ -56,6 +57,7 @@ type Question struct {
 	Branch         string         `json:"branch"`
 	Backend        string         `json:"backend"`
 	Model          string         `json:"model,omitempty"`
+	Effort         string         `json:"effort,omitempty"`
 	TargetSHA      string         `json:"targetSha"`
 	TargetShortSHA string         `json:"targetShortSha"`
 	TargetSubject  string         `json:"targetSubject"`
@@ -95,6 +97,7 @@ type StartQuestionRequest struct {
 	CommitSHA string `json:"commitSha,omitempty"`
 	Backend   string `json:"backend,omitempty"`
 	Model     string `json:"model,omitempty"`
+	Effort    string `json:"effort,omitempty"`
 	FilePath  string `json:"filePath,omitempty"`
 	Line      int    `json:"line,omitempty"`
 	OldLine   int    `json:"oldLine,omitempty"`
@@ -109,6 +112,7 @@ type StartQuestionRequest struct {
 type FollowUpQuestionRequest struct {
 	Backend  string `json:"backend,omitempty"`
 	Model    string `json:"model,omitempty"`
+	Effort   string `json:"effort,omitempty"`
 	Question string `json:"question"`
 }
 
@@ -120,6 +124,46 @@ type FixFromQuestionRequest struct {
 	Backend         string `json:"backend,omitempty"`
 	Model           string `json:"model,omitempty"`
 	Instruction     string `json:"instruction,omitempty"`
+}
+
+func (m *Manager) resolveQuestionModelAndEffort(
+	backend string,
+	rawModel string,
+	rawEffort string,
+	fallbackModel string,
+	fallbackEffort string,
+	inheritFallback bool,
+) (string, string, error) {
+	if backend == "qwen" {
+		if m.qwenRunner == nil || !m.qwenRunner.Config().Enabled() {
+			if _, isCLI := m.runner.(CLIRunner); isCLI {
+				return "", "", fmt.Errorf("qwen local backend is not configured (set -qwen-url and -qwen-api-key-file or REVUE_QWEN_API_KEY)")
+			}
+		}
+		model, err := ValidateModelName(rawModel)
+		if err != nil {
+			return "", "", err
+		}
+		if model == "" && inheritFallback {
+			model = strings.TrimSpace(fallbackModel)
+		}
+		if model == "" && m.qwenRunner != nil && m.qwenRunner.Config().Enabled() {
+			model = m.qwenRunner.Config().ResolvedModel()
+		}
+		if model == "" {
+			model = DefaultQwenModel
+		}
+		effInput := strings.TrimSpace(rawEffort)
+		if effInput == "" && inheritFallback {
+			effInput = strings.TrimSpace(fallbackEffort)
+		}
+		effort, err := NormalizeQwenEffort(effInput)
+		if err != nil {
+			return "", "", err
+		}
+		return model, effort, nil
+	}
+	return m.resolveSessionModelAndEffort(backend, rawModel, rawEffort, fallbackModel, fallbackEffort, inheritFallback)
 }
 
 // StartQuestion persists a read-only Question and asynchronously invokes the selected agent in an isolated worktree.
@@ -141,9 +185,9 @@ func (m *Manager) StartQuestion(ctx context.Context, reviewID string, req StartQ
 	if err != nil {
 		return Question{}, err
 	}
-	model := strings.TrimSpace(req.Model)
-	if model == "" && backend == m.defaultBackend {
-		model = m.defaultModel
+	model, effort, err := m.resolveQuestionModelAndEffort(backend, req.Model, req.Effort, "", "", true)
+	if err != nil {
+		return Question{}, err
 	}
 
 	repoKey := filepath.Clean(reg.RepoPath)
@@ -186,6 +230,7 @@ func (m *Manager) StartQuestion(ctx context.Context, reviewID string, req StartQ
 		Question:    qText,
 		Backend:     backend,
 		Model:       model,
+		Effort:      effort,
 		Status:      "running",
 		Stage:       "preparing",
 		Progress:    []string{startMsg},
@@ -200,6 +245,7 @@ func (m *Manager) StartQuestion(ctx context.Context, reviewID string, req StartQ
 		Branch:         reg.Branch,
 		Backend:        backend,
 		Model:          model,
+		Effort:         effort,
 		TargetSHA:      targetSHA,
 		TargetShortSHA: shortSHA(targetSHA),
 		TargetSubject:  meta.Subject,
@@ -285,12 +331,17 @@ func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, 
 	if err != nil {
 		return Question{}, err
 	}
-	model := strings.TrimSpace(req.Model)
-	if model == "" && backend == existing.Backend {
-		model = existing.Model
-	}
-	if model == "" && backend == m.defaultBackend {
-		model = m.defaultModel
+	inheritFallback := backend == existing.Backend
+	model, effort, err := m.resolveQuestionModelAndEffort(
+		backend,
+		req.Model,
+		req.Effort,
+		existing.Model,
+		existing.Effort,
+		inheritFallback,
+	)
+	if err != nil {
+		return Question{}, err
 	}
 
 	meta, err := readCommitMeta(ctx, repoKey, existing.TargetSHA)
@@ -334,6 +385,7 @@ func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, 
 			Question:    qText,
 			Backend:     backend,
 			Model:       model,
+			Effort:      effort,
 			Status:      "queued",
 			Stage:       "queued",
 			Progress:    []string{queueMsg},
@@ -369,6 +421,7 @@ func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, 
 		Question:    qText,
 		Backend:     backend,
 		Model:       model,
+		Effort:      effort,
 		Status:      "running",
 		Stage:       "preparing",
 		Progress:    []string{startMsg},
@@ -377,6 +430,7 @@ func (m *Manager) AskFollowUp(ctx context.Context, reviewID, questionID string, 
 	}
 	q.Backend = backend
 	q.Model = model
+	q.Effort = effort
 	q.Turns = append(q.Turns, turn)
 	q.Status = "running"
 	q.Stage = "preparing"
@@ -445,15 +499,21 @@ func (m *Manager) StartFixFromQuestion(ctx context.Context, reviewID, questionID
 	}
 
 	fallbackBackend := q.Backend
-	if fallbackBackend == "" {
+	if fallbackBackend == "" || IsReadOnlyBackend(fallbackBackend) {
 		fallbackBackend = m.defaultBackend
+	}
+	if IsReadOnlyBackend(fallbackBackend) {
+		fallbackBackend = "agy"
 	}
 	backend, err := NormalizeBackend(req.Backend, fallbackBackend)
 	if err != nil {
 		return Job{}, err
 	}
+	if IsReadOnlyBackend(backend) {
+		return Job{}, fmt.Errorf("backend %q is read-only and only supports Ask AI questions", backend)
+	}
 	model := strings.TrimSpace(req.Model)
-	if model == "" && backend == q.Backend {
+	if model == "" && backend == q.Backend && !IsReadOnlyBackend(q.Backend) {
 		model = q.Model
 	}
 	if model == "" && backend == m.defaultBackend {
@@ -807,7 +867,31 @@ func (m *Manager) executeQuestionTurn(
 
 	var runRes RunResult
 
-	if m.detached != nil && reattached && turn.RunID != "" {
+	if turn.Backend == "qwen" && m.qwenRunner != nil && m.qwenRunner.Config().Enabled() {
+		// Fast direct HTTP path: read straight from git object database at targetSHA without
+		// creating a disk worktree or spawning a CLI subprocess.
+		qwenCtx := ctx
+		var qwenCancel context.CancelFunc
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline && m.timeout > 0 {
+			qwenCtx, qwenCancel = context.WithTimeout(ctx, m.timeout)
+			defer qwenCancel()
+		}
+		priorFixes := m.loadPriorFixesForQuestion(repoKey, reg.ID, snap)
+		runRes, err = m.qwenRunner.RunQuestion(qwenCtx, QwenQuestionRequest{
+			RepoDir:      repoKey,
+			TargetSHA:    meta.SHA,
+			Review:       reg,
+			Meta:         meta,
+			Question:     snap,
+			ActiveTurnID: turnID,
+			PriorFixes:   priorFixes,
+			Model:        turn.Model,
+			Effort:       turn.Effort,
+			OnProgress: func(line string) {
+				m.recordQuestionProgress(repoKey, questionID, turnID, "agent", line)
+			},
+		})
+	} else if m.detached != nil && reattached && turn.RunID != "" {
 		worktreeCreated = fileExists(wtDir)
 		runDir = m.detached.RunDir(turn.RunID)
 		if ensureErr := m.detached.EnsureWorkerRunning(ctx, m.shutdownCh, runDir); ensureErr != nil {
@@ -844,6 +928,7 @@ func (m *Manager) executeQuestionTurn(
 		runReq := RunRequest{
 			Backend:  turn.Backend,
 			Model:    turn.Model,
+			Effort:   turn.Effort,
 			Workdir:  wtDir,
 			Prompt:   prompt,
 			ReadOnly: true,

@@ -36,6 +36,7 @@ type UpdateQueuedTurnRequest struct {
 	Question string `json:"question,omitempty"`
 	Backend  string `json:"backend,omitempty"`
 	Model    string `json:"model,omitempty"`
+	Effort   string `json:"effort,omitempty"`
 }
 
 // ReorderQuestionQueueRequest moves a queued turn or linked edit job within a Q&A thread's queue.
@@ -784,6 +785,7 @@ func (m *Manager) scheduleQuestion(repoKey, questionID string) {
 
 	q.Backend = t.Backend
 	q.Model = t.Model
+	q.Effort = t.Effort
 	q.Status = "running"
 	q.Stage = "preparing"
 	q.Error = ""
@@ -1003,6 +1005,9 @@ func (m *Manager) EditQueuedJob(ctx context.Context, reviewID, jobID string, req
 		if err != nil {
 			return Job{}, err
 		}
+		if IsReadOnlyBackend(normBackend) {
+			return Job{}, fmt.Errorf("backend %q is read-only and only supports Ask AI questions", normBackend)
+		}
 	}
 
 	var commentIDToSync string
@@ -1180,7 +1185,7 @@ func (m *Manager) ReorderQueuedJobs(ctx context.Context, reviewID string, req Re
 	return m.ListJobs(ctx, reviewID)
 }
 
-// EditQueuedQuestionTurn updates the text/backend/model of a queued Q&A turn before it starts running.
+// EditQueuedQuestionTurn updates the text/backend/model/effort of a queued Q&A turn before it starts running.
 func (m *Manager) EditQueuedQuestionTurn(ctx context.Context, reviewID, questionID, turnID string, req UpdateQueuedTurnRequest) (Question, error) {
 	reg, err := m.reviews.ResolveReview(ctx, reviewID)
 	if err != nil {
@@ -1192,8 +1197,9 @@ func (m *Manager) EditQueuedQuestionTurn(ctx context.Context, reviewID, question
 	hasQ := newQ != ""
 	hasBackend := strings.TrimSpace(req.Backend) != ""
 	hasModel := strings.TrimSpace(req.Model) != ""
-	if !hasQ && !hasBackend && !hasModel {
-		return Question{}, fmt.Errorf("provide question, backend, or model to update")
+	hasEffort := strings.TrimSpace(req.Effort) != ""
+	if !hasQ && !hasBackend && !hasModel && !hasEffort {
+		return Question{}, fmt.Errorf("provide question, backend, model, or effort to update")
 	}
 
 	var normBackend string
@@ -1227,21 +1233,42 @@ func (m *Manager) EditQueuedQuestionTurn(ctx context.Context, reviewID, question
 		m.mu.Unlock()
 		return Question{}, ErrNotQueued
 	}
+	targetBackend := t.Backend
+	if hasBackend {
+		targetBackend = normBackend
+	}
+	backendChanged := targetBackend != t.Backend
+	rawModel := t.Model
+	if hasModel {
+		rawModel = strings.TrimSpace(req.Model)
+	} else if backendChanged {
+		rawModel = ""
+	}
+	rawEffort := t.Effort
+	if hasEffort {
+		rawEffort = strings.TrimSpace(req.Effort)
+	} else if backendChanged {
+		rawEffort = ""
+	}
+	if hasBackend || hasModel || hasEffort {
+		resolvedModel, resolvedEffort, resolveErr := m.resolveQuestionModelAndEffort(
+			targetBackend,
+			rawModel,
+			rawEffort,
+			t.Model,
+			t.Effort,
+			!backendChanged,
+		)
+		if resolveErr != nil {
+			m.mu.Unlock()
+			return Question{}, resolveErr
+		}
+		t.Backend = targetBackend
+		t.Model = resolvedModel
+		t.Effort = resolvedEffort
+	}
 	if hasQ {
 		t.Question = newQ
-	}
-	if hasBackend {
-		t.Backend = normBackend
-		if !hasModel {
-			if normBackend == m.defaultBackend {
-				t.Model = m.defaultModel
-			} else {
-				t.Model = ""
-			}
-		}
-	}
-	if hasModel {
-		t.Model = strings.TrimSpace(req.Model)
 	}
 	q.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	updated := *q
