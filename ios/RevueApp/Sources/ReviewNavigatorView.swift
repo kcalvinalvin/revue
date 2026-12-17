@@ -312,6 +312,7 @@ struct ReviewNavigatorView: View {
         .onChange(of: files.filter(\.isCollapsed).map(\.fileIndex)) { _, collapsed in
             localCollapsedIndices = Set(collapsed)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("revue.navigator")
     }
 

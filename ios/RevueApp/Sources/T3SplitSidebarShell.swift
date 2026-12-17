@@ -263,6 +263,7 @@ private final class SidebarSwipeAnchorView: UIView {
     private var gestureDelegate: SidebarSwipeGestureDelegate?
     fileprivate weak var lastClosePanTouchView: UIView?
     fileprivate weak var lastEdgeOpenTouchView: UIView?
+    fileprivate var closePanStartX: CGFloat?
 
     fileprivate let closePanGesture: UIPanGestureRecognizer
     fileprivate let edgeOpenGesture: UIScreenEdgePanGestureRecognizer
@@ -335,6 +336,7 @@ private final class SidebarSwipeAnchorView: UIView {
         isTrackingCloseDrag = false
         lastClosePanTouchView = nil
         lastEdgeOpenTouchView = nil
+        closePanStartX = nil
         if let host = attachedHostView {
             host.removeGestureRecognizer(closePanGesture)
             host.removeGestureRecognizer(edgeOpenGesture)
@@ -359,8 +361,37 @@ private final class SidebarSwipeAnchorView: UIView {
         attachedHostView
     }
 
-    fileprivate var hostViewController: UIViewController? {
-        attachedHostView?.next as? UIViewController
+    fileprivate func hasActiveModalPresentation() -> Bool {
+        var responder: UIResponder? = attachedHostView?.next
+        while let current = responder {
+            if let vc = current as? UIViewController,
+               let presented = vc.presentedViewController,
+               !presented.isBeingDismissed {
+                return true
+            }
+            responder = current.next
+        }
+        if let rootVC = window?.rootViewController, Self.hasPresentedModal(in: rootVC) {
+            return true
+        }
+        return false
+    }
+
+    private static func hasPresentedModal(in vc: UIViewController) -> Bool {
+        if let presented = vc.presentedViewController, !presented.isBeingDismissed {
+            return true
+        }
+        for child in vc.children {
+            if hasPresentedModal(in: child) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isRepresentableWrapper(_ view: UIView) -> Bool {
+        let name = String(describing: type(of: view))
+        return name.contains("PlatformViewHost") || name.contains("ViewRepresentable")
     }
 
     fileprivate func isHorizontallyScrollable(_ scrollView: UIScrollView) -> Bool {
@@ -449,23 +480,51 @@ private final class SidebarSwipeAnchorView: UIView {
 
     private func findHostView() -> UIView? {
         var cursor = superview
+        var hostingFallback: UIView?
         while let view = cursor {
-            if view.next is UIViewController {
-                return view
+            if !Self.isRepresentableWrapper(view) {
+                if view.next is UIViewController {
+                    return view
+                }
+                if hostingFallback == nil {
+                    let className = String(describing: type(of: view))
+                    if className.contains("HostingView") {
+                        hostingFallback = view
+                    }
+                }
             }
             cursor = view.superview
         }
-        return superview
+        if let rootView = window?.rootViewController?.view,
+           rootView !== self,
+           !Self.isRepresentableWrapper(rootView),
+           isDescendant(of: rootView) {
+            return rootView
+        }
+        if let hostingFallback {
+            return hostingFallback
+        }
+        return nil
     }
 
     @objc private func handleClosePan(_ gr: UIPanGestureRecognizer) {
         guard let host = attachedHostView else { return }
-        let translation = gr.translation(in: host)
+        var translation = gr.translation(in: host)
         let velocity = gr.velocity(in: host)
 
         switch gr.state {
         case .began:
             isTrackingCloseDrag = true
+            // UIKit resets pan translation to (0, 0) when transitioning from .possible -> .began.
+            // Restore the pre-began horizontal travel from touch-down so fast flicks track immediately
+            // without losing initial distance.
+            if gr.numberOfTouches > 0, let startX = closePanStartX {
+                let rawX = gr.location(in: host).x - startX
+                if abs(translation.x) < 1 && rawX < 0 {
+                    translation.x = rawX
+                    gr.setTranslation(translation, in: host)
+                }
+            }
             cancelCompetingNonPanGestures(
                 startingFrom: lastClosePanTouchView,
                 upTo: host,
@@ -493,6 +552,7 @@ private final class SidebarSwipeAnchorView: UIView {
             let wasTracking = isTrackingCloseDrag
             isTrackingCloseDrag = false
             lastClosePanTouchView = nil
+            closePanStartX = nil
             guard wasTracking else { return }
             onCloseDragEnded?(translation.x, velocity.x)
 
@@ -500,6 +560,7 @@ private final class SidebarSwipeAnchorView: UIView {
             let wasTracking = isTrackingCloseDrag
             isTrackingCloseDrag = false
             lastClosePanTouchView = nil
+            closePanStartX = nil
             guard wasTracking else { return }
             onCloseDragCancelled?()
 
@@ -554,7 +615,7 @@ private final class SidebarSwipeGestureDelegate: NSObject, UIGestureRecognizerDe
               hostView.bounds.height > 1 else {
             return false
         }
-        if anchor.hostViewController?.presentedViewController != nil {
+        if anchor.hasActiveModalPresentation() {
             return false
         }
         if gestureRecognizer === anchor.closePanGesture {
@@ -565,6 +626,7 @@ private final class SidebarSwipeGestureDelegate: NSObject, UIGestureRecognizerDe
                 return false
             }
             anchor.lastClosePanTouchView = touch.view
+            anchor.closePanStartX = pt.x
             return true
         }
         if gestureRecognizer === anchor.edgeOpenGesture {

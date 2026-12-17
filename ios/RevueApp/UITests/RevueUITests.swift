@@ -43,9 +43,10 @@ final class RevueUITests: XCTestCase {
         let threadsButton = app.buttons["revue.workspaceTab.threads"]
         XCTAssertTrue(threadsButton.waitForExistence(timeout: 5), "Sidebar should start visible")
 
+        // 1. Reviews overview: fast no-hold drag over the sidebar list closes sidebar.
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.22, dy: 0.5))
-        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
-        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
+        start.press(forDuration: 0.0, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
 
         let expectClosed = expectation(
             for: NSPredicate(format: "exists == false"),
@@ -53,7 +54,7 @@ final class RevueUITests: XCTestCase {
         )
         wait(for: [expectClosed], timeout: 3)
 
-        // Reopen sidebar via toggle and verify swiping left from the right pane also closes it.
+        // 2. Reviews overview: reopen sidebar and verify swiping left from the right pane closes it.
         let sidebarToggle = app.buttons["revue.overview.sidebarButton"]
         XCTAssertTrue(sidebarToggle.waitForExistence(timeout: 3))
         sidebarToggle.tap()
@@ -61,13 +62,87 @@ final class RevueUITests: XCTestCase {
 
         let rightStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.5))
         let rightEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5))
-        rightStart.press(forDuration: 0.05, thenDragTo: rightEnd, withVelocity: .fast, thenHoldForDuration: 0)
+        rightStart.press(forDuration: 0.0, thenDragTo: rightEnd, withVelocity: .fast, thenHoldForDuration: 0)
 
         let expectClosedFromRightPane = expectation(
             for: NSPredicate(format: "exists == false"),
             evaluatedWith: threadsButton
         )
         wait(for: [expectClosedFromRightPane], timeout: 3)
+
+        // 3. Open bundled btcd diff (ReviewShellViewController) and verify swipe-to-close works
+        // starting on both the sidebar and CodeCanvasView.
+        XCTAssertTrue(sidebarToggle.waitForExistence(timeout: 3))
+        sidebarToggle.tap()
+        XCTAssertTrue(threadsButton.waitForExistence(timeout: 3))
+
+        let bundledButton = app.buttons["revue.inbox.bundledBTCD"]
+        XCTAssertTrue(bundledButton.waitForExistence(timeout: 5))
+        bundledButton.tap()
+
+        let canvas = app.scrollViews["revue.codeCanvas"]
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5), "CodeCanvasView should appear")
+
+        let reviewSidebarBtn = app.buttons["revue.topBar.reviewsSidebar"]
+        if !threadsButton.exists {
+            XCTAssertTrue(reviewSidebarBtn.waitForExistence(timeout: 3))
+            reviewSidebarBtn.tap()
+            XCTAssertTrue(threadsButton.waitForExistence(timeout: 3))
+        }
+        start.press(forDuration: 0.0, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+        let expectClosedInReview = expectation(
+            for: NSPredicate(format: "exists == false"),
+            evaluatedWith: threadsButton
+        )
+        wait(for: [expectClosedInReview], timeout: 3)
+
+        XCTAssertTrue(reviewSidebarBtn.waitForExistence(timeout: 3))
+        reviewSidebarBtn.tap()
+        XCTAssertTrue(threadsButton.waitForExistence(timeout: 3))
+
+        let canvasStart = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.5))
+        let canvasEnd = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5))
+        canvasStart.press(forDuration: 0.0, thenDragTo: canvasEnd, withVelocity: .fast, thenHoldForDuration: 0)
+        let expectClosedFromCanvas = expectation(
+            for: NSPredicate(format: "exists == false"),
+            evaluatedWith: threadsButton
+        )
+        wait(for: [expectClosedFromCanvas], timeout: 3)
+
+        // 4. Switch to Threads tab and verify swipe-to-close works there too.
+        XCTAssertTrue(reviewSidebarBtn.waitForExistence(timeout: 3))
+        reviewSidebarBtn.tap()
+        XCTAssertTrue(threadsButton.waitForExistence(timeout: 3))
+        threadsButton.tap()
+
+        let backToRevue = app.buttons["revue.threads.backToRevueButton"]
+        XCTAssertTrue(backToRevue.waitForExistence(timeout: 5), "Threads sidebar should be visible")
+        start.press(forDuration: 0.0, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+        let expectClosedInThreads = expectation(
+            for: NSPredicate(format: "exists == false"),
+            evaluatedWith: backToRevue
+        )
+        wait(for: [expectClosedInThreads], timeout: 3)
+
+        // 5. Return to Reviews, switch to Files tab, and verify swipe-to-close works there too.
+        let threadsToggle = app.buttons["revue.workQueue.sidebarToggle"]
+        XCTAssertTrue(threadsToggle.waitForExistence(timeout: 3))
+        threadsToggle.tap()
+        XCTAssertTrue(backToRevue.waitForExistence(timeout: 3))
+        backToRevue.tap()
+
+        let filesTab = app.buttons["revue.workspaceTab.files"]
+        XCTAssertTrue(filesTab.waitForExistence(timeout: 3))
+        filesTab.tap()
+
+        let filesSearch = app.buttons["revue.files.searchButton"]
+        XCTAssertTrue(filesSearch.waitForExistence(timeout: 5), "Files sidebar should be visible")
+        start.press(forDuration: 0.0, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+        let expectClosedInFiles = expectation(
+            for: NSPredicate(format: "exists == false"),
+            evaluatedWith: filesSearch
+        )
+        wait(for: [expectClosedInFiles], timeout: 3)
     }
 
     @MainActor
