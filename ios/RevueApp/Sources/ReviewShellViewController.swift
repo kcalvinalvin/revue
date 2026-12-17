@@ -5982,6 +5982,15 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             navPushGreen = false
         }
 
+        let navRefreshHandler: (@MainActor () -> Void)?
+        if liveReviewID != nil {
+            navRefreshHandler = { [weak self] in
+                self?.triggerManualReviewRefresh()
+            }
+        } else {
+            navRefreshHandler = nil
+        }
+
         return ReviewNavigatorView(
             repoName: repoName,
             branchName: branchName,
@@ -6042,9 +6051,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             onOpenPush: { [weak self] in
                 self?.presentPushSheet()
             },
-            onRefresh: liveReviewID != nil ? { [weak self] in
-                self?.triggerManualReviewRefresh()
-            } : nil,
+            onRefresh: navRefreshHandler,
             onChangeTab: { [weak self] tab in
                 self?.navigatorActiveTab = tab
             },
