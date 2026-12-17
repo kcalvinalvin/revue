@@ -1204,13 +1204,40 @@ public struct DisplayMap: Sendable {
     ) -> Double {
         let maxScroll = max(0, newMap.contentHeightPt - viewportHeight)
         let fallback = max(0, min(maxScroll, oldScrollY))
-        guard let index = oldMap.exactRowIndex(atY: oldScrollY + readingLineY),
-              let fi = oldMap.fileIndex(forRowIndex: index),
-              let file = oldMap.fileSections.first(where: { $0.fileIndex == fi }) else { return fallback }
+        guard let index = oldMap.exactRowIndex(atY: oldScrollY + readingLineY) else { return fallback }
 
-        guard let newFile = newMap.fileSections.filter({ $0.path == file.path }).min(by: {
-            abs($0.fileIndex - fi) < abs($1.fileIndex - fi)
-        }) else { return fallback }
+        let file: FileSection
+        let newFile: FileSection
+        if let fi = oldMap.fileIndex(forRowIndex: index),
+           let matchedOld = oldMap.fileSections.first(where: { $0.fileIndex == fi }),
+           let matchedNew = newMap.fileSections.filter({ $0.path == matchedOld.path }).min(by: {
+               abs($0.fileIndex - fi) < abs($1.fileIndex - fi)
+           }) {
+            file = matchedOld
+            newFile = matchedNew
+        } else if oldMap.fileSections.isEmpty,
+                  newMap.fileSections.isEmpty,
+                  !oldMap.rows.isEmpty,
+                  !newMap.rows.isEmpty,
+                  case .fileHeader(0) = oldMap.rows[0].kind,
+                  case .fileHeader(0) = newMap.rows[0].kind {
+            file = FileSection(
+                fileIndex: 0,
+                path: "",
+                headerRowIndex: 0,
+                endRowIndexExclusive: oldMap.rows.count,
+                collapsible: false
+            )
+            newFile = FileSection(
+                fileIndex: 0,
+                path: "",
+                headerRowIndex: 0,
+                endRowIndexExclusive: newMap.rows.count,
+                collapsible: false
+            )
+        } else {
+            return fallback
+        }
 
         func pinnedScroll(from oldIndex: Int, to newIndex: Int) -> Double {
             let screenY = oldMap.rowTopY(oldIndex) - oldScrollY

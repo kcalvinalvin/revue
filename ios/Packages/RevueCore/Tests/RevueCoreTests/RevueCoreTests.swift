@@ -5557,6 +5557,187 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(q.turns.first?.effort, "low")
     }
 
+    func testReviewDetailSyncDetectsExternalChangesWithoutFeedbackLoops() {
+        func makeCommit(_ sha: String, key: String, subject: String, decision: String = "undecided") -> CommitWithState {
+            CommitWithState(
+                sha: sha, shortSha: String(sha.prefix(8)), subject: subject, body: "",
+                author: "Calvin", authoredAt: "2026-12-17T03:00:00Z",
+                files: [], commitKey: key, decision: decision
+            )
+        }
+
+        let basePush = PushInfo(
+            remote: "origin",
+            remoteUrl: "git@github.com:utreexo/utreexo.git",
+            host: "github.com",
+            branch: "utreexo-proof-hardening",
+            headSha: "head_v1",
+            rewrites: false,
+            allowed: true,
+            ready: false,
+            lastPushedSha: "pushed_v1",
+            prNumber: 42,
+            prState: "OPEN"
+        )
+        let detail = ReviewDetail(
+            id: "rev_6b78c0bad5b5dcb0",
+            schemaVersion: 2,
+            repoName: "utreexo",
+            repoPath: "/repo/utreexo",
+            branch: "utreexo-proof-hardening",
+            baseSha: "base_1",
+            headSha: "head_v1",
+            commits: [
+                makeCommit("c1", key: "k1", subject: "prove: prevent loops"),
+                makeCommit("c2", key: "k2", subject: "prove: validate targets"),
+                makeCommit("c3", key: "k3", subject: "forest: reject duplicate delete"),
+            ],
+            push: basePush,
+            compareRef: "origin/master",
+            compareSha: "cmp_1"
+        )
+        func makeSummary(
+            id: String = "rev_6b78c0bad5b5dcb0",
+            headSha: String = "head_v1",
+            commitCount: Int = 3,
+            approved: Int = 0,
+            rejected: Int = 0,
+            compareRef: String? = "origin/master",
+            compareSha: String? = "cmp_1",
+            lastPushedSha: String? = "pushed_v1",
+            prNumber: Int? = 42,
+            prState: String? = "OPEN"
+        ) -> ReviewSummary {
+            ReviewSummary(
+                id: id,
+                repoName: "utreexo",
+                repoPath: "/repo/utreexo",
+                branch: "utreexo-proof-hardening",
+                baseRef: "master",
+                headSha: headSha,
+                shortHead: String(headSha.prefix(8)),
+                commitCount: commitCount,
+                approved: approved,
+                rejected: rejected,
+                pending: max(0, commitCount - approved - rejected),
+                registered: true,
+                updatedAt: "2026-12-17T03:00:00Z",
+                compareRef: compareRef,
+                compareSha: compareSha,
+                lastPushedSha: lastPushedSha,
+                prNumber: prNumber,
+                prState: prState
+            )
+        }
+
+        // Matching summary does not trigger a reload.
+        XCTAssertFalse(ReviewDetailSync.needsReload(detail: detail, summary: makeSummary()))
+        // Different review ID never triggers a reload.
+        XCTAssertFalse(ReviewDetailSync.needsReload(detail: detail, summary: makeSummary(id: "rev_other", headSha: "head_v2")))
+        // External git amend / rebase changes headSha -> triggers reload.
+        XCTAssertTrue(ReviewDetailSync.needsReload(detail: detail, summary: makeSummary(headSha: "head_v2")))
+        // Moving baseRef changes commitCount (> 0) even if headSha stayed the same -> triggers reload.
+        XCTAssertTrue(ReviewDetailSync.needsReload(detail: detail, summary: makeSummary(commitCount: 4)))
+        // Idle local repo fallback (summary.commitCount == 0 while LoadReview displays 5 commits) must NOT loop.
+        XCTAssertFalse(ReviewDetailSync.needsReload(detail: detail, summary: makeSummary(commitCount: 0)))
+        // Local in-reader decisions update ReviewState without mutating ReviewDetail -> must NOT trigger reload.
+        XCTAssertFalse(ReviewDetailSync.needsReload(detail: detail, summary: makeSummary(approved: 2, rejected: 1)))
+        // Compare target change -> triggers reload; whitespace/empty normalizes to nil.
+        XCTAssertTrue(ReviewDetailSync.needsReload(detail: detail, summary: makeSummary(compareRef: "v1.0")))
+        XCTAssertTrue(ReviewDetailSync.needsReload(detail: detail, summary: makeSummary(compareSha: "cmp_2")))
+        let detailNoCompare = ReviewDetail(
+            id: detail.id, schemaVersion: 2, repoName: detail.repoName, repoPath: detail.repoPath,
+            branch: detail.branch, baseSha: detail.baseSha, headSha: detail.headSha,
+            commits: detail.commits, push: nil, compareRef: nil, compareSha: nil
+        )
+        XCTAssertFalse(ReviewDetailSync.needsReload(
+            detail: detailNoCompare,
+            summary: makeSummary(compareRef: "  ", compareSha: "", lastPushedSha: "pushed_v1", prNumber: 42, prState: "OPEN")
+        ))
+        // Push / PR metadata changes trigger reload when detail has push info.
+        XCTAssertTrue(ReviewDetailSync.needsReload(detail: detail, summary: makeSummary(lastPushedSha: "head_v1")))
+        XCTAssertTrue(ReviewDetailSync.needsReload(detail: detail, summary: makeSummary(prNumber: 43)))
+        XCTAssertTrue(ReviewDetailSync.needsReload(detail: detail, summary: makeSummary(prState: "MERGED")))
+
+        // External amend + reorder: SHA & commitKey both changed, unique subject restores exact commit.
+        let amendedAndReordered = [
+            makeCommit("new_c0", key: "k0", subject: "prove: prep"),
+            makeCommit("new_c1", key: "k1", subject: "prove: prevent loops"),
+            makeCommit("new_c2", key: "k2_amended", subject: "prove: validate targets"),
+            makeCommit("new_c3", key: "k3", subject: "forest: reject duplicate delete"),
+        ]
+        XCTAssertEqual(
+            ReviewSessionContinuity.resolveRestoredCommitIndex(
+                commits: amendedAndReordered,
+                previous: detail.commits[1],
+                recentEditJobs: []
+            ),
+            2
+        )
+
+        // Ambiguous duplicate subjects return nil rather than guessing the wrong commit.
+        let duplicateSubjects = [
+            makeCommit("x1", key: "kx1", subject: "wip"),
+            makeCommit("x2", key: "kx2", subject: "wip"),
+        ]
+        XCTAssertNil(
+            ReviewSessionContinuity.resolveRestoredCommitIndex(
+                commits: duplicateSubjects,
+                previous: makeCommit("old_wip", key: "k_old", subject: "wip"),
+                recentEditJobs: []
+            )
+        )
+
+        // Empty commitKey must not match another unrelated empty commitKey.
+        let emptyKeyCommits = [
+            makeCommit("e1", key: "", subject: "first"),
+            makeCommit("e2", key: "", subject: "second"),
+        ]
+        XCTAssertNil(
+            ReviewSessionContinuity.resolveRestoredCommitIndex(
+                commits: emptyKeyCommits,
+                previous: makeCommit("old_e", key: "", subject: "third"),
+                recentEditJobs: []
+            )
+        )
+    }
+
+    func testWholeFileReviewReloadPreservesVisibleCode() throws {
+        func makeFile(sha: String, texts: [String]) -> FileContent {
+            let lines = texts.enumerated().map { idx, text in
+                DiffLine(kind: "context", oldNo: idx + 1, newNo: idx + 1, text: text, spans: nil)
+            }
+            return FileContent(
+                path: "prove.go",
+                sha: sha,
+                language: "go",
+                lines: lines,
+                totalLines: lines.count
+            )
+        }
+
+        let metrics = GridMetrics(codeWidthPt: 640, fontSizePt: 15, tabWidth: 4)
+        var oldLines = (1...50).map { "line \($0)" }
+        oldLines[24] = "func verifyTargetsInPlace(targets []uint64) error {"
+        let oldMap = DisplayMap.buildWholeFile(file: makeFile(sha: "old_sha", texts: oldLines), metrics: metrics)
+
+        let targetRow = try XCTUnwrap(oldMap.rowIndex(forLineNo: 25))
+        let oldScrollY = oldMap.rowTopY(targetRow) - 110.0
+
+        // Remove 4 lines above line 25 (e.g. deleting checkTargets helper) and verify visible code stays pinned.
+        let newLines = Array(oldLines.dropFirst(4))
+        let newMap = DisplayMap.buildWholeFile(file: makeFile(sha: "new_sha", texts: newLines), metrics: metrics)
+        let newTargetRow = try XCTUnwrap(newMap.rowIndex(forLineNo: 21))
+
+        let restoredY = DisplayMap.scrollYAfterReviewReload(
+            oldMap: oldMap,
+            newMap: newMap,
+            oldScrollY: oldScrollY,
+            readingLineY: 112.0,
+            viewportHeight: 360.0
+        )
+        XCTAssertEqual(newMap.rowTopY(newTargetRow) - restoredY, 110.0, accuracy: 0.01)
+    }
 
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
@@ -5610,5 +5791,7 @@ final class RevueCoreTests: XCTestCase {
         ("testSidebarSwipePhysicsDirectionThresholdsAndCommitDecisions", testSidebarSwipePhysicsDirectionThresholdsAndCommitDecisions),
         ("testAntigravityModelAndEffortDecodingSelectionClampingAndAttribution", testAntigravityModelAndEffortDecodingSelectionClampingAndAttribution),
         ("testQwenLocalReadOnlyBackendAndThinkingEffortControls", testQwenLocalReadOnlyBackendAndThinkingEffortControls),
+        ("testReviewDetailSyncDetectsExternalChangesWithoutFeedbackLoops", testReviewDetailSyncDetectsExternalChangesWithoutFeedbackLoops),
+        ("testWholeFileReviewReloadPreservesVisibleCode", testWholeFileReviewReloadPreservesVisibleCode),
     ]
 }

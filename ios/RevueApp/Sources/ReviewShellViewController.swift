@@ -90,6 +90,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private var embeddedQueueItems: [EmbeddedQueueMenuItem] = []
     private var queueBadgeCount: Int = 0
     private var appliedPreferencesVersion: Int = 0
+    private var appliedObservedServerSummaryVersion: Int = 0
+    private var appliedManualRefreshVersion: Int = 0
     private var lastQueueMenuSignature: String = ""
 
     private var liveReviewID: String?
@@ -139,6 +141,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private var activeQuestionSheetBridge: QuestionSheetLiveBridge?
     private var foregroundSyncState = AppForegroundSyncState(isForeground: true)
     private var foregroundSyncTask: Task<Void, Never>?
+    private var foregroundSyncToken: Int = 0
+    private var manualRefreshTask: Task<Void, Never>?
+    private var manualRefreshToken: Int = 0
+    private var reviewReloadToken: Int = 0
+    private var isLoadingInitialLiveReview: Bool = false
+    private var isManualReviewRefreshInFlight: Bool = false
+    private var focusingEditReloadCount: Int = 0
+    private var pendingObservedServerSummary: ReviewSummary?
 
     // Inline diff hunk context expansion state (memory-only, per scope)
     private var displayedEffectiveScopeKey: String?
@@ -158,6 +168,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private let scopeLabel = UILabel()
     private let commitTitleChevron = UIImageView()
     private let topPushButton = UIButton(type: .system)
+    private let topRefreshButton = UIButton(type: .system)
+    private let topRefreshSpinner = UIActivityIndicatorView(style: .medium)
     private let textSizeButton = UIButton(type: .system)
 
     // Contextual sub-bar (visible only in Dive / Whole-File or Compare Mode)
@@ -303,6 +315,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         queueItems: [EmbeddedQueueMenuItem] = [],
         queueBadgeCount: Int = 0,
         preferencesVersion: Int = 0,
+        observedServerSummaryVersion: Int = 0,
+        manualRefreshVersion: Int = 0,
         onToggleSplitSidebar: (@MainActor () -> Void)? = nil,
         onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil,
         onSelectReviewById: (@MainActor (String) -> Void)? = nil,
@@ -323,6 +337,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         self.embeddedQueueItems = queueItems
         self.queueBadgeCount = queueBadgeCount
         self.appliedPreferencesVersion = preferencesVersion
+        self.appliedObservedServerSummaryVersion = observedServerSummaryVersion
+        self.appliedManualRefreshVersion = manualRefreshVersion
         self.onToggleSplitSidebar = onToggleSplitSidebar
         self.onSelectWorkspaceTab = onSelectWorkspaceTab
         self.onSelectReviewById = onSelectReviewById
@@ -410,6 +426,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         queueItems: [EmbeddedQueueMenuItem],
         queueBadgeCount: Int = 0,
         preferencesVersion: Int,
+        observedServerSummary: ReviewSummary? = nil,
+        observedServerSummaryVersion: Int = 0,
+        manualRefreshVersion: Int = 0,
         onToggleSidebar: (@MainActor () -> Void)?,
         onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil,
         onSelectReviewById: (@MainActor (String) -> Void)?,
@@ -439,7 +458,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 if isViewLoaded {
                     requestFrameRelayout()
                 }
-                if isViewLoaded && liveDetail != nil {
+                if isViewLoaded && liveReviewID != nil && !isLoadingInitialLiveReview {
                     scheduleForegroundSync()
                 }
             } else {
@@ -448,8 +467,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 questionPollTask?.cancel()
                 questionPollTask = nil
                 pollingQuestionID = nil
+                foregroundSyncToken += 1
                 foregroundSyncTask?.cancel()
                 foregroundSyncTask = nil
+                manualRefreshToken += 1
+                manualRefreshTask?.cancel()
+                manualRefreshTask = nil
+                pendingObservedServerSummary = nil
+                setManualRefreshInFlight(false)
             }
         }
         let queueChanged = (self.embeddedQueueItems != queueItems)
@@ -463,6 +488,36 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         if preferencesVersion != appliedPreferencesVersion {
             appliedPreferencesVersion = preferencesVersion
             reloadSavedPreferencesLive()
+        }
+        if manualRefreshVersion != appliedManualRefreshVersion {
+            appliedManualRefreshVersion = manualRefreshVersion
+            if observedServerSummaryVersion != appliedObservedServerSummaryVersion {
+                appliedObservedServerSummaryVersion = observedServerSummaryVersion
+            }
+            if isViewLoaded && liveReviewID != nil {
+                triggerManualReviewRefresh()
+            }
+        } else if isEmbeddedTabActive && observedServerSummaryVersion != appliedObservedServerSummaryVersion {
+            appliedObservedServerSummaryVersion = observedServerSummaryVersion
+            if isViewLoaded,
+               focusingEditReloadCount == 0,
+               let reviewID = liveReviewID,
+               let summary = observedServerSummary,
+               summary.id == reviewID {
+                if isLoadingInitialLiveReview {
+                    pendingObservedServerSummary = summary
+                } else if let detail = liveDetail {
+                    if ReviewDetailSync.needsReload(detail: detail, summary: summary) {
+                        if foregroundSyncTask != nil || isManualReviewRefreshInFlight {
+                            pendingObservedServerSummary = summary
+                        } else {
+                            scheduleObservedSummarySync(reviewID: reviewID, summary: summary)
+                        }
+                    }
+                } else if !isManualReviewRefreshInFlight {
+                    scheduleForegroundSync()
+                }
+            }
         }
     }
 
@@ -579,6 +634,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             refreshAllUI()
         case let .live(summary):
             liveReviewID = summary.id
+            updateTopRefreshButtonAppearance()
             ReviewSessionStore.save(
                 reviewId: summary.id,
                 commitSha: pendingRestoreCommitSha,
@@ -587,6 +643,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             )
             scopeLabel.text = "Loading \(summary.repoName) @ \(summary.branch)..."
             loadingOverlay.startAnimating()
+            isLoadingInitialLiveReview = true
             Task { await loadLiveReview(id: summary.id) }
         }
     }
@@ -604,8 +661,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         questionPollTask?.cancel()
         questionPollTask = nil
         pollingQuestionID = nil
+        foregroundSyncToken += 1
         foregroundSyncTask?.cancel()
         foregroundSyncTask = nil
+        manualRefreshToken += 1
+        manualRefreshTask?.cancel()
+        manualRefreshTask = nil
+        pendingObservedServerSummary = nil
+        setManualRefreshInFlight(false)
         peekTask?.cancel()
         peekTask = nil
         compareTask?.cancel()
@@ -626,8 +689,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         questionPollTask?.cancel()
         questionPollTask = nil
         pollingQuestionID = nil
+        foregroundSyncToken += 1
         foregroundSyncTask?.cancel()
         foregroundSyncTask = nil
+        manualRefreshToken += 1
+        manualRefreshTask?.cancel()
+        manualRefreshTask = nil
+        pendingObservedServerSummary = nil
+        setManualRefreshInFlight(false)
     }
 
     @objc private func handleAppWillEnterForeground() {
@@ -643,7 +712,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     private func scheduleForegroundSync() {
-        guard let reviewID = liveReviewID, isEmbeddedTabActive else { return }
+        guard let reviewID = liveReviewID, isEmbeddedTabActive, !isLoadingInitialLiveReview else { return }
         // Restart local polling loops immediately on foreground resume so we never wait
         // on a TCP/Tailscale socket that iOS suspended in the background.
         editPollTask?.cancel()
@@ -652,9 +721,46 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         questionPollTask = nil
         pollingQuestionID = nil
 
+        foregroundSyncToken += 1
+        let syncToken = foregroundSyncToken
         foregroundSyncTask?.cancel()
         foregroundSyncTask = Task { [weak self] in
-            await self?.syncAfterForegroundResume(reviewID: reviewID)
+            guard let self else { return }
+            defer {
+                if self.foregroundSyncToken == syncToken {
+                    self.foregroundSyncTask = nil
+                }
+            }
+            await self.syncAfterForegroundResume(reviewID: reviewID)
+        }
+    }
+
+    private func scheduleObservedSummarySync(reviewID: String, summary: ReviewSummary) {
+        guard isEmbeddedTabActive, !isLoadingInitialLiveReview else { return }
+        foregroundSyncToken += 1
+        let syncToken = foregroundSyncToken
+        foregroundSyncTask?.cancel()
+        foregroundSyncTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.foregroundSyncToken == syncToken {
+                    self.foregroundSyncTask = nil
+                }
+            }
+            let hadRunningEdit = (self.bannerJob?.isRunning == true) || self.recentEditJobs.contains(where: \.isRunning)
+            let hadRunningQuestion = (self.bannerQuestion?.isRunning == true) || self.reviewQuestions.contains(where: \.isRunning)
+            await self.refreshAgentState(
+                reviewID: reviewID,
+                isInitialLoad: false,
+                surfaceRecentCompletions: hadRunningEdit || hadRunningQuestion
+            )
+            guard !Task.isCancelled else { return }
+            await self.reloadReviewAfterBranchMutation(
+                notifyParentOnlyIfChanged: true,
+                skipParentNotificationIfMatches: summary
+            )
+            guard !Task.isCancelled else { return }
+            await self.drainPendingObservedSummaryIfNeeded()
         }
     }
 
@@ -662,7 +768,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         await RevueAPIClient.flushIdleConnections()
         guard !Task.isCancelled else { return }
 
-        let prevHeadSha = liveDetail?.headSha
+        if liveDetail == nil {
+            if !isLoadingInitialLiveReview {
+                loadingOverlay.startAnimating()
+                await loadLiveReview(id: reviewID)
+            }
+            return
+        }
+
         let hadRunningEdit = (bannerJob?.isRunning == true) || recentEditJobs.contains(where: \.isRunning)
         let hadRunningQuestion = (bannerQuestion?.isRunning == true) || reviewQuestions.contains(where: \.isRunning)
 
@@ -673,12 +786,83 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         )
         guard !Task.isCancelled else { return }
 
-        if let prevHeadSha,
-           let latestSucceeded = recentEditJobs.first(where: { $0.status == "succeeded" && $0.revertible }),
-           let newHead = latestSucceeded.newHeadSha,
-           !newHead.isEmpty,
-           newHead != prevHeadSha {
-            await reloadReviewAfterBranchMutation()
+        await reloadReviewAfterBranchMutation(
+            notifyParentOnlyIfChanged: true
+        )
+        guard !Task.isCancelled else { return }
+        await drainPendingObservedSummaryIfNeeded()
+    }
+
+    private func drainPendingObservedSummaryIfNeeded() async {
+        guard let pending = pendingObservedServerSummary else { return }
+        pendingObservedServerSummary = nil
+        guard let detail = liveDetail,
+              ReviewDetailSync.needsReload(detail: detail, summary: pending) else { return }
+        await reloadReviewAfterBranchMutation(
+            notifyParentOnlyIfChanged: true,
+            skipParentNotificationIfMatches: pending
+        )
+    }
+
+    @objc private func tapRefreshReview() {
+        triggerManualReviewRefresh()
+    }
+
+    private func triggerManualReviewRefresh() {
+        guard let reviewID = liveReviewID, !isLoadingInitialLiveReview else { return }
+
+        foregroundSyncToken += 1
+        foregroundSyncTask?.cancel()
+        foregroundSyncTask = nil
+
+        manualRefreshToken += 1
+        let myToken = manualRefreshToken
+        manualRefreshTask?.cancel()
+        setManualRefreshInFlight(true)
+
+        manualRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.manualRefreshToken == myToken {
+                    self.setManualRefreshInFlight(false)
+                    self.manualRefreshTask = nil
+                }
+            }
+
+            await RevueAPIClient.flushIdleConnections()
+            guard !Task.isCancelled else { return }
+
+            if self.liveDetail == nil {
+                self.loadingOverlay.startAnimating()
+                await self.loadLiveReview(id: reviewID)
+                return
+            }
+
+            let hadRunningEdit = (self.bannerJob?.isRunning == true) || self.recentEditJobs.contains(where: \.isRunning)
+            let hadRunningQuestion = (self.bannerQuestion?.isRunning == true) || self.reviewQuestions.contains(where: \.isRunning)
+
+            await self.refreshAgentState(
+                reviewID: reviewID,
+                isInitialLoad: false,
+                surfaceRecentCompletions: hadRunningEdit || hadRunningQuestion
+            )
+            guard !Task.isCancelled else { return }
+
+            await self.reloadReviewAfterBranchMutation(
+                forceRefreshComparison: true,
+                notifyParentOnlyIfChanged: true
+            )
+            guard !Task.isCancelled else { return }
+            await self.drainPendingObservedSummaryIfNeeded()
+        }
+    }
+
+    private func setManualRefreshInFlight(_ inFlight: Bool) {
+        guard isManualReviewRefreshInFlight != inFlight else { return }
+        isManualReviewRefreshInFlight = inFlight
+        updateTopRefreshButtonAppearance()
+        if isNavigatorOpen {
+            refreshNavigatorDrawerContent()
         }
     }
 
@@ -771,7 +955,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     private func loadLiveReview(id: String) async {
-        defer { loadingOverlay.stopAnimating() }
+        isLoadingInitialLiveReview = true
+        defer {
+            isLoadingInitialLiveReview = false
+            loadingOverlay.stopAnimating()
+        }
         // Also pull live tunables if reachable, preserving saved local preferences
         if let remoteTunables = try? await api.fetchTunables() {
             serverTunables = remoteTunables
@@ -787,6 +975,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         do {
             let detail = try await api.loadReview(id: id)
+            guard !Task.isCancelled else { return }
+            reviewReloadToken += 1
             liveDetail = detail
             fixture = detail.asFixture
             var newState = ReviewState(commitCount: max(1, detail.commits.count), tunables: tunables)
@@ -813,7 +1003,10 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             }
             await refreshAgentState(reviewID: id, isInitialLoad: true, surfaceRecentCompletions: true)
             persistSessionContinuity()
+            await drainPendingObservedSummaryIfNeeded()
         } catch {
+            guard !Task.isCancelled else { return }
+            pendingObservedServerSummary = nil
             liveDetail = nil
             loadingContextGaps.removeAll()
             scopeLabel.text = "Failed to load review: \(error.localizedDescription)"
@@ -926,6 +1119,21 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         topPushButton.addTarget(self, action: #selector(tapTopBarPush), for: .touchUpInside)
         topPushButton.isHidden = (liveReviewID == nil)
         topBar.addSubview(topPushButton)
+
+        configureTopIconButton(
+            topRefreshButton,
+            symbolName: "arrow.clockwise",
+            id: "revue.topBar.refreshButton",
+            action: #selector(tapRefreshReview)
+        )
+        topRefreshButton.accessibilityLabel = "Refresh Review"
+        topRefreshButton.isHidden = (liveReviewID == nil)
+        topRefreshSpinner.color = pal.typeColor
+        topRefreshSpinner.hidesWhenStopped = true
+        topRefreshSpinner.isUserInteractionEnabled = false
+        topRefreshSpinner.transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
+        topRefreshButton.addSubview(topRefreshSpinner)
+        topBar.addSubview(topRefreshButton)
 
         textSizeButton.setTitle("Aa", for: .normal)
         textSizeButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
@@ -1618,15 +1826,22 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
         var pillRightEdge = rightEdge - 8
         if liveReviewID != nil {
+            topRefreshButton.isHidden = false
+            let refreshW: CGFloat = 34
+            let refreshX = rightEdge - 6 - refreshW
+            topRefreshButton.frame = CGRect(x: refreshX, y: btnY, width: refreshW, height: btnH)
+            topRefreshSpinner.center = CGPoint(x: refreshW * 0.5, y: btnH * 0.5)
+
             topPushButton.isHidden = false
             updateTopPushButtonAppearance(allowRelayout: false)
-            let compactPush = topBar.bounds.width < 430
+            let compactPush = topBar.bounds.width < 470
             let fittedPushW = ceil(topPushButton.sizeThatFits(CGSize(width: 140, height: btnH)).width)
             let pushW = compactPush ? 36 : min(116, max(68, fittedPushW))
-            let pushX = rightEdge - 6 - pushW
+            let pushX = refreshX - 6 - pushW
             topPushButton.frame = CGRect(x: pushX, y: btnY, width: pushW, height: btnH)
             pillRightEdge = pushX - 8
         } else {
+            topRefreshButton.isHidden = true
             topPushButton.isHidden = true
         }
 
@@ -4484,15 +4699,11 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private func refreshLiveDetailAfterPush(reviewID: String) {
         Task { [weak self] in
             guard let self else { return }
-            guard let detail = try? await self.api.loadReview(id: reviewID) else { return }
-            self.liveDetail = detail
-            for (i, c) in detail.commits.enumerated() where i < self.state.commitCount {
-                if let d = CommitDecision(rawValue: c.decision) {
-                    self.state.decisions[i] = d
-                }
+            if self.liveDetail != nil {
+                await self.reloadReviewAfterBranchMutation()
+                return
             }
-            self.requestFrameRelayout()
-            self.refreshAllUI()
+            await self.loadLiveReview(id: reviewID)
             self.onReviewMutated?()
         }
     }
@@ -4786,6 +4997,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             // so per-commit interdiff decisions and Push readiness bind to the live branch commits.
             if resp.headSha != liveDetail?.headSha, let refreshed = try? await api.loadReview(id: reviewID) {
                 guard !Task.isCancelled, compareRequestToken == myToken else { return }
+                reviewReloadToken += 1
                 liveDetail = refreshed
                 fixture = refreshed.asFixture
                 let keepFontSize = state.fontSizePt
@@ -4802,6 +5014,8 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     refreshedState.commitIndex = firstPending
                 }
                 state = refreshedState
+                onReviewMutated?()
+                persistSessionContinuity()
             }
 
             // Sync any server-side decisions onto branch state
@@ -5050,10 +5264,31 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         lastAgentBannerSignature = ""
 
         updateTextSizeButtonAppearance()
+        updateTopRefreshButtonAppearance()
         updateTopPushButtonAppearance()
         updateContextSubBar()
         updateBottomToolbar()
         updateAgentBanner()
+    }
+
+    private func updateTopRefreshButtonAppearance() {
+        let pal = ThemePalette.forName(tunables.theme)
+        topRefreshButton.isHidden = (liveReviewID == nil)
+        topRefreshButton.tintColor = pal.textPrimary
+        topRefreshButton.backgroundColor = pal.railButtonBackground
+        topRefreshSpinner.color = pal.typeColor
+        if isManualReviewRefreshInFlight {
+            topRefreshButton.setImage(nil, for: .normal)
+            topRefreshButton.isEnabled = false
+            topRefreshSpinner.startAnimating()
+        } else {
+            topRefreshSpinner.stopAnimating()
+            topRefreshButton.setImage(
+                UIImage(systemName: "arrow.clockwise", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)),
+                for: .normal
+            )
+            topRefreshButton.isEnabled = true
+        }
     }
 
     private func updateTopPushButtonAppearance(allowRelayout: Bool = true) {
@@ -5067,7 +5302,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         topPushButton.isHidden = false
         let pal = ThemePalette.forName(tunables.theme)
-        let compact = topBar.bounds.width > 10 && topBar.bounds.width < 430
+        let compact = topBar.bounds.width > 10 && topBar.bounds.width < 470
         let push = liveDetail?.push
         let isUpToDate = push?.isPushedUpToDate == true
         let hasPriorPush = (push?.lastPushedSha?.isEmpty == false)
@@ -5762,6 +5997,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             pushButtonTitle: navPushTitle,
             pushButtonAccentGreen: navPushGreen,
             isLightTheme: isLight,
+            isRefreshing: isManualReviewRefreshInFlight,
             onSelectCommit: { [weak self] idx in
                 guard let self else { return }
                 if self.activeComparison != nil {
@@ -5806,6 +6042,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             onOpenPush: { [weak self] in
                 self?.presentPushSheet()
             },
+            onRefresh: liveReviewID != nil ? { [weak self] in
+                self?.triggerManualReviewRefresh()
+            } : nil,
             onChangeTab: { [weak self] tab in
                 self?.navigatorActiveTab = tab
             },
@@ -6953,18 +7192,50 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
     }
 
-    private func reloadReviewAfterBranchMutation(focusing job: AgentEditJob? = nil) async {
+    private func reloadReviewAfterBranchMutation(
+        focusing job: AgentEditJob? = nil,
+        forceRefreshComparison: Bool = false,
+        notifyParentOnlyIfChanged: Bool = false,
+        skipParentNotificationIfMatches: ReviewSummary? = nil
+    ) async {
         guard let reviewID = liveReviewID, let previous = liveDetail else { return }
+        if job == nil && focusingEditReloadCount > 0 {
+            return
+        }
+        reviewReloadToken += 1
+        let reloadToken = reviewReloadToken
+        if job != nil {
+            focusingEditReloadCount += 1
+        }
+        defer {
+            if job != nil {
+                focusingEditReloadCount = max(0, focusingEditReloadCount - 1)
+            }
+        }
         do {
             let detail = try await api.loadReview(id: reviewID)
+            guard !Task.isCancelled, reviewReloadToken == reloadToken, !detail.commits.isEmpty else { return }
+
             let token = compareRequestToken
             var comparison: ReviewCompareResponse?
-            if job == nil, let cmp = activeComparison, cmp.response.headSha != detail.headSha {
+            if job == nil, let cmp = activeComparison,
+               forceRefreshComparison || cmp.response.headSha != detail.headSha {
                 comparison = try? await api.compareReview(
                     reviewId: reviewID, against: cmp.response.againstRef, direct: cmp.directOnly
                 )
+                guard !Task.isCancelled, reviewReloadToken == reloadToken else { return }
             }
-            guard !Task.isCancelled, liveDetail?.headSha == previous.headSha, !detail.commits.isEmpty else { return }
+
+            let detailChanged = (detail != previous)
+            let comparisonChanged = (
+                activeComparison != nil
+                && token == compareRequestToken
+                && comparison != nil
+                && comparison != activeComparison?.response
+            )
+            if job == nil && !detailChanged && !comparisonChanged {
+                return
+            }
 
             func restoredIndex(_ index: Int) -> Int {
                 let fallback = min(index, detail.commits.count - 1)
@@ -6974,6 +7245,31 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     previous: previous.commits[index],
                     recentEditJobs: recentEditJobs
                 ) ?? fallback
+            }
+
+            func mappedSHA(for oldSHA: String) -> String {
+                if let prevIdx = previous.commits.firstIndex(where: { $0.sha == oldSHA }) {
+                    return detail.commits[restoredIndex(prevIdx)].sha
+                }
+                if oldSHA == previous.headSha {
+                    return detail.headSha
+                }
+                return oldSHA
+            }
+
+            // Refresh top whole-file dive frame if its commit SHA moved on the branch.
+            var refreshedDiveFile: (index: Int, oldSha: String, newSha: String, content: FileContent)?
+            if job == nil, !diveStack.isEmpty {
+                let topIdx = diveStack.count - 1
+                let topFrame = diveStack[topIdx]
+                let targetSHA = mappedSHA(for: topFrame.sha)
+                if targetSHA != topFrame.sha,
+                   let updatedContent = try? await api.readFile(
+                       reviewId: reviewID, sha: targetSHA, path: topFrame.filePath
+                   ) {
+                    guard !Task.isCancelled, reviewReloadToken == reloadToken else { return }
+                    refreshedDiveFile = (index: topIdx, oldSha: topFrame.sha, newSha: targetSHA, content: updatedContent)
+                }
             }
 
             // Expanded context belongs to a specific file revision.
@@ -6988,7 +7284,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                     expandedFile = try? await api.readFile(
                         reviewId: reviewID, sha: sha, path: ctx.rawCommit.files[fi].path
                     )
-                    guard !Task.isCancelled, liveDetail?.headSha == previous.headSha else { return }
+                    guard !Task.isCancelled, reviewReloadToken == reloadToken else { return }
                 }
             }
 
@@ -7022,17 +7318,71 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 cmp.refresh(comparison, selectedCommitSHA: selectedSHA)
                 activeComparison = cmp
             }
+
+            var didRefreshTopDive = false
+            if job == nil, let refreshed = refreshedDiveFile,
+               refreshed.index < diveStack.count,
+               diveStack[refreshed.index].sha == refreshed.oldSha,
+               diveStack[refreshed.index].filePath == refreshed.content.path {
+                let existing = diveStack[refreshed.index]
+                let key = FileCacheKey(sha: refreshed.newSha, path: refreshed.content.path)
+                fileLinesCache[key, default: CachedFileLines()].ingest(refreshed.content)
+                diveStack[refreshed.index] = DiveFrame(
+                    title: existing.title,
+                    filePath: existing.filePath,
+                    sha: refreshed.newSha,
+                    fileContent: refreshed.content,
+                    savedScrollY: existing.savedScrollY
+                )
+                didRefreshTopDive = (refreshed.index == diveStack.count - 1)
+            }
+
             liveDetail = detail
             fixture = detail.asFixture
             state = newState
+            let shouldNotifyParent: Bool
+            if notifyParentOnlyIfChanged {
+                if !detailChanged {
+                    shouldNotifyParent = false
+                } else if let skipSummary = skipParentNotificationIfMatches,
+                          !ReviewDetailSync.needsReload(detail: detail, summary: skipSummary) {
+                    shouldNotifyParent = false
+                } else {
+                    shouldNotifyParent = true
+                }
+            } else {
+                shouldNotifyParent = true
+            }
             defer {
-                onReviewMutated?()
+                if shouldNotifyParent {
+                    onReviewMutated?()
+                }
                 persistSessionContinuity()
             }
 
             if job == nil, let oldMap {
+                if didRefreshTopDive {
+                    triggerLivePeekIfNeeded()
+                    rebuildDisplayMap()
+                    if let newMap = displayMap {
+                        state.scrollY = DisplayMap.scrollYAfterReviewReload(
+                            oldMap: oldMap, newMap: newMap, oldScrollY: oldScrollY,
+                            readingLineY: layoutMetrics.readingLineY, viewportHeight: layoutMetrics.codeRect.height
+                        )
+                    }
+                    refreshAllUI(targetScrollY: state.scrollY == oldScrollY ? nil : state.scrollY)
+                    return
+                }
                 let context = currentDiffContext()
-                if !diveStack.isEmpty || oldMap.commitSHA == context?.scopeKey {
+                let currentScopeKey: String?
+                if let context {
+                    currentScopeKey = context.scopeKey
+                } else if let cmp = activeComparison, cmp.mode == .rangeDiff {
+                    currentScopeKey = cmp.scopeKey(forMode: .rangeDiff)
+                } else {
+                    currentScopeKey = nil
+                }
+                if !diveStack.isEmpty || (currentScopeKey != nil && oldMap.commitSHA == currentScopeKey) {
                     state.pane = oldPane
                     state.scrollY = oldScrollY
                     refreshAllUI()

@@ -76,6 +76,7 @@ struct ReviewNavigatorView: View {
     let pushButtonTitle: String
     let pushButtonAccentGreen: Bool
     let isLightTheme: Bool
+    let isRefreshing: Bool
 
     let onSelectCommit: @MainActor (Int) -> Void
     let onSelectFile: @MainActor (Int) -> Void
@@ -90,6 +91,7 @@ struct ReviewNavigatorView: View {
     let onChangeCompareTarget: @MainActor () -> Void
     let onExitCompare: @MainActor () -> Void
     let onOpenPush: @MainActor () -> Void
+    let onRefresh: (@MainActor () -> Void)?
     let onChangeTab: @MainActor (NavigatorTab) -> Void
     let onClose: @MainActor () -> Void
 
@@ -111,6 +113,7 @@ struct ReviewNavigatorView: View {
         pushButtonTitle: String = "Push to GitHub...",
         pushButtonAccentGreen: Bool = true,
         isLightTheme: Bool,
+        isRefreshing: Bool = false,
         onSelectCommit: @escaping @MainActor (Int) -> Void,
         onSelectFile: @escaping @MainActor (Int) -> Void,
         onToggleFileCollapse: @escaping @MainActor (Int) -> Void,
@@ -124,6 +127,7 @@ struct ReviewNavigatorView: View {
         onChangeCompareTarget: @escaping @MainActor () -> Void,
         onExitCompare: @escaping @MainActor () -> Void,
         onOpenPush: @escaping @MainActor () -> Void,
+        onRefresh: (@MainActor () -> Void)? = nil,
         onChangeTab: @escaping @MainActor (NavigatorTab) -> Void,
         onClose: @escaping @MainActor () -> Void
     ) {
@@ -141,6 +145,7 @@ struct ReviewNavigatorView: View {
         self.pushButtonTitle = pushButtonTitle
         self.pushButtonAccentGreen = pushButtonAccentGreen
         self.isLightTheme = isLightTheme
+        self.isRefreshing = isRefreshing
         self.onSelectCommit = onSelectCommit
         self.onSelectFile = onSelectFile
         self.onToggleFileCollapse = onToggleFileCollapse
@@ -154,6 +159,7 @@ struct ReviewNavigatorView: View {
         self.onChangeCompareTarget = onChangeCompareTarget
         self.onExitCompare = onExitCompare
         self.onOpenPush = onOpenPush
+        self.onRefresh = onRefresh
         self.onChangeTab = onChangeTab
         self.onClose = onClose
 
@@ -198,6 +204,30 @@ struct ReviewNavigatorView: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                if let onRefresh {
+                    Button {
+                        onRefresh()
+                    } label: {
+                        if isRefreshing {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .frame(width: 28, height: 28)
+                                .background(cardBackground)
+                                .clipShape(Circle())
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 28, height: 28)
+                                .background(cardBackground)
+                                .clipShape(Circle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isRefreshing)
+                    .accessibilityLabel("Refresh Review")
+                    .accessibilityIdentifier("revue.navigator.refresh")
+                }
                 Button {
                     onClose()
                 } label: {

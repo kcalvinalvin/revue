@@ -93,6 +93,9 @@ struct InboxView: View {
     @State private var openReviewError: String? = nil
     @State private var preferencesVersion: Int = 0
     @State private var activeReviewReloadNonce: Int = 0
+    @State private var activeReviewRefreshVersion: Int = 0
+    @State private var latestServerReviewsVersion: Int = 0
+    @State private var latestServerActiveSummary: ReviewSummary? = nil
 
     // Settings sheet draft state
     @State private var draftServerURL: String = ""
@@ -383,6 +386,7 @@ struct InboxView: View {
                     hasAttemptedSessionRestore = true
                     ReviewSessionStore.clear()
                     activeTarget = nil
+                    latestServerActiveSummary = nil
                 },
                 onOpenThreads: {
                     onSelectTab(.threads)
@@ -1345,6 +1349,9 @@ struct InboxView: View {
                 queueItems: embeddedQueueMenuItems,
                 queueBadgeCount: queueBadgeCount,
                 preferencesVersion: preferencesVersion,
+                observedServerSummary: (latestServerActiveSummary?.id == target.id) ? latestServerActiveSummary : nil,
+                observedServerSummaryVersion: (latestServerActiveSummary?.id == target.id) ? latestServerReviewsVersion : 0,
+                manualRefreshVersion: activeReviewRefreshVersion,
                 onToggleSidebar: {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         isSidebarVisible.toggle()
@@ -1372,6 +1379,7 @@ struct InboxView: View {
                     pendingRestoreCommitSha = nil
                     pendingRestoreQuestionId = nil
                     activeTarget = nil
+                    latestServerActiveSummary = nil
                     reloadSavedPreferenceBadges()
                     Task { await refreshInbox(silent: true) }
                 }
@@ -1423,11 +1431,24 @@ struct InboxView: View {
         ReviewQueueStore.save(queueState, for: serverURL)
     }
 
-    private func selectReview(_ rev: ReviewSummary, collapseAfterSelect: Bool) {
+    private func selectReview(
+        _ rev: ReviewSummary,
+        collapseAfterSelect: Bool,
+        refreshIfAlreadySelected: Bool = true
+    ) {
         hasAttemptedSessionRestore = true
         pendingRestoreCommitSha = nil
         pendingRestoreQuestionId = nil
+        let isReselectingCurrent = (activeTarget?.id == rev.id)
         activeTarget = .live(rev)
+        if isReselectingCurrent {
+            if refreshIfAlreadySelected {
+                activeReviewRefreshVersion += 1
+                Task { await refreshInbox(silent: true) }
+            }
+        } else {
+            latestServerActiveSummary = nil
+        }
         if collapseAfterSelect {
             withAnimation(.easeInOut(duration: 0.2)) {
                 isSidebarVisible = false
@@ -1440,6 +1461,7 @@ struct InboxView: View {
         pendingRestoreCommitSha = nil
         pendingRestoreQuestionId = nil
         activeTarget = .bundledBTCD
+        latestServerActiveSummary = nil
         if collapseAfterSelect {
             withAnimation(.easeInOut(duration: 0.2)) {
                 isSidebarVisible = false
@@ -1509,6 +1531,7 @@ struct InboxView: View {
             } else {
                 ReviewSessionStore.clear()
                 activeTarget = nil
+                latestServerActiveSummary = nil
             }
         }
     }
@@ -1565,7 +1588,7 @@ struct InboxView: View {
             if activeTarget?.id == match.id {
                 activeReviewReloadNonce += 1
             }
-            selectReview(match, collapseAfterSelect: false)
+            selectReview(match, collapseAfterSelect: false, refreshIfAlreadySelected: false)
         } else if ok {
             openReviewError = "Review branch \(reviewID) is not registered yet. Wait for the worktree to initialize and try again."
         } else {
@@ -1598,14 +1621,24 @@ struct InboxView: View {
             }
             if reqID > appliedRefreshRequestID {
                 appliedRefreshRequestID = reqID
+                latestServerReviewsVersion += 1
                 LocalSnapshotCache.shared.saveReviews(list, for: requestedURL)
                 if reviews != list {
                     reviews = list
                 }
-                if case let .live(openSummary) = activeTarget,
-                   !list.contains(where: { $0.id == openSummary.id }) {
-                    ReviewSessionStore.clear()
-                    activeTarget = nil
+                if case let .live(openSummary) = activeTarget {
+                    if let updated = list.first(where: { $0.id == openSummary.id }) {
+                        if updated != openSummary {
+                            activeTarget = .live(updated)
+                        }
+                        latestServerActiveSummary = updated
+                    } else {
+                        ReviewSessionStore.clear()
+                        activeTarget = nil
+                        latestServerActiveSummary = nil
+                    }
+                } else {
+                    latestServerActiveSummary = nil
                 }
                 if errorMessage != nil {
                     errorMessage = nil
@@ -1640,6 +1673,7 @@ struct InboxView: View {
             } else {
                 ReviewSessionStore.clear()
                 activeTarget = nil
+                latestServerActiveSummary = nil
             }
         }
         Task { await refreshInbox(silent: true) }
@@ -1927,11 +1961,13 @@ struct InboxView: View {
 
         if serverChanged {
             activeTarget = nil
+            latestServerActiveSummary = nil
             pendingRestoreCommitSha = nil
             pendingRestoreQuestionId = nil
             hasAttemptedSessionRestore = false
             hasLoadedInitialData = false
             appliedRefreshRequestID = refreshRequestID
+            latestServerReviewsVersion = 0
             errorMessage = nil
             queueState = ReviewQueueStore.load(for: serverURL)
             reviews = LocalSnapshotCache.shared.loadReviews(for: serverURL) ?? []
@@ -2079,6 +2115,9 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
     var queueItems: [EmbeddedQueueMenuItem] = []
     var queueBadgeCount: Int = 0
     var preferencesVersion: Int = 0
+    var observedServerSummary: ReviewSummary? = nil
+    var observedServerSummaryVersion: Int = 0
+    var manualRefreshVersion: Int = 0
     var onToggleSidebar: (@MainActor () -> Void)? = nil
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
     var onSelectReviewById: (@MainActor (String) -> Void)? = nil
@@ -2099,6 +2138,8 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
             queueItems: queueItems,
             queueBadgeCount: queueBadgeCount,
             preferencesVersion: preferencesVersion,
+            observedServerSummaryVersion: observedServerSummaryVersion,
+            manualRefreshVersion: manualRefreshVersion,
             onToggleSplitSidebar: onToggleSidebar,
             onSelectWorkspaceTab: onSelectWorkspaceTab,
             onSelectReviewById: onSelectReviewById,
@@ -2116,6 +2157,9 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
             queueItems: queueItems,
             queueBadgeCount: queueBadgeCount,
             preferencesVersion: preferencesVersion,
+            observedServerSummary: observedServerSummary,
+            observedServerSummaryVersion: observedServerSummaryVersion,
+            manualRefreshVersion: manualRefreshVersion,
             onToggleSidebar: onToggleSidebar,
             onSelectWorkspaceTab: onSelectWorkspaceTab,
             onSelectReviewById: onSelectReviewById,

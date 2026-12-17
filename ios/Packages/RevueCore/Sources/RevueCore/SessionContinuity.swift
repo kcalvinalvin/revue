@@ -101,7 +101,21 @@ public enum ReviewSessionContinuity {
             return index
         }
         // Rebasing descendants can change their SHAs without a job targeting them.
-        return commits.firstIndex { $0.commitKey == previous.commitKey }
+        if !previous.commitKey.isEmpty,
+           let keyMatch = commits.firstIndex(where: { $0.commitKey == previous.commitKey }) {
+            return keyMatch
+        }
+        // External amends or reorders change both SHA and commitKey; follow a unique subject match.
+        let trimmedSubject = previous.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSubject.isEmpty {
+            let subjectMatches = commits.indices.filter {
+                commits[$0].subject.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedSubject
+            }
+            if subjectMatches.count == 1 {
+                return subjectMatches[0]
+            }
+        }
+        return nil
     }
 
     /// Parses an RFC3339 / ISO8601 timestamp string (with or without fractional seconds
@@ -374,5 +388,54 @@ public enum QuestionSyncMerge {
         case "succeeded", "failed", "cancelled": return 2
         default: return 1
         }
+    }
+}
+
+/// Pure-Swift staleness detection comparing a loaded `ReviewDetail` against a live server
+/// `ReviewSummary` (from `GET /v1/reviews`) so external git rewrites, rebases, pushes,
+/// or compare-ref updates trigger an in-place reader reload without feedback loops.
+public enum ReviewDetailSync {
+    private static func normalizedOptional(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Returns `true` when `summary` reflects a live server branch, compare-target, or push-metadata
+    /// change compared to `detail`.
+    /// - Note: `summary.commitCount == 0` is intentionally ignored for commit-count comparison because
+    ///   `LoadReview` falls back to showing the latest 5 commits when a branch is 0 commits ahead of base.
+    /// - Note: Decision counts (`approved`/`rejected`) are intentionally excluded because in-reader
+    ///   decisions mutate local `ReviewState` without rewriting `ReviewDetail`.
+    public static func needsReload(detail: ReviewDetail, summary: ReviewSummary) -> Bool {
+        guard detail.id == summary.id else { return false }
+
+        let summaryHead = summary.headSha.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !summaryHead.isEmpty && summaryHead != detail.headSha {
+            return true
+        }
+        if summary.commitCount > 0 && summary.commitCount != detail.commits.count {
+            return true
+        }
+        if normalizedOptional(summary.compareRef) != normalizedOptional(detail.compareRef)
+            || normalizedOptional(summary.compareSha) != normalizedOptional(detail.compareSha) {
+            return true
+        }
+        if let push = detail.push {
+            if normalizedOptional(summary.lastPushedSha) != normalizedOptional(push.lastPushedSha) {
+                return true
+            }
+            let summaryPR = (summary.prNumber ?? 0) > 0 ? summary.prNumber : nil
+            let detailPR = (push.prNumber ?? 0) > 0 ? push.prNumber : nil
+            if summaryPR != detailPR {
+                return true
+            }
+            if summaryPR != nil && normalizedOptional(summary.prState) != normalizedOptional(push.prState) {
+                return true
+            }
+        }
+        return false
     }
 }
