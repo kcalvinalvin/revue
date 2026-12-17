@@ -19,7 +19,9 @@ permissions:
 
 jobs:
   build-and-testflight:
-    runs-on: macos-latest
+    # Use the GA xcode-27 runner so App Store / TestFlight builds link against
+    # the iOS 27+ SDK (ITMS-90725); macos-latest currently resolves to macOS 26 / Xcode 26.6.
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -29,6 +31,7 @@ jobs:
         run: |
           sw_vers
           xcodebuild -version
+          xcodebuild -version -sdk iphoneos
           swift --version
 
       - name: Run pure-Swift RevueCore unit tests
