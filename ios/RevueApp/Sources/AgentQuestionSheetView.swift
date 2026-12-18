@@ -2121,7 +2121,11 @@ struct AgentQuestionSheetView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 Button {
                     isFollowUpFocused = false
-                    speech.toggleRecording(api: api, contextualStrings: contextualIdentifiers) { transcript in
+                    speech.toggleRecording(
+                        api: api,
+                        contextualStrings: contextualIdentifiers,
+                        publishAudioLevel: false
+                    ) { transcript in
                         let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !cleaned.isEmpty else { return }
                         let current = trimmedFollowUp

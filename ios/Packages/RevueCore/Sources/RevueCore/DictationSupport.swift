@@ -82,6 +82,144 @@ public enum LocalWhisperModel: String, Codable, CaseIterable, Identifiable, Send
     }
 }
 
+/// CoreML operation stage tracked by the persisted crash-loop guard around on-device WhisperKit.
+public enum LocalWhisperCoreMLOperation: String, Codable, Equatable, Sendable {
+    case prewarm
+    case load
+    case transcribe
+
+    public var displayLabel: String {
+        switch self {
+        case .prewarm:
+            return "Neural Engine optimization"
+        case .load:
+            return "model loading"
+        case .transcribe:
+            return "on-device transcription"
+        }
+    }
+}
+
+/// Persisted record indicating that a previous process was terminated abnormally (e.g. iOS Jetsam
+/// OOM kill or fatal CoreML error) while running an on-device WhisperKit operation.
+public struct LocalWhisperCrashRecord: Codable, Equatable, Sendable {
+    public let osSignature: String
+    public let operation: LocalWhisperCoreMLOperation
+    public let count: Int
+
+    public init(osSignature: String, operation: LocalWhisperCoreMLOperation, count: Int = 1) {
+        self.osSignature = osSignature
+        self.operation = operation
+        self.count = max(1, count)
+    }
+}
+
+/// Pure-Swift lifecycle and crash-loop protection rules for on-device WhisperKit.
+public enum LocalWhisperLifecyclePolicy {
+    /// Cooldown after a memory warning before automatic dictation warmup may retry CoreML loading.
+    public static let memoryWarningCooldownSeconds: TimeInterval = 300.0
+
+    /// Normalizes the OS version string used as the CoreML ANE specialization cache key.
+    /// Intentionally excludes `CFBundleVersion` so routine TestFlight updates do not invalidate
+    /// CoreML specialization caches or force redundant heavy prewarming.
+    public static func prewarmSignature(osVersion: String) -> String {
+        osVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Returns whether `model` requires one-time CoreML ANE specialization on this OS version.
+    /// Accepts legacy `"<osVersion>|<buildVersion>"` signatures for the same OS version so
+    /// upgrading Revue does not trigger a redundant re-prewarm.
+    public static func needsPrewarm(storedSignature: String?, currentOSSignature: String) -> Bool {
+        let current = prewarmSignature(osVersion: currentOSSignature)
+        guard !current.isEmpty else { return false }
+        guard let rawStored = storedSignature?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawStored.isEmpty else {
+            return true
+        }
+        if rawStored == current {
+            return false
+        }
+        if rawStored.hasPrefix(current + "|") {
+            return false
+        }
+        return true
+    }
+
+    /// Encodes a persisted in-flight CoreML breadcrumb written immediately before entering CoreML
+    /// and cleared on clean return/throw. If still present on next launch, the app died mid-CoreML.
+    public static func encodeInFlightBreadcrumb(
+        osSignature: String,
+        operation: LocalWhisperCoreMLOperation
+    ) -> String {
+        let sig = prewarmSignature(osVersion: osSignature)
+        return "\(sig)|\(operation.rawValue)"
+    }
+
+    /// Parses a persisted in-flight CoreML breadcrumb.
+    public static func parseInFlightBreadcrumb(
+        _ raw: String?
+    ) -> (osSignature: String, operation: LocalWhisperCoreMLOperation)? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let sep = trimmed.lastIndex(of: "|") else {
+            return nil
+        }
+        let sig = String(trimmed[..<sep]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let opRaw = String(trimmed[trimmed.index(after: sep)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sig.isEmpty, let op = LocalWhisperCoreMLOperation(rawValue: opRaw) else {
+            return nil
+        }
+        return (sig, op)
+    }
+
+    /// Blocks automatic local loading/transcription after an abnormal termination on the current OS
+    /// version until the user explicitly retries in Settings, deletes the model, or upgrades iPadOS.
+    public static func isAutoLoadBlocked(
+        crashRecord: LocalWhisperCrashRecord?,
+        currentOSSignature: String
+    ) -> Bool {
+        guard let crashRecord, crashRecord.count > 0 else { return false }
+        let current = prewarmSignature(osVersion: currentOSSignature)
+        guard !current.isEmpty else { return false }
+        return crashRecord.osSignature == current
+    }
+
+    /// Returns whether the post-memory-warning cooldown is still active.
+    public static func isMemoryWarningCooldownActive(
+        lastWarningUptime: TimeInterval?,
+        nowUptime: TimeInterval,
+        cooldownSeconds: TimeInterval = memoryWarningCooldownSeconds
+    ) -> Bool {
+        guard let lastWarningUptime,
+              lastWarningUptime.isFinite,
+              nowUptime.isFinite,
+              cooldownSeconds > 0 else {
+            return false
+        }
+        let elapsed = nowUptime - lastWarningUptime
+        return elapsed >= 0 && elapsed < cooldownSeconds
+    }
+
+    /// Determines whether automatic dictation-start warmup may launch CoreML preparation.
+    public static func shouldAllowAutoWarmup(
+        isForeground: Bool,
+        isCriticalThermal: Bool,
+        crashRecord: LocalWhisperCrashRecord?,
+        currentOSSignature: String,
+        lastMemoryWarningUptime: TimeInterval?,
+        nowUptime: TimeInterval
+    ) -> Bool {
+        guard isForeground, !isCriticalThermal else { return false }
+        if isAutoLoadBlocked(crashRecord: crashRecord, currentOSSignature: currentOSSignature) {
+            return false
+        }
+        if isMemoryWarningCooldownActive(lastWarningUptime: lastMemoryWarningUptime, nowUptime: nowUptime) {
+            return false
+        }
+        return true
+    }
+}
+
 /// Pure-Swift Whisper prompt conditioning and transcript post-processing helpers
 /// (mirrors `server/internal/transcribe/whisper.go` so on-device and server paths behave identically).
 public enum WhisperTranscriptHelper {

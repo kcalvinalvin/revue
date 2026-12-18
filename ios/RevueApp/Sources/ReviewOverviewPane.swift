@@ -434,6 +434,32 @@ struct ReviewOverviewPane: View {
                             .font(.caption2)
                             .foregroundStyle(T3QueuePalette.textSecondary)
                     }
+                    Spacer()
+                    Button("Cancel", role: .destructive) {
+                        whisperEngine.cancelActivePreparation()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.semibold))
+                }
+
+            case let .loading(active) where active == model:
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .tint(T3QueuePalette.accentBlue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Loading \(model.shortName) into iPad memory...")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(T3QueuePalette.textPrimary)
+                        Text("Using server Whisper until ready")
+                            .font(.caption2)
+                            .foregroundStyle(T3QueuePalette.textSecondary)
+                    }
+                    Spacer()
+                    Button("Cancel", role: .destructive) {
+                        whisperEngine.cancelActivePreparation()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.semibold))
                 }
 
             case let .failed(active, message) where active == model:
@@ -453,23 +479,37 @@ struct ReviewOverviewPane: View {
                 .tint(T3QueuePalette.accentBlue)
 
             default:
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Download \(model.shortName) (\(model.approxSizeLabel))")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(T3QueuePalette.textPrimary)
-                        Text("One-time download for fast local dictation on iPad. Uses server Whisper until ready.")
-                            .font(.caption2)
-                            .foregroundStyle(T3QueuePalette.textSecondary)
-                    }
-                    Spacer()
-                    Button("Download") {
+                if let crash = whisperEngine.crashRecord(for: model) {
+                    Text("On-device \(model.shortName) paused after an earlier crash during \(crash.operation.displayLabel) — using server Whisper.")
+                        .font(.caption)
+                        .foregroundStyle(T3QueuePalette.queuedAmber)
+                    Button {
                         whisperEngine.startDownloadAndLoad(model: model)
+                    } label: {
+                        Label("Retry \(model.shortName)", systemImage: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.borderless)
                     .tint(T3QueuePalette.accentBlue)
-                    .controlSize(.small)
-                    .accessibilityIdentifier("revue.inbox.downloadWhisperButton")
+                } else {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Download \(model.shortName) (\(model.approxSizeLabel))")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(T3QueuePalette.textPrimary)
+                            Text("One-time download for fast local dictation on iPad. Uses server Whisper until ready.")
+                                .font(.caption2)
+                                .foregroundStyle(T3QueuePalette.textSecondary)
+                        }
+                        Spacer()
+                        Button("Download") {
+                            whisperEngine.startDownloadAndLoad(model: model)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(T3QueuePalette.accentBlue)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("revue.inbox.downloadWhisperButton")
+                    }
                 }
             }
         }

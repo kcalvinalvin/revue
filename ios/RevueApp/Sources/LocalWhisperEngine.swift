@@ -46,6 +46,7 @@ enum LocalWhisperPhase: Equatable, Sendable {
 }
 
 private enum LocalWhisperWorkerStage: Sendable {
+    case idle
     case downloading(Double)
     case specializing
     case loading
@@ -58,6 +59,9 @@ enum LocalWhisperError: LocalizedError, Sendable {
     case modelStillLoading(LocalWhisperModel)
     case modelLoadTimedOut(LocalWhisperModel)
     case transcriptionTimedOut(LocalWhisperModel)
+    case previousCrashGuard(LocalWhisperModel, operation: LocalWhisperCoreMLOperation)
+    case memoryPressureCooldown(LocalWhisperModel)
+    case appBackgrounded(LocalWhisperModel)
     case engineBusy
     case storageUnavailable
     case emptyAudioFile
@@ -74,6 +78,12 @@ enum LocalWhisperError: LocalizedError, Sendable {
             return "Timed out loading \(model.shortName) on iPad."
         case let .transcriptionTimedOut(model):
             return "On-device \(model.shortName) timed out."
+        case let .previousCrashGuard(model, operation):
+            return "On-device \(model.shortName) crashed previously during \(operation.displayLabel)."
+        case let .memoryPressureCooldown(model):
+            return "Skipping on-device \(model.shortName) after a recent iPad memory warning."
+        case let .appBackgrounded(model):
+            return "Paused on-device \(model.shortName) while app is in background."
         case .engineBusy:
             return "On-device Whisper is still finishing a previous request."
         case .storageUnavailable:
@@ -81,6 +91,100 @@ enum LocalWhisperError: LocalizedError, Sendable {
         case .emptyAudioFile:
             return "Recorded audio clip was empty."
         }
+    }
+}
+
+private final class InFlightCoreMLTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isBackgrounded = false
+    private var isTerminating = false
+    private var activeOps: [LocalWhisperModel: LocalWhisperCoreMLOperation] = [:]
+
+    func begin(
+        _ operation: LocalWhisperCoreMLOperation,
+        for model: LocalWhisperModel,
+        osSignature: String,
+        keyPrefix: String
+    ) {
+        let shouldFlush: Bool
+        lock.lock()
+        if isTerminating {
+            shouldFlush = false
+        } else {
+            activeOps[model] = operation
+            if !isBackgrounded {
+                let breadcrumb = LocalWhisperLifecyclePolicy.encodeInFlightBreadcrumb(
+                    osSignature: osSignature,
+                    operation: operation
+                )
+                UserDefaults.standard.set(breadcrumb, forKey: keyPrefix + model.rawValue)
+                shouldFlush = true
+            } else {
+                shouldFlush = false
+            }
+        }
+        lock.unlock()
+        // Flush outside the lock (always on a background CoreML thread, never blocking MainActor).
+        if shouldFlush {
+            UserDefaults.standard.synchronize()
+        }
+    }
+
+    func end(for model: LocalWhisperModel, keyPrefix: String) {
+        lock.lock()
+        activeOps.removeValue(forKey: model)
+        UserDefaults.standard.removeObject(forKey: keyPrefix + model.rawValue)
+        lock.unlock()
+    }
+
+    func setBackgrounded(_ backgrounded: Bool, osSignature: String, keyPrefix: String) {
+        lock.lock()
+        isBackgrounded = backgrounded
+        if backgrounded || isTerminating {
+            for model in LocalWhisperModel.allCases {
+                UserDefaults.standard.removeObject(forKey: keyPrefix + model.rawValue)
+            }
+        } else {
+            for (model, operation) in activeOps {
+                let breadcrumb = LocalWhisperLifecyclePolicy.encodeInFlightBreadcrumb(
+                    osSignature: osSignature,
+                    operation: operation
+                )
+                UserDefaults.standard.set(breadcrumb, forKey: keyPrefix + model.rawValue)
+            }
+        }
+        lock.unlock()
+    }
+
+    func markTerminatingAndClearAll(keyPrefix: String) {
+        lock.lock()
+        isTerminating = true
+        activeOps.removeAll()
+        for model in LocalWhisperModel.allCases {
+            UserDefaults.standard.removeObject(forKey: keyPrefix + model.rawValue)
+        }
+        lock.unlock()
+    }
+}
+
+private final class CoreMLResultBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<T, Error>?
+
+    func set(_ value: Result<T, Error>) {
+        lock.lock()
+        result = value
+        lock.unlock()
+    }
+
+    func get() throws -> T {
+        lock.lock()
+        let captured = result
+        lock.unlock()
+        guard let captured else {
+            throw CancellationError()
+        }
+        return try captured.get()
     }
 }
 
@@ -309,6 +413,9 @@ private enum LocalWhisperModelStorage {
     ]
     static let prewarmDefaultsPrefix = "revue.whisper.prewarmedOS."
     static let relativeFolderDefaultsPrefix = "revue.whisper.relativeFolder."
+    static let inFlightOpDefaultsPrefix = "revue.whisper.inFlightCoreMLOp."
+    static let crashRecordDefaultsPrefix = "revue.whisper.crashRecord."
+    private static let inFlightTracker = InFlightCoreMLTracker()
 
     static func storageBaseURL() throws -> URL {
         let fm = FileManager.default
@@ -341,11 +448,8 @@ private enum LocalWhisperModelStorage {
             .appendingPathComponent(model.rawValue, isDirectory: true)
     }
 
-    static func isModelReadyOnDisk(_ model: LocalWhisperModel) -> Bool {
-        guard let folder = resolvedModelFolder(for: model) else { return false }
+    static func hasRequiredCoreMLBundles(in folder: URL) -> Bool {
         let fm = FileManager.default
-        let marker = folder.appendingPathComponent(readyMarkerFilename)
-        guard fm.fileExists(atPath: marker.path) else { return false }
         for bundle in requiredCoreMLBundles {
             if !fm.fileExists(atPath: folder.appendingPathComponent(bundle).path) {
                 return false
@@ -354,20 +458,112 @@ private enum LocalWhisperModelStorage {
         return true
     }
 
+    static func isModelReadyOnDisk(_ model: LocalWhisperModel) -> Bool {
+        guard let folder = resolvedModelFolder(for: model) else { return false }
+        let marker = folder.appendingPathComponent(readyMarkerFilename)
+        guard FileManager.default.fileExists(atPath: marker.path) else { return false }
+        return hasRequiredCoreMLBundles(in: folder)
+    }
+
     static func prewarmSignature() -> String {
-        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
-        let buildVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "0"
-        return "\(osVersion)|\(buildVersion)"
+        LocalWhisperLifecyclePolicy.prewarmSignature(
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString
+        )
     }
 
     static func needsPrewarm(for model: LocalWhisperModel) -> Bool {
         let key = prewarmDefaultsPrefix + model.rawValue
-        return UserDefaults.standard.string(forKey: key) != prewarmSignature()
+        return LocalWhisperLifecyclePolicy.needsPrewarm(
+            storedSignature: UserDefaults.standard.string(forKey: key),
+            currentOSSignature: prewarmSignature()
+        )
     }
 
     static func markPrewarmed(for model: LocalWhisperModel) {
         let key = prewarmDefaultsPrefix + model.rawValue
         UserDefaults.standard.set(prewarmSignature(), forKey: key)
+    }
+
+    static func beginInFlightCoreMLOperation(
+        _ operation: LocalWhisperCoreMLOperation,
+        for model: LocalWhisperModel
+    ) {
+        inFlightTracker.begin(
+            operation,
+            for: model,
+            osSignature: prewarmSignature(),
+            keyPrefix: inFlightOpDefaultsPrefix
+        )
+    }
+
+    static func endInFlightCoreMLOperation(for model: LocalWhisperModel) {
+        inFlightTracker.end(for: model, keyPrefix: inFlightOpDefaultsPrefix)
+    }
+
+    /// Suppresses persisted in-flight breadcrumbs while backgrounded so normal iOS background
+    /// suspension/eviction is never misreported as a crash, and restores them if a CoreML call
+    /// is still executing when the user returns to the foreground.
+    static func setAppBackgrounded(_ backgrounded: Bool) {
+        inFlightTracker.setBackgrounded(
+            backgrounded,
+            osSignature: prewarmSignature(),
+            keyPrefix: inFlightOpDefaultsPrefix
+        )
+    }
+
+    /// Clears persisted in-flight breadcrumbs on clean app termination (e.g. App Switcher swipe-up).
+    static func clearAllInFlightBreadcrumbsForCleanTermination() {
+        inFlightTracker.markTerminatingAndClearAll(keyPrefix: inFlightOpDefaultsPrefix)
+    }
+
+    static func loadCrashRecord(for model: LocalWhisperModel) -> LocalWhisperCrashRecord? {
+        let key = crashRecordDefaultsPrefix + model.rawValue
+        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(LocalWhisperCrashRecord.self, from: data)
+    }
+
+    static func saveCrashRecord(_ record: LocalWhisperCrashRecord, for model: LocalWhisperModel) {
+        let key = crashRecordDefaultsPrefix + model.rawValue
+        if let data = try? JSONEncoder().encode(record) {
+            UserDefaults.standard.set(data, forKey: key)
+            UserDefaults.standard.synchronize()
+        }
+    }
+
+    static func clearCrashRecord(for model: LocalWhisperModel) {
+        UserDefaults.standard.removeObject(forKey: crashRecordDefaultsPrefix + model.rawValue)
+        UserDefaults.standard.synchronize()
+    }
+
+    /// Inspects persisted in-flight CoreML breadcrumbs on launch. Any leftover breadcrumb means the
+    /// previous process died abnormally (e.g. Jetsam OOM kill or CoreML crash) mid-operation.
+    static func harvestCrashedOperationsOnLaunch() -> [LocalWhisperModel: LocalWhisperCrashRecord] {
+        let currentSig = prewarmSignature()
+        var active: [LocalWhisperModel: LocalWhisperCrashRecord] = [:]
+        for model in LocalWhisperModel.allCases {
+            let inFlightKey = inFlightOpDefaultsPrefix + model.rawValue
+            if let parsed = LocalWhisperLifecyclePolicy.parseInFlightBreadcrumb(
+                UserDefaults.standard.string(forKey: inFlightKey)
+            ) {
+                UserDefaults.standard.removeObject(forKey: inFlightKey)
+                let existing = loadCrashRecord(for: model)
+                let nextCount = (existing?.osSignature == parsed.osSignature ? (existing?.count ?? 0) : 0) + 1
+                let updated = LocalWhisperCrashRecord(
+                    osSignature: parsed.osSignature,
+                    operation: parsed.operation,
+                    count: nextCount
+                )
+                saveCrashRecord(updated, for: model)
+            }
+            if let record = loadCrashRecord(for: model),
+               LocalWhisperLifecyclePolicy.isAutoLoadBlocked(
+                   crashRecord: record,
+                   currentOSSignature: currentSig
+               ) {
+                active[model] = record
+            }
+        }
+        return active
     }
 
     static func downloadedModelSet() -> Set<LocalWhisperModel> {
@@ -389,23 +585,60 @@ private final class WhisperPipeBox: @unchecked Sendable {
         self.pipe = pipe
     }
 
-    static func load(
+    private static func makeComputeOptions() -> ModelComputeOptions {
+        // Keep MelSpectrogram on CPU (matching WhisperKit 1.2+) to avoid Metal GPU allocation
+        // spikes and background-GPU execution terminations while AudioEncoder/TextDecoder use ANE.
+        ModelComputeOptions(melCompute: .cpuOnly)
+    }
+
+    /// Runs one-time CoreML ANE specialization strictly one model bundle at a time (`load: false`)
+    /// so AudioEncoder and TextDecoder are never resident in memory simultaneously during compile.
+    static func prewarmOnly(
         model: LocalWhisperModel,
         storageBase: URL,
-        modelFolder: URL,
-        prewarm: Bool
-    ) async throws -> WhisperPipeBox {
+        modelFolder: URL
+    ) async throws {
+        LocalWhisperModelStorage.beginInFlightCoreMLOperation(.prewarm, for: model)
+        defer { LocalWhisperModelStorage.endInFlightCoreMLOperation(for: model) }
+
         let config = WhisperKitConfig(
             model: model.rawValue,
             downloadBase: storageBase,
             modelRepo: LocalWhisperModel.huggingFaceRepo,
             modelFolder: modelFolder.path,
             tokenizerFolder: storageBase,
-            computeOptions: ModelComputeOptions(),
+            computeOptions: makeComputeOptions(),
             segmentSeeker: MonotonicSegmentSeeker(),
             verbose: false,
             logLevel: .error,
-            prewarm: prewarm,
+            prewarm: true,
+            load: false,
+            download: false
+        )
+        let prewarmed = try await WhisperKit(config)
+        await prewarmed.unloadModels()
+        try Task.checkCancellation()
+    }
+
+    static func load(
+        model: LocalWhisperModel,
+        storageBase: URL,
+        modelFolder: URL
+    ) async throws -> WhisperPipeBox {
+        LocalWhisperModelStorage.beginInFlightCoreMLOperation(.load, for: model)
+        defer { LocalWhisperModelStorage.endInFlightCoreMLOperation(for: model) }
+
+        let config = WhisperKitConfig(
+            model: model.rawValue,
+            downloadBase: storageBase,
+            modelRepo: LocalWhisperModel.huggingFaceRepo,
+            modelFolder: modelFolder.path,
+            tokenizerFolder: storageBase,
+            computeOptions: makeComputeOptions(),
+            segmentSeeker: MonotonicSegmentSeeker(),
+            verbose: false,
+            logLevel: .error,
+            prewarm: false,
             load: true,
             download: false
         )
@@ -433,8 +666,12 @@ private final class WhisperPipeBox: @unchecked Sendable {
 
     func transcribe(
         audioPath: String,
+        model: LocalWhisperModel,
         options: DecodingOptions
     ) async throws -> String {
+        LocalWhisperModelStorage.beginInFlightCoreMLOperation(.transcribe, for: model)
+        defer { LocalWhisperModelStorage.endInFlightCoreMLOperation(for: model) }
+
         // WhisperKit checks `Task.checkCancellation()` before mel, encoder, and every decoder step,
         // so passing `callback: nil` avoids spawning hundreds of per-token detached tasks.
         let results: [TranscriptionResult] = try await self.pipe.transcribe(
@@ -451,6 +688,43 @@ private actor LocalWhisperWorker {
     private var pipeBox: WhisperPipeBox?
     private var loadedModel: LocalWhisperModel?
     private var activeTranscriptions: Int = 0
+    private var activeCoreMLOperationTask: Task<Void, Never>?
+
+    func hasActiveCoreMLOperation() -> Bool {
+        activeCoreMLOperationTask != nil
+    }
+
+    private func runSerializedCoreML<T: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        while let previous = activeCoreMLOperationTask {
+            await previous.value
+            try Task.checkCancellation()
+        }
+        try Task.checkCancellation()
+
+        let box = CoreMLResultBox<T>()
+        let opTask = Task<Void, Never> {
+            do {
+                let value = try await operation()
+                box.set(.success(value))
+            } catch {
+                box.set(.failure(error))
+            }
+        }
+        activeCoreMLOperationTask = opTask
+        defer {
+            if activeCoreMLOperationTask == opTask {
+                activeCoreMLOperationTask = nil
+            }
+        }
+        await withTaskCancellationHandler {
+            await opTask.value
+        } onCancel: {
+            opTask.cancel()
+        }
+        return try box.get()
+    }
 
     func storageBaseURL() throws -> URL {
         try LocalWhisperModelStorage.storageBaseURL()
@@ -480,14 +754,23 @@ private actor LocalWhisperWorker {
         pipeBox != nil && loadedModel == model
     }
 
+    @discardableResult
     func ensureLoaded(
         model: LocalWhisperModel,
         allowDownload: Bool,
+        loadAfterPrewarm: Bool = true,
         onStage: @escaping @Sendable (LocalWhisperWorkerStage) -> Void
-    ) async throws {
+    ) async throws -> Bool {
+        while let previous = activeCoreMLOperationTask {
+            await previous.value
+            try Task.checkCancellation()
+        }
+        guard activeTranscriptions == 0 else {
+            throw LocalWhisperError.engineBusy
+        }
         if pipeBox != nil && loadedModel == model {
             onStage(.ready)
-            return
+            return true
         }
 
         if let existing = pipeBox {
@@ -512,7 +795,7 @@ private actor LocalWhisperWorker {
                 downloadBase: storageBase,
                 useBackgroundSession: false,
                 from: LocalWhisperModel.huggingFaceRepo
-            ) { progress in
+            ) { @Sendable progress in
                 let raw = progress.fractionCompleted
                 let clamped = raw.isFinite ? min(1.0, max(0.0, raw)) : 0.0
                 if throttle.shouldReport(clamped) {
@@ -521,45 +804,107 @@ private actor LocalWhisperWorker {
             }
             try Task.checkCancellation()
             saveRelativeFolderPath(downloadedFolder, relativeTo: storageBase, for: model)
+            // Persist download completion as soon as all CoreML bundles exist on disk so a
+            // subsequent prewarm crash or cancellation never orphans ~632 MB without a Delete action.
+            if LocalWhisperModelStorage.hasRequiredCoreMLBundles(in: downloadedFolder) {
+                let markerURL = downloadedFolder.appendingPathComponent(LocalWhisperModelStorage.readyMarkerFilename)
+                try Data("ok\n".utf8).write(to: markerURL, options: .atomic)
+            }
             modelFolder = downloadedFolder
         }
 
+        let markerURL = modelFolder.appendingPathComponent(LocalWhisperModelStorage.readyMarkerFilename)
         let needsPrewarm = LocalWhisperModelStorage.needsPrewarm(for: model)
-        onStage(needsPrewarm ? .specializing : .loading)
+        if needsPrewarm {
+            // Never execute CoreML ANE specialization after the app has moved to background
+            // (or under critical thermal pressure for automatic background prewarm).
+            let isForeground = await MainActor.run { UIApplication.shared.applicationState != .background }
+            guard isForeground else {
+                throw LocalWhisperError.appBackgrounded(model)
+            }
+            if !loadAfterPrewarm && ProcessInfo.processInfo.thermalState == .critical {
+                throw CancellationError()
+            }
+            onStage(.specializing)
+            try await runWithNonBlockingTimeout(
+                seconds: WhisperTranscriptHelper.localModelPrewarmHardTimeoutSeconds,
+                timeoutError: { LocalWhisperError.modelLoadTimedOut(model) },
+                cancelWorkOnTimeout: true,
+                cancelWorkOnParentCancel: true
+            ) {
+                try await self.runSerializedCoreML {
+                    try await WhisperPipeBox.prewarmOnly(
+                        model: model,
+                        storageBase: storageBase,
+                        modelFolder: modelFolder
+                    )
+                }
+            }
+            try Task.checkCancellation()
 
-        let loadedBox = try await WhisperPipeBox.load(
-            model: model,
-            storageBase: storageBase,
-            modelFolder: modelFolder,
-            prewarm: needsPrewarm
-        )
+            // Persist ANE specialization completion immediately after single-model prewarm succeeds.
+            try Data("ok\n".utf8).write(to: markerURL, options: .atomic)
+            LocalWhisperModelStorage.markPrewarmed(for: model)
+
+            if !loadAfterPrewarm {
+                onStage(.idle)
+                return false
+            }
+
+            // Let CoreML/ARC release specialization buffers before loading all model weights.
+            try await Task.sleep(nanoseconds: 500_000_000)
+            try Task.checkCancellation()
+        }
+
+        let isForegroundForLoad = await MainActor.run { UIApplication.shared.applicationState != .background }
+        guard isForegroundForLoad else {
+            throw LocalWhisperError.appBackgrounded(model)
+        }
+        onStage(.loading)
+
+        let loadedBox = try await runWithNonBlockingTimeout(
+            seconds: WhisperTranscriptHelper.localModelLoadHardTimeoutSeconds,
+            timeoutError: { LocalWhisperError.modelLoadTimedOut(model) },
+            cancelWorkOnTimeout: true,
+            cancelWorkOnParentCancel: true
+        ) {
+            try await self.runSerializedCoreML {
+                try await WhisperPipeBox.load(
+                    model: model,
+                    storageBase: storageBase,
+                    modelFolder: modelFolder
+                )
+            }
+        }
         try Task.checkCancellation()
 
-        // Mark download + tokenizer + CoreML specialization complete only after full load succeeds.
-        let markerURL = modelFolder.appendingPathComponent(LocalWhisperModelStorage.readyMarkerFilename)
+        // Ensure marker + prewarm signature remain persisted on disk once full load succeeds.
         try Data("ok\n".utf8).write(to: markerURL, options: .atomic)
         LocalWhisperModelStorage.markPrewarmed(for: model)
 
         self.pipeBox = loadedBox
         self.loadedModel = model
         onStage(.ready)
+        return true
     }
 
     func transcribe(
         audioURL: URL,
         model: LocalWhisperModel,
-        hints: [String],
-        onStage: @escaping @Sendable (LocalWhisperWorkerStage) -> Void
+        hints: [String]
     ) async throws -> LocalWhisperResult {
         guard FileManager.default.fileExists(atPath: audioURL.path) else {
             throw LocalWhisperError.emptyAudioFile
         }
-
-        if pipeBox == nil || loadedModel != model {
-            try await ensureLoaded(model: model, allowDownload: false, onStage: onStage)
+        guard activeTranscriptions == 0 else {
+            throw LocalWhisperError.engineBusy
         }
-        guard let activeBox = pipeBox else {
-            throw LocalWhisperError.modelNotDownloaded(model)
+        let isForeground = await MainActor.run { UIApplication.shared.applicationState != .background }
+        guard isForeground else {
+            throw LocalWhisperError.appBackgrounded(model)
+        }
+        guard let activeBox = pipeBox, loadedModel == model else {
+            throw LocalWhisperError.modelStillLoading(model)
         }
 
         let promptText = WhisperTranscriptHelper.buildOnDevicePrompt(hints: hints)
@@ -568,15 +913,12 @@ private actor LocalWhisperWorker {
             maxTokens: WhisperTranscriptHelper.maxOnDevicePromptTokens
         )
 
-        // Workarounds for upstream WhisperKit v1.1.1 bugs on iPadOS 18+ / Large v3 Turbo:
-        // - `withoutTimestamps: true`: bypasses `TimestampRulesFilter.sampleBegin` prefix(3) bug
-        //   (#569) where multilingual + promptTokens disables timestamp guards and can infinite-loop
-        //   `seek` in `TranscribeTask.run` (we only consume plain text).
+        // Conservative DecodingOptions for iPadOS / Large v3 Turbo:
+        // - `withoutTimestamps: true`: we only consume plain text and avoid timestamp-loop edge cases.
         // - `firstTokenLogProbThreshold: nil`: avoids spurious empty-output aborts when promptTokens
-        //   shift the first token distribution on turbo models (#438 / #372).
-        // - `temperatureFallbackCount: 0`: stays on greedy argmax and avoids v1.1.1's broken
-        //   MLTensor cumulative-sum argsort tie bug at temperature > 0 (#575).
-        // - `windowClipTime: 0.0`: prevents clips <= 1.0s from executing zero decode windows (#538).
+        //   shift the first token distribution on turbo models.
+        // - `temperatureFallbackCount: 0`: stays on fast greedy argmax decoding.
+        // - `windowClipTime: 0.0`: prevents clips <= 1.0s from executing zero decode windows.
         // - `sampleLength: 224` + `concurrentWorkerCount: 1`: caps worst-case decode steps and
         //   avoids competing CoreML ANE predictions on iPad.
         let options = DecodingOptions(
@@ -602,10 +944,13 @@ private actor LocalWhisperWorker {
         activeTranscriptions += 1
         defer { activeTranscriptions = max(0, activeTranscriptions - 1) }
 
-        let joined = try await activeBox.transcribe(
-            audioPath: audioURL.path,
-            options: options
-        )
+        let joined = try await runSerializedCoreML {
+            try await activeBox.transcribe(
+                audioPath: audioURL.path,
+                model: model,
+                options: options
+            )
+        }
         try Task.checkCancellation()
 
         let elapsedMs = max(1, Int64(((CFAbsoluteTimeGetCurrent() - started) * 1000.0).rounded()))
@@ -622,14 +967,20 @@ private actor LocalWhisperWorker {
         }
     }
 
-    /// Unloads cached CoreML weights only if no transcription is currently executing.
+    /// Unloads cached CoreML weights only if no transcription or CoreML load is currently executing.
     func unloadIfIdle() async -> Bool {
-        guard activeTranscriptions == 0 else { return false }
+        guard activeTranscriptions == 0, activeCoreMLOperationTask == nil else { return false }
         await unload()
         return true
     }
 
     func deleteDownloadedModel(_ model: LocalWhisperModel) async throws {
+        while let pendingCoreML = activeCoreMLOperationTask {
+            await pendingCoreML.value
+        }
+        guard activeTranscriptions == 0 else {
+            throw LocalWhisperError.engineBusy
+        }
         if loadedModel == model {
             await unload()
         }
@@ -653,6 +1004,7 @@ private actor LocalWhisperWorker {
         }
         UserDefaults.standard.removeObject(forKey: LocalWhisperModelStorage.prewarmDefaultsPrefix + model.rawValue)
         UserDefaults.standard.removeObject(forKey: LocalWhisperModelStorage.relativeFolderDefaultsPrefix + model.rawValue)
+        LocalWhisperModelStorage.clearCrashRecord(for: model)
     }
 
     private func saveRelativeFolderPath(_ folder: URL, relativeTo base: URL, for model: LocalWhisperModel) {
@@ -697,6 +1049,7 @@ final class LocalWhisperEngine: ObservableObject {
     @Published private(set) var phase: LocalWhisperPhase = .idle
     @Published private(set) var downloadedModels: Set<LocalWhisperModel> = []
     @Published private(set) var modelDiskSizes: [LocalWhisperModel: Int64] = [:]
+    @Published private(set) var crashedModels: [LocalWhisperModel: LocalWhisperCrashRecord] = [:]
 
     private static let idleEvictionDelayNs: UInt64 = 360_000_000_000 // 6 minutes idle eviction (> 5m max recording)
 
@@ -704,24 +1057,32 @@ final class LocalWhisperEngine: ObservableObject {
     private var prepareTask: Task<Void, Error>?
     private var prepareTaskModel: LocalWhisperModel?
     private var prepareTaskAllowsDownload = false
+    private var prepareTaskLoadsAfterPrewarm = false
+    private var prepareTaskIsPrewarmOnly = false
     private var drainingPrepareTask: Task<Void, Error>?
     private var idleUnloadTask: Task<Void, Never>?
     private var prepareGeneration: Int = 0
     private var usageEpoch: Int = 0
     private var inFlightWorkerTranscriptions: Int = 0
+    private var activeTranscriptionCancel: (() -> Void)?
     private var hasAutoTriggeredDownloadThisSession = false
+    private var lastMemoryWarningUptime: TimeInterval?
     private var memoryWarningToken: NSObjectProtocol?
     private var didEnterBackgroundToken: NSObjectProtocol?
+    private var willEnterForegroundToken: NSObjectProtocol?
+    private var willTerminateToken: NSObjectProtocol?
 
     private init() {
         downloadedModels = LocalWhisperModelStorage.downloadedModelSet()
+        crashedModels = LocalWhisperModelStorage.harvestCrashedOperationsOnLaunch()
+        LocalWhisperModelStorage.setAppBackgrounded(UIApplication.shared.applicationState == .background)
         memoryWarningToken = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
             queue: .main
         ) { _ in
             Task { @MainActor in
-                LocalWhisperEngine.shared.evictIfIdle()
+                LocalWhisperEngine.shared.handleMemoryWarning()
             }
         }
         didEnterBackgroundToken = NotificationCenter.default.addObserver(
@@ -729,9 +1090,24 @@ final class LocalWhisperEngine: ObservableObject {
             object: nil,
             queue: .main
         ) { _ in
+            LocalWhisperModelStorage.setAppBackgrounded(true)
             Task { @MainActor in
-                LocalWhisperEngine.shared.evictIfIdle()
+                LocalWhisperEngine.shared.handleDidEnterBackground()
             }
+        }
+        willEnterForegroundToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            LocalWhisperModelStorage.setAppBackgrounded(false)
+        }
+        willTerminateToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            LocalWhisperModelStorage.clearAllInFlightBreadcrumbsForCleanTermination()
         }
     }
 
@@ -741,6 +1117,22 @@ final class LocalWhisperEngine: ObservableObject {
 
     func isReady(_ model: LocalWhisperModel) -> Bool {
         phase == .ready(model: model)
+    }
+
+    func crashRecord(for model: LocalWhisperModel) -> LocalWhisperCrashRecord? {
+        guard let record = crashedModels[model],
+              LocalWhisperLifecyclePolicy.isAutoLoadBlocked(
+                  crashRecord: record,
+                  currentOSSignature: LocalWhisperModelStorage.prewarmSignature()
+              ) else {
+            return nil
+        }
+        return record
+    }
+
+    func clearCrashGuard(for model: LocalWhisperModel) {
+        crashedModels.removeValue(forKey: model)
+        LocalWhisperModelStorage.clearCrashRecord(for: model)
     }
 
     func formattedDiskSize(for model: LocalWhisperModel) -> String? {
@@ -756,19 +1148,28 @@ final class LocalWhisperEngine: ObservableObject {
 
     /// Warms up the user's selected on-device Whisper model on demand (when dictation begins)
     /// if it is already downloaded on disk (zero network requests). Skips background warmup
-    /// under critical thermal pressure to avoid compounding heat.
+    /// when backgrounded, under critical thermal pressure, during memory-warning cooldown, or
+    /// when a prior CoreML crash-guard record is active for that model.
     func warmUpIfDownloaded() {
         let prefs = ReaderPreferencesStore.load()
         guard prefs.dictationBackendMode == .onDeviceWhisper else {
             return
         }
-        guard ProcessInfo.processInfo.thermalState != .critical else {
+        let target = prefs.localWhisperModel
+        let allowed = LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
+            isForeground: UIApplication.shared.applicationState != .background,
+            isCriticalThermal: ProcessInfo.processInfo.thermalState == .critical,
+            crashRecord: crashedModels[target],
+            currentOSSignature: LocalWhisperModelStorage.prewarmSignature(),
+            lastMemoryWarningUptime: lastMemoryWarningUptime,
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        )
+        guard allowed else {
             return
         }
         usageEpoch += 1
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
-        let target = prefs.localWhisperModel
         Task {
             let onDisk: Bool
             if downloadedModels.contains(target) {
@@ -787,19 +1188,46 @@ final class LocalWhisperEngine: ObservableObject {
             if phase.isBusy {
                 return
             }
-            _ = try? await ensurePrepared(model: target, allowDownload: false)
+            // If a cancelled CoreML load is still unwinding, don't queue another warmup behind it.
+            if await worker.hasActiveCoreMLOperation() {
+                return
+            }
+            // Re-verify lifecycle gates after suspending on actor calls (app may have backgrounded,
+            // received a memory warning, or started another prepare task in the meantime).
+            let stillAllowed = LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
+                isForeground: UIApplication.shared.applicationState != .background,
+                isCriticalThermal: ProcessInfo.processInfo.thermalState == .critical,
+                crashRecord: crashedModels[target],
+                currentOSSignature: LocalWhisperModelStorage.prewarmSignature(),
+                lastMemoryWarningUptime: lastMemoryWarningUptime,
+                nowUptime: ProcessInfo.processInfo.systemUptime
+            )
+            guard stillAllowed, !phase.isBusy, phase != .ready(model: target) else {
+                return
+            }
+            _ = try? await ensurePrepared(model: target, allowDownload: false, loadAfterPrewarm: false)
         }
     }
 
     /// Starts the one-time Hugging Face download + CoreML specialization + load for `model`.
+    /// Explicit user invocation from Settings clears any previous crash-guard block for `model`.
     func startDownloadAndLoad(model: LocalWhisperModel) {
+        clearCrashGuard(for: model)
+        lastMemoryWarningUptime = nil
         if case .ready(let loaded) = phase, loaded == model {
             return
         }
-        if prepareTask != nil, prepareTaskModel == model, (prepareTaskAllowsDownload || downloadedModels.contains(model)) {
+        // Never cancel and restart an active 632 MB download at 0% if the user taps Download/Retry.
+        if case .downloading(let active, _) = phase, active == model {
             return
         }
-        let task = beginPrepareTask(model: model, allowDownload: true)
+        if prepareTask != nil,
+           prepareTaskModel == model,
+           (prepareTaskAllowsDownload || downloadedModels.contains(model)),
+           !prepareTaskIsPrewarmOnly {
+            return
+        }
+        let task = beginPrepareTask(model: model, allowDownload: true, loadAfterPrewarm: true)
         Task {
             _ = try? await task.value
         }
@@ -810,9 +1238,21 @@ final class LocalWhisperEngine: ObservableObject {
     func triggerOneTimeAutoDownloadIfNeeded(model: LocalWhisperModel) {
         guard !hasAutoTriggeredDownloadThisSession else { return }
         guard !downloadedModels.contains(model) else { return }
+        let allowed = LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
+            isForeground: UIApplication.shared.applicationState != .background,
+            isCriticalThermal: ProcessInfo.processInfo.thermalState == .critical,
+            crashRecord: crashedModels[model],
+            currentOSSignature: LocalWhisperModelStorage.prewarmSignature(),
+            lastMemoryWarningUptime: lastMemoryWarningUptime,
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        )
+        guard allowed else { return }
         if prepareTask != nil { return }
         hasAutoTriggeredDownloadThisSession = true
-        startDownloadAndLoad(model: model)
+        let task = beginPrepareTask(model: model, allowDownload: true, loadAfterPrewarm: false)
+        Task {
+            _ = try? await task.value
+        }
     }
 
     func cancelActivePreparation() {
@@ -824,6 +1264,8 @@ final class LocalWhisperEngine: ObservableObject {
         prepareTask = nil
         prepareTaskModel = nil
         prepareTaskAllowsDownload = false
+        prepareTaskLoadsAfterPrewarm = false
+        prepareTaskIsPrewarmOnly = false
         if phase.isBusy {
             phase = .idle
         }
@@ -833,7 +1275,15 @@ final class LocalWhisperEngine: ObservableObject {
         usageEpoch += 1
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
+        let previousReadyModel: LocalWhisperModel? = {
+            if case let .ready(m) = phase { return m }
+            return nil
+        }()
         cancelActivePreparation()
+        if case .ready = phase {
+            prepareGeneration += 1
+            phase = .idle
+        }
         let generation = prepareGeneration
         let toDrain = drainingPrepareTask
         drainingPrepareTask = nil
@@ -842,9 +1292,13 @@ final class LocalWhisperEngine: ObservableObject {
                 _ = try? await toDrain.value
             }
             guard self.prepareGeneration == generation else { return }
-            await worker.unload()
-            if self.prepareGeneration == generation, case .ready = phase {
-                phase = .idle
+            let didUnload = await worker.unloadIfIdle()
+            if !didUnload,
+               let previousReadyModel,
+               self.prepareGeneration == generation,
+               self.phase == .idle,
+               await worker.isLoaded(previousReadyModel) {
+                self.phase = .ready(model: previousReadyModel)
             }
         }
     }
@@ -860,6 +1314,7 @@ final class LocalWhisperEngine: ObservableObject {
         }
         do {
             try await worker.deleteDownloadedModel(model)
+            crashedModels.removeValue(forKey: model)
             if phase.activeModel == model {
                 phase = .idle
             }
@@ -871,8 +1326,8 @@ final class LocalWhisperEngine: ObservableObject {
 
     /// Transcribes `audioURL` locally if `model` is already warm or finishes loading quickly.
     /// Returns `nil` immediately if the model is not yet downloaded, or throws a typed
-    /// `LocalWhisperError` (e.g. `.modelSpecializing`, `.modelStillLoading`, `.transcriptionTimedOut`)
-    /// so the caller can fall back seamlessly to server Whisper without ever hanging.
+    /// `LocalWhisperError` (e.g. `.modelSpecializing`, `.modelStillLoading`, `.previousCrashGuard`)
+    /// so the caller can fall back seamlessly to server Whisper without ever hanging or crash-looping.
     func transcribeIfAvailableLocally(
         audioURL: URL,
         audioDurationSec: TimeInterval,
@@ -883,6 +1338,13 @@ final class LocalWhisperEngine: ObservableObject {
         usageEpoch += 1
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
+
+        if let crash = crashRecord(for: model) {
+            throw LocalWhisperError.previousCrashGuard(model, operation: crash.operation)
+        }
+        guard UIApplication.shared.applicationState != .background else {
+            throw LocalWhisperError.appBackgrounded(model)
+        }
 
         let onDisk: Bool
         if downloadedModels.contains(model) {
@@ -902,56 +1364,119 @@ final class LocalWhisperEngine: ObservableObject {
         }
 
         if phase != .ready(model: model) {
-            // Never block dictation behind a one-time Neural Engine specialization pass: kick it
-            // off in the background and let this clip transcribe via server Whisper immediately.
+            if LocalWhisperLifecyclePolicy.isMemoryWarningCooldownActive(
+                lastWarningUptime: lastMemoryWarningUptime,
+                nowUptime: ProcessInfo.processInfo.systemUptime
+            ) {
+                throw LocalWhisperError.memoryPressureCooldown(model)
+            }
+
+            // Never block dictation behind a one-time Neural Engine specialization pass: kick off
+            // single-model prewarm-only in the background and transcribe this clip via server now.
             if case .specializing(let active) = phase, active == model {
                 throw LocalWhisperError.modelSpecializing(model)
             }
             if LocalWhisperModelStorage.needsPrewarm(for: model) {
-                _ = ensurePrepareTask(model: model, allowDownload: false)
+                let workerBusy = await worker.hasActiveCoreMLOperation()
+                try Task.checkCancellation()
+                if UIApplication.shared.applicationState != .background,
+                   ProcessInfo.processInfo.thermalState != .critical,
+                   !LocalWhisperLifecyclePolicy.isMemoryWarningCooldownActive(
+                       lastWarningUptime: lastMemoryWarningUptime,
+                       nowUptime: ProcessInfo.processInfo.systemUptime
+                   ),
+                   !workerBusy,
+                   phase != .ready(model: model) {
+                    _ = ensurePrepareTask(model: model, allowDownload: false, loadAfterPrewarm: false)
+                }
                 throw LocalWhisperError.modelSpecializing(model)
             }
 
-            onStatus?("Loading \(model.shortName) on iPad...")
-            let prepTask = ensurePrepareTask(model: model, allowDownload: false)
-            // Keep the background warmup running if the caller times out or cancels so the next
-            // dictation starts warm, while immediately unblocking this clip for server fallback.
-            try await runWithNonBlockingTimeout(
-                seconds: WhisperTranscriptHelper.localModelReadyWaitSeconds,
-                timeoutError: { LocalWhisperError.modelStillLoading(model) },
-                cancelWorkOnTimeout: false,
-                cancelWorkOnParentCancel: false
-            ) {
-                try await prepTask.value
+            // If an earlier cancelled CoreML load is still unwinding, fall back to server now
+            // rather than waiting or piling up another load behind it.
+            let workerBusy = await worker.hasActiveCoreMLOperation()
+            try Task.checkCancellation()
+            if phase != .ready(model: model) {
+                if UIApplication.shared.applicationState == .background {
+                    throw LocalWhisperError.appBackgrounded(model)
+                }
+                if LocalWhisperLifecyclePolicy.isMemoryWarningCooldownActive(
+                    lastWarningUptime: lastMemoryWarningUptime,
+                    nowUptime: ProcessInfo.processInfo.systemUptime
+                ) {
+                    throw LocalWhisperError.memoryPressureCooldown(model)
+                }
+                if prepareTask == nil && workerBusy {
+                    throw LocalWhisperError.engineBusy
+                }
+
+                onStatus?("Loading \(model.shortName) on iPad...")
+                let prepTask = ensurePrepareTask(model: model, allowDownload: false, loadAfterPrewarm: false)
+                // Keep the background warmup running if the caller times out or cancels so the next
+                // dictation starts warm, while immediately unblocking this clip for server fallback.
+                do {
+                    try await runWithNonBlockingTimeout(
+                        seconds: WhisperTranscriptHelper.localModelReadyWaitSeconds,
+                        timeoutError: { LocalWhisperError.modelStillLoading(model) },
+                        cancelWorkOnTimeout: false,
+                        cancelWorkOnParentCancel: false
+                    ) {
+                        try await prepTask.value
+                    }
+                } catch is CancellationError {
+                    if Task.isCancelled {
+                        throw CancellationError()
+                    }
+                    // `prepTask` itself was cancelled by a memory warning or background transition;
+                    // translate into a typed fallback error so dictation falls back to server Whisper.
+                    if UIApplication.shared.applicationState == .background {
+                        throw LocalWhisperError.appBackgrounded(model)
+                    }
+                    if LocalWhisperLifecyclePolicy.isMemoryWarningCooldownActive(
+                        lastWarningUptime: lastMemoryWarningUptime,
+                        nowUptime: ProcessInfo.processInfo.systemUptime
+                    ) {
+                        throw LocalWhisperError.memoryPressureCooldown(model)
+                    }
+                    throw LocalWhisperError.modelStillLoading(model)
+                }
             }
         }
 
         try Task.checkCancellation()
+        guard UIApplication.shared.applicationState != .background else {
+            throw LocalWhisperError.appBackgrounded(model)
+        }
         guard inFlightWorkerTranscriptions == 0 else {
             throw LocalWhisperError.engineBusy
         }
+        guard phase == .ready(model: model) else {
+            throw LocalWhisperError.modelStillLoading(model)
+        }
+
+        // Copy the recorded clip to a private temp file owned by the worker task so the caller can
+        // safely delete `audioURL` on timeout/cancellation while CoreML finishes unwinding.
+        let ext = audioURL.pathExtension.isEmpty ? "m4a" : audioURL.pathExtension
+        let privateClipURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("revue-whisper-local-\(UUID().uuidString).\(ext)")
+        do {
+            try FileManager.default.copyItem(at: audioURL, to: privateClipURL)
+        } catch {
+            throw LocalWhisperError.emptyAudioFile
+        }
 
         inFlightWorkerTranscriptions += 1
-        let generation = prepareGeneration
         let timeoutSec = WhisperTranscriptHelper.localTranscriptionTimeoutSeconds(audioDurationSec: audioDurationSec)
         onStatus?("Transcribing on iPad (\(model.shortName))...")
 
-        return try await runWithNonBlockingTimeout(
-            seconds: timeoutSec,
-            timeoutError: { LocalWhisperError.transcriptionTimedOut(model) },
-            cancelWorkOnTimeout: true,
-            cancelWorkOnParentCancel: true
-        ) { [worker] in
+        let bgCancelTask = Task<LocalWhisperResult, Error> { [worker] in
+            defer { try? FileManager.default.removeItem(at: privateClipURL) }
             do {
                 let result = try await worker.transcribe(
-                    audioURL: audioURL,
+                    audioURL: privateClipURL,
                     model: model,
                     hints: hints
-                ) { stage in
-                    Task { @MainActor in
-                        LocalWhisperEngine.shared.applyWorkerStage(stage, for: model, generation: generation)
-                    }
-                }
+                )
                 await MainActor.run {
                     LocalWhisperEngine.shared.finishInFlightWorkerTranscription()
                 }
@@ -962,6 +1487,35 @@ final class LocalWhisperEngine: ObservableObject {
                 }
                 throw error
             }
+        }
+        activeTranscriptionCancel = {
+            bgCancelTask.cancel()
+        }
+        defer {
+            activeTranscriptionCancel = nil
+        }
+
+        do {
+            return try await runWithNonBlockingTimeout(
+                seconds: timeoutSec,
+                timeoutError: { LocalWhisperError.transcriptionTimedOut(model) },
+                cancelWorkOnTimeout: true,
+                cancelWorkOnParentCancel: true
+            ) {
+                try await withTaskCancellationHandler {
+                    try await bgCancelTask.value
+                } onCancel: {
+                    bgCancelTask.cancel()
+                }
+            }
+        } catch is CancellationError {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            if UIApplication.shared.applicationState == .background {
+                throw LocalWhisperError.appBackgrounded(model)
+            }
+            throw LocalWhisperError.transcriptionTimedOut(model)
         }
     }
 
@@ -980,6 +1534,9 @@ final class LocalWhisperEngine: ObservableObject {
         case let .failed(active, message) where active == model:
             return "Download/load failed: \(message)"
         default:
+            if let crash = crashRecord(for: model) {
+                return "Paused after previous iPad crash during \(crash.operation.displayLabel) — using server Whisper (tap Retry or try Small.en)"
+            }
             if downloadedModels.contains(model) {
                 if let size = formattedDiskSize(for: model) {
                     return "Downloaded (\(size)) — loads on demand"
@@ -990,27 +1547,48 @@ final class LocalWhisperEngine: ObservableObject {
         }
     }
 
-    private func ensurePrepared(model: LocalWhisperModel, allowDownload: Bool) async throws {
+    private func ensurePrepared(
+        model: LocalWhisperModel,
+        allowDownload: Bool,
+        loadAfterPrewarm: Bool
+    ) async throws {
         if case .ready(let loaded) = phase, loaded == model {
             return
         }
 
-        let task = ensurePrepareTask(model: model, allowDownload: allowDownload)
+        let task = ensurePrepareTask(
+            model: model,
+            allowDownload: allowDownload,
+            loadAfterPrewarm: loadAfterPrewarm
+        )
         try await task.value
     }
 
-    private func ensurePrepareTask(model: LocalWhisperModel, allowDownload: Bool) -> Task<Void, Error> {
+    private func ensurePrepareTask(
+        model: LocalWhisperModel,
+        allowDownload: Bool,
+        loadAfterPrewarm: Bool
+    ) -> Task<Void, Error> {
         if let existing = prepareTask,
            prepareTaskModel == model,
-           (allowDownload || !prepareTaskAllowsDownload || downloadedModels.contains(model)) {
+           (allowDownload || !prepareTaskAllowsDownload || downloadedModels.contains(model)),
+           (!prepareTaskIsPrewarmOnly || (LocalWhisperModelStorage.needsPrewarm(for: model) && !loadAfterPrewarm)) {
             return existing
         }
-        return beginPrepareTask(model: model, allowDownload: allowDownload)
+        return beginPrepareTask(
+            model: model,
+            allowDownload: allowDownload,
+            loadAfterPrewarm: loadAfterPrewarm
+        )
     }
 
     /// Synchronously creates and registers a preparation task (updating `phase` immediately on MainActor
     /// with zero run-loop race window for concurrent callers or UI status checks).
-    private func beginPrepareTask(model: LocalWhisperModel, allowDownload: Bool) -> Task<Void, Error> {
+    private func beginPrepareTask(
+        model: LocalWhisperModel,
+        allowDownload: Bool,
+        loadAfterPrewarm: Bool
+    ) -> Task<Void, Error> {
         usageEpoch += 1
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
@@ -1020,6 +1598,8 @@ final class LocalWhisperEngine: ObservableObject {
             prepareTask = nil
             prepareTaskModel = nil
             prepareTaskAllowsDownload = false
+            prepareTaskLoadsAfterPrewarm = false
+            prepareTaskIsPrewarmOnly = false
         }
 
         prepareGeneration += 1
@@ -1029,6 +1609,7 @@ final class LocalWhisperEngine: ObservableObject {
 
         let willDownload = allowDownload && !downloadedModels.contains(model)
         let needsPrewarm = LocalWhisperModelStorage.needsPrewarm(for: model)
+        let isPrewarmOnly = needsPrewarm && !loadAfterPrewarm
         if willDownload {
             phase = .downloading(model: model, progress: 0.0)
         } else if needsPrewarm {
@@ -1037,49 +1618,47 @@ final class LocalWhisperEngine: ObservableObject {
             phase = .loading(model: model)
         }
 
-        let loadTimeoutSec: TimeInterval? = willDownload
-            ? nil
-            : (needsPrewarm
-                ? WhisperTranscriptHelper.localModelPrewarmHardTimeoutSeconds
-                : WhisperTranscriptHelper.localModelLoadHardTimeoutSeconds)
-
         let task = Task<Void, Error> { [weak self, worker] in
             do {
                 if let previousDraining {
                     _ = try? await previousDraining.value
                 }
                 try Task.checkCancellation()
-                if let loadTimeoutSec {
-                    try await runWithNonBlockingTimeout(
-                        seconds: loadTimeoutSec,
-                        timeoutError: { LocalWhisperError.modelLoadTimedOut(model) },
-                        cancelWorkOnTimeout: true,
-                        cancelWorkOnParentCancel: true
-                    ) {
-                        try await worker.ensureLoaded(model: model, allowDownload: allowDownload) { stage in
-                            Task { @MainActor in
-                                LocalWhisperEngine.shared.applyWorkerStage(stage, for: model, generation: generation)
-                            }
-                        }
-                    }
-                } else {
-                    try await worker.ensureLoaded(model: model, allowDownload: allowDownload) { stage in
-                        Task { @MainActor in
-                            LocalWhisperEngine.shared.applyWorkerStage(stage, for: model, generation: generation)
-                        }
+                let didLoad = try await worker.ensureLoaded(
+                    model: model,
+                    allowDownload: allowDownload,
+                    loadAfterPrewarm: loadAfterPrewarm
+                ) { stage in
+                    Task { @MainActor in
+                        LocalWhisperEngine.shared.applyWorkerStage(stage, for: model, generation: generation)
                     }
                 }
-                self?.finishPrepareTaskSuccess(generation: generation)
+                self?.finishPrepareTaskSuccess(model: model, loaded: didLoad, generation: generation)
                 await self?.refreshInventory()
             } catch is CancellationError {
                 self?.finishPrepareTaskCancelled(generation: generation)
+                await self?.refreshInventory()
                 throw CancellationError()
+            } catch let whisperErr as LocalWhisperError {
+                if case .appBackgrounded = whisperErr {
+                    self?.finishPrepareTaskCancelled(generation: generation)
+                    await self?.refreshInventory()
+                    throw whisperErr
+                }
+                self?.finishPrepareTaskFailed(
+                    model: model,
+                    message: whisperErr.localizedDescription,
+                    generation: generation
+                )
+                await self?.refreshInventory()
+                throw whisperErr
             } catch {
                 self?.finishPrepareTaskFailed(
                     model: model,
                     message: error.localizedDescription,
                     generation: generation
                 )
+                await self?.refreshInventory()
                 throw error
             }
         }
@@ -1087,6 +1666,8 @@ final class LocalWhisperEngine: ObservableObject {
         prepareTask = task
         prepareTaskModel = model
         prepareTaskAllowsDownload = allowDownload
+        prepareTaskLoadsAfterPrewarm = loadAfterPrewarm
+        prepareTaskIsPrewarmOnly = isPrewarmOnly
         return task
     }
 
@@ -1097,21 +1678,31 @@ final class LocalWhisperEngine: ObservableObject {
         }
     }
 
-    private func finishPrepareTaskSuccess(generation: Int) {
+    private func finishPrepareTaskSuccess(model: LocalWhisperModel, loaded: Bool, generation: Int) {
         guard prepareGeneration == generation else { return }
+        prepareGeneration += 1
         prepareTask = nil
         prepareTaskModel = nil
         prepareTaskAllowsDownload = false
-        if inFlightWorkerTranscriptions == 0 {
+        prepareTaskLoadsAfterPrewarm = false
+        prepareTaskIsPrewarmOnly = false
+        if LocalWhisperModelStorage.isModelReadyOnDisk(model) {
+            downloadedModels.insert(model)
+        }
+        phase = loaded ? .ready(model: model) : .idle
+        if loaded && inFlightWorkerTranscriptions == 0 {
             scheduleIdleEviction()
         }
     }
 
     private func finishPrepareTaskCancelled(generation: Int) {
         guard prepareGeneration == generation else { return }
+        prepareGeneration += 1
         prepareTask = nil
         prepareTaskModel = nil
         prepareTaskAllowsDownload = false
+        prepareTaskLoadsAfterPrewarm = false
+        prepareTaskIsPrewarmOnly = false
         if phase.isBusy {
             phase = .idle
         }
@@ -1119,24 +1710,63 @@ final class LocalWhisperEngine: ObservableObject {
 
     private func finishPrepareTaskFailed(model: LocalWhisperModel, message: String, generation: Int) {
         guard prepareGeneration == generation else { return }
+        prepareGeneration += 1
         prepareTask = nil
         prepareTaskModel = nil
         prepareTaskAllowsDownload = false
+        prepareTaskLoadsAfterPrewarm = false
+        prepareTaskIsPrewarmOnly = false
         phase = .failed(model: model, message: message)
     }
 
     private func applyWorkerStage(_ stage: LocalWhisperWorkerStage, for model: LocalWhisperModel, generation: Int) {
         guard generation == prepareGeneration else { return }
         switch stage {
+        case .idle:
+            if LocalWhisperModelStorage.isModelReadyOnDisk(model) {
+                downloadedModels.insert(model)
+            }
+            if phase.activeModel == model {
+                phase = .idle
+            }
         case let .downloading(progress):
             phase = .downloading(model: model, progress: progress)
         case .specializing:
+            if LocalWhisperModelStorage.isModelReadyOnDisk(model) {
+                downloadedModels.insert(model)
+            }
             phase = .specializing(model: model)
         case .loading:
+            if LocalWhisperModelStorage.isModelReadyOnDisk(model) {
+                downloadedModels.insert(model)
+            }
             phase = .loading(model: model)
         case .ready:
+            downloadedModels.insert(model)
             phase = .ready(model: model)
         }
+    }
+
+    private func handleMemoryWarning() {
+        lastMemoryWarningUptime = ProcessInfo.processInfo.systemUptime
+        switch phase {
+        case .specializing, .loading:
+            cancelActivePreparation()
+        default:
+            break
+        }
+        evictIfIdle()
+    }
+
+    private func handleDidEnterBackground() {
+        switch phase {
+        case .specializing, .loading:
+            cancelActivePreparation()
+        default:
+            break
+        }
+        activeTranscriptionCancel?()
+        evictIfIdle()
     }
 
     private func scheduleIdleEviction() {
@@ -1152,20 +1782,21 @@ final class LocalWhisperEngine: ObservableObject {
         // Never interrupt an active download or transcription; safely evict idle warm weights
         // on memory warnings, app backgrounding, or after sustained dictation inactivity.
         guard inFlightWorkerTranscriptions == 0, !phase.isBusy else { return }
-        guard case .ready = phase else { return }
+        guard case let .ready(evictedModel) = phase else { return }
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
+        prepareGeneration += 1
         let generation = prepareGeneration
-        let epoch = usageEpoch
+        // Transition synchronously to `.idle` BEFORE awaiting `worker.unloadIfIdle()` so no
+        // concurrent caller can observe a stale `.ready` state and bypass cooldown/prewarm guards.
+        phase = .idle
         Task {
             let didUnload = await worker.unloadIfIdle()
-            if didUnload,
+            if !didUnload,
                self.prepareGeneration == generation,
-               self.usageEpoch == epoch,
-               inFlightWorkerTranscriptions == 0,
-               !phase.isBusy,
-               case .ready = phase {
-                phase = .idle
+               self.phase == .idle,
+               await worker.isLoaded(evictedModel) {
+                self.phase = .ready(model: evictedModel)
             }
         }
     }

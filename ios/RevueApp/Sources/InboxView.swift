@@ -1996,12 +1996,15 @@ struct InboxView: View {
                 if case let .ready(active) = whisperEngine.phase, active == model {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                } else if whisperEngine.isDownloaded(model) {
-                    Image(systemName: "internaldrive.fill")
-                        .foregroundStyle(.cyan)
                 } else if case let .failed(active, _) = whisperEngine.phase, active == model {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
+                } else if !(whisperEngine.phase.isBusy && whisperEngine.phase.activeModel == model) && whisperEngine.crashRecord(for: model) != nil {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                } else if whisperEngine.isDownloaded(model) {
+                    Image(systemName: "internaldrive.fill")
+                        .foregroundStyle(.cyan)
                 } else {
                     Image(systemName: "icloud.and.arrow.down")
                         .foregroundStyle(.secondary)
@@ -2048,7 +2051,7 @@ struct InboxView: View {
             }
         } else if whisperEngine.isDownloaded(model) {
             if !whisperEngine.isReady(model) {
-                Button("Load into Memory Now") {
+                Button(whisperEngine.crashRecord(for: model) != nil ? "Retry \(model.shortName) on iPad" : "Load into Memory Now") {
                     whisperEngine.startDownloadAndLoad(model: model)
                 }
                 .tint(.cyan)

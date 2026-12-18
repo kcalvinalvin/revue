@@ -11,7 +11,7 @@ packages:
     path: ../Packages/RevueCore
   ArgmaxOSS:
     url: https://github.com/argmaxinc/argmax-oss-swift.git
-    from: 1.1.1
+    from: 1.2.0
 
 targets:
   RevueApp:

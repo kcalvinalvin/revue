@@ -3949,6 +3949,97 @@ final class RevueCoreTests: XCTestCase {
         )
     }
 
+    func testLocalWhisperLifecyclePolicyPrewarmSignatureAndCrashGuard() throws {
+        let os26 = "Version 26.5 (Build 23F123)"
+        let os27 = "Version 27.0 (Build 24A100)"
+
+        // Prewarm signature is keyed on OS version alone (ignores CFBundleVersion bumps).
+        XCTAssertEqual(LocalWhisperLifecyclePolicy.prewarmSignature(osVersion: "  \(os26)\n"), os26)
+        XCTAssertTrue(LocalWhisperLifecyclePolicy.needsPrewarm(storedSignature: nil, currentOSSignature: os26))
+        XCTAssertTrue(LocalWhisperLifecyclePolicy.needsPrewarm(storedSignature: "", currentOSSignature: os26))
+        XCTAssertFalse(LocalWhisperLifecyclePolicy.needsPrewarm(storedSignature: os26, currentOSSignature: os26))
+        // Legacy "<osVersion>|<buildVersion>" entries on the same OS version do not force re-prewarm.
+        XCTAssertFalse(LocalWhisperLifecyclePolicy.needsPrewarm(storedSignature: "\(os26)|142", currentOSSignature: os26))
+        // Upgrading iPadOS invalidates both modern and legacy prewarm signatures.
+        XCTAssertTrue(LocalWhisperLifecyclePolicy.needsPrewarm(storedSignature: os26, currentOSSignature: os27))
+        XCTAssertTrue(LocalWhisperLifecyclePolicy.needsPrewarm(storedSignature: "\(os26)|142", currentOSSignature: os27))
+
+        // In-flight CoreML breadcrumbs round-trip cleanly and reject malformed strings.
+        let crumb = LocalWhisperLifecyclePolicy.encodeInFlightBreadcrumb(osSignature: os27, operation: .prewarm)
+        let parsed = LocalWhisperLifecyclePolicy.parseInFlightBreadcrumb(crumb)
+        XCTAssertEqual(parsed?.osSignature, os27)
+        XCTAssertEqual(parsed?.operation, .prewarm)
+        XCTAssertNil(LocalWhisperLifecyclePolicy.parseInFlightBreadcrumb(nil))
+        XCTAssertNil(LocalWhisperLifecyclePolicy.parseInFlightBreadcrumb("no-delimiter"))
+        XCTAssertNil(LocalWhisperLifecyclePolicy.parseInFlightBreadcrumb("\(os27)|unknown_op"))
+
+        // Crash record blocks auto-load on the same OS version and unblocks after an OS upgrade.
+        let crash = LocalWhisperCrashRecord(osSignature: os27, operation: .prewarm, count: 1)
+        let encodedCrash = try JSONEncoder().encode(crash)
+        let decodedCrash = try JSONDecoder().decode(LocalWhisperCrashRecord.self, from: encodedCrash)
+        XCTAssertEqual(decodedCrash, crash)
+        XCTAssertTrue(LocalWhisperLifecyclePolicy.isAutoLoadBlocked(crashRecord: crash, currentOSSignature: os27))
+        XCTAssertFalse(LocalWhisperLifecyclePolicy.isAutoLoadBlocked(crashRecord: crash, currentOSSignature: os26))
+        XCTAssertFalse(LocalWhisperLifecyclePolicy.isAutoLoadBlocked(crashRecord: nil, currentOSSignature: os27))
+
+        // Memory-warning cooldown blocks automatic warmup for 5 minutes and expires afterward.
+        XCTAssertFalse(LocalWhisperLifecyclePolicy.isMemoryWarningCooldownActive(lastWarningUptime: nil, nowUptime: 1000))
+        XCTAssertTrue(LocalWhisperLifecyclePolicy.isMemoryWarningCooldownActive(lastWarningUptime: 1000, nowUptime: 1050))
+        XCTAssertFalse(LocalWhisperLifecyclePolicy.isMemoryWarningCooldownActive(lastWarningUptime: 1000, nowUptime: 1301))
+
+        // Auto-warmup gate enforces foreground, thermal state, crash guard, and memory-warning cooldown.
+        XCTAssertTrue(
+            LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
+                isForeground: true,
+                isCriticalThermal: false,
+                crashRecord: nil,
+                currentOSSignature: os27,
+                lastMemoryWarningUptime: nil,
+                nowUptime: 1000
+            )
+        )
+        XCTAssertFalse(
+            LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
+                isForeground: false,
+                isCriticalThermal: false,
+                crashRecord: nil,
+                currentOSSignature: os27,
+                lastMemoryWarningUptime: nil,
+                nowUptime: 1000
+            )
+        )
+        XCTAssertFalse(
+            LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
+                isForeground: true,
+                isCriticalThermal: true,
+                crashRecord: nil,
+                currentOSSignature: os27,
+                lastMemoryWarningUptime: nil,
+                nowUptime: 1000
+            )
+        )
+        XCTAssertFalse(
+            LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
+                isForeground: true,
+                isCriticalThermal: false,
+                crashRecord: crash,
+                currentOSSignature: os27,
+                lastMemoryWarningUptime: nil,
+                nowUptime: 1000
+            )
+        )
+        XCTAssertFalse(
+            LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
+                isForeground: true,
+                isCriticalThermal: false,
+                crashRecord: nil,
+                currentOSSignature: os27,
+                lastMemoryWarningUptime: 900,
+                nowUptime: 1000
+            )
+        )
+    }
+
     func testWorkSessionModelsDecodePartitionOrderAndBranchPreview() throws {
         let json = """
         {
@@ -5779,6 +5870,7 @@ final class RevueCoreTests: XCTestCase {
         ("testSessionQueueModelsTimelinePartitioningBannerPriorityAndReorderMath", testSessionQueueModelsTimelinePartitioningBannerPriorityAndReorderMath),
         ("testQueuePartitioningCompactLocationsAndPreviewFormatting", testQueuePartitioningCompactLocationsAndPreviewFormatting),
         ("testDictationPreferencesDefaultsAndWhisperPromptCleanup", testDictationPreferencesDefaultsAndWhisperPromptCleanup),
+        ("testLocalWhisperLifecyclePolicyPrewarmSignatureAndCrashGuard", testLocalWhisperLifecyclePolicyPrewarmSignatureAndCrashGuard),
         ("testWorkSessionModelsDecodePartitionOrderAndBranchPreview", testWorkSessionModelsDecodePartitionOrderAndBranchPreview),
         ("testPushModelsDecodeValidationAndBlockingRules", testPushModelsDecodeValidationAndBlockingRules),
         ("testPollBackoffPolicyDoublesAndCapsSafely", testPollBackoffPolicyDoublesAndCapsSafely),

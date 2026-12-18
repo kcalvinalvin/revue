@@ -214,6 +214,7 @@ final class SpeechDictationController: ObservableObject {
     func toggleRecording(
         api: RevueAPIClient? = nil,
         contextualStrings: [String],
+        publishAudioLevel: Bool = true,
         onTranscript: @escaping @MainActor (String) -> Void
     ) {
         if isRecording {
@@ -234,7 +235,11 @@ final class SpeechDictationController: ObservableObject {
         onTranscriptCallback = onTranscript
         startTask?.cancel()
         startTask = Task { [weak self] in
-            await self?.startRecording(attempt: attempt, contextualStrings: contextualStrings)
+            await self?.startRecording(
+                attempt: attempt,
+                contextualStrings: contextualStrings,
+                publishAudioLevel: publishAudioLevel
+            )
         }
     }
 
@@ -257,7 +262,7 @@ final class SpeechDictationController: ObservableObject {
         statusMessage = nil
     }
 
-    private func startRecording(attempt: Int, contextualStrings: [String]) async {
+    private func startRecording(attempt: Int, contextualStrings: [String], publishAudioLevel: Bool) async {
         statusMessage = "Requesting microphone permission..."
 
         let micGranted = await AVAudioApplication.requestRecordPermission()
@@ -282,7 +287,9 @@ final class SpeechDictationController: ObservableObject {
             case .onDeviceWhisper:
                 let engine = LocalWhisperEngine.shared
                 let model = prefs.localWhisperModel
-                if engine.isDownloaded(model) {
+                if engine.crashRecord(for: model) != nil {
+                    statusMessage = "Listening (server Whisper — on-device \(model.shortName) paused after earlier crash)..."
+                } else if engine.isDownloaded(model) {
                     engine.warmUpIfDownloaded()
                     statusMessage = hintCount > 0
                         ? "Listening (on-device \(model.shortName), \(hintCount) code symbols)..."
@@ -303,29 +310,33 @@ final class SpeechDictationController: ObservableObject {
                     ? "Listening (server Whisper, \(hintCount) code symbols)..."
                     : "Listening (server Whisper)..."
             }
-            startLevelMetering(attempt: attempt)
+            startLevelMetering(attempt: attempt, publishAudioLevel: publishAudioLevel)
         } catch {
             stopRecording()
             errorMessage = error.localizedDescription
         }
     }
 
-    private func startLevelMetering(attempt: Int) {
+    private func startLevelMetering(attempt: Int, publishAudioLevel: Bool) {
         meterTask?.cancel()
+        let sleepNs: UInt64 = publishAudioLevel ? 65_000_000 : 250_000_000
+        let minInterruptTicks = publishAudioLevel ? 6 : 2
         meterTask = Task { [weak self] in
             var ticks = 0
             while !Task.isCancelled {
                 guard let self, self.isRecording, self.attemptID == attempt else { return }
                 let sample = self.pipeline.pollMeter()
-                self.audioLevel = sample.level
+                if publishAudioLevel {
+                    self.audioLevel = sample.level
+                }
                 // If iOS interrupts recording (call/Siri/lock) or max duration expires,
                 // automatically transcribe whatever was recorded instead of staying stuck.
-                if !sample.isActive && ticks >= 6 {
+                if !sample.isActive && ticks >= minInterruptTicks {
                     self.finishRecordingAndTranscribe()
                     return
                 }
                 ticks += 1
-                try? await Task.sleep(nanoseconds: 65_000_000)
+                try? await Task.sleep(nanoseconds: sleepNs)
             }
         }
     }
@@ -364,7 +375,9 @@ final class SpeechDictationController: ObservableObject {
         switch backendMode {
         case .onDeviceWhisper:
             let engine = LocalWhisperEngine.shared
-            if engine.isReady(localModel) {
+            if engine.crashRecord(for: localModel) != nil {
+                statusMessage = "Transcribing via server Whisper (on-device \(localModel.shortName) paused)..."
+            } else if engine.isReady(localModel) {
                 statusMessage = "Transcribing on iPad (\(localModel.shortName))..."
             } else if engine.isDownloaded(localModel) {
                 if case let .specializing(active) = engine.phase, active == localModel {
@@ -422,7 +435,10 @@ final class SpeechDictationController: ObservableObject {
                         localFallbackReason = isPreparing ? "downloading" : "not_downloaded"
                     }
                 } catch is CancellationError {
-                    return
+                    if Task.isCancelled { return }
+                    guard let self, self.attemptID == capturedAttempt else { return }
+                    localFallbackReason = "cancelled"
+                    self.statusMessage = "On-device Whisper paused — transcribing via server Whisper..."
                 } catch let localError as LocalWhisperError {
                     if Task.isCancelled { return }
                     guard let self, self.attemptID == capturedAttempt else { return }
@@ -433,6 +449,15 @@ final class SpeechDictationController: ObservableObject {
                     case .modelStillLoading:
                         localFallbackReason = "loading"
                         self.statusMessage = "iPad model still loading — transcribing via server Whisper..."
+                    case .previousCrashGuard:
+                        localFallbackReason = "crash_guard"
+                        self.statusMessage = "On-device \(localModel.shortName) paused after earlier crash — transcribing via server Whisper..."
+                    case .memoryPressureCooldown:
+                        localFallbackReason = "memory_cooldown"
+                        self.statusMessage = "iPad memory tight — transcribing via server Whisper..."
+                    case .appBackgrounded:
+                        localFallbackReason = "backgrounded"
+                        self.statusMessage = "App backgrounded — transcribing via server Whisper..."
                     case .transcriptionTimedOut:
                         localFallbackReason = localError.localizedDescription
                         self.statusMessage = "On-device Whisper timed out — trying server Whisper..."
@@ -489,6 +514,12 @@ final class SpeechDictationController: ObservableObject {
                         self.statusMessage = "Transcribed via server\(timeSuffix) — \(localModel.shortName) preparing for next time"
                     } else if localFallbackReason == "not_downloaded" {
                         self.statusMessage = "Transcribed via server\(timeSuffix) — download \(localModel.shortName) in Settings for local speed"
+                    } else if localFallbackReason == "crash_guard" {
+                        self.statusMessage = "Transcribed via server\(timeSuffix) — on-device \(localModel.shortName) paused after crash (Settings to retry or switch to Small.en)"
+                    } else if localFallbackReason == "memory_cooldown" {
+                        self.statusMessage = "Transcribed via server\(timeSuffix) — skipped on-device load after memory warning"
+                    } else if localFallbackReason == "backgrounded" || localFallbackReason == "cancelled" {
+                        self.statusMessage = "Transcribed via server Whisper\(timeSuffix)"
                     } else {
                         self.statusMessage = "Transcribed via server Whisper\(timeSuffix)"
                     }
@@ -527,7 +558,11 @@ final class SpeechDictationController: ObservableObject {
                    localFallbackReason != "downloading",
                    localFallbackReason != "preparing",
                    localFallbackReason != "loading",
-                   localFallbackReason != "not_downloaded" {
+                   localFallbackReason != "not_downloaded",
+                   localFallbackReason != "crash_guard",
+                   localFallbackReason != "memory_cooldown",
+                   localFallbackReason != "backgrounded",
+                   localFallbackReason != "cancelled" {
                     self.errorMessage = "Whisper failed (iPad: \(localFallbackReason); server: \(serverError.localizedDescription))"
                 } else {
                     self.errorMessage = "Whisper transcription failed: \(serverError.localizedDescription)"
