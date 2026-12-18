@@ -436,7 +436,8 @@ struct AddReviewBranchSheetView: View {
                     repoPath: repoPath,
                     branch: branch,
                     baseRef: baseRef.isEmpty ? nil : baseRef,
-                    compareRef: cmp.isEmpty ? nil : cmp
+                    compareRef: cmp.isEmpty ? nil : cmp,
+                    enqueueAtTop: true
                 )
                 onRegistered(entry, shouldOpen)
                 dismiss()

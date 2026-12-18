@@ -151,6 +151,8 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
     public let rejected: Int
     public let pending: Int
     public let registered: Bool
+    public let queuePosition: Int
+    public let settled: Bool
     public let updatedAt: String
     public let compareRef: String?
     public let compareSha: String?
@@ -216,7 +218,9 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
         lastPushedUrl: String? = nil,
         prNumber: Int? = nil,
         prUrl: String? = nil,
-        prState: String? = nil
+        prState: String? = nil,
+        queuePosition: Int = 0,
+        settled: Bool = false
     ) {
         self.id = id
         self.repoName = repoName
@@ -230,6 +234,8 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
         self.rejected = rejected
         self.pending = pending
         self.registered = registered
+        self.queuePosition = queuePosition
+        self.settled = settled
         self.updatedAt = updatedAt
         self.compareRef = compareRef
         self.compareSha = compareSha
@@ -261,6 +267,8 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
         self.rejected = try c.decodeIfPresent(Int.self, forKey: .rejected) ?? 0
         self.pending = try c.decodeIfPresent(Int.self, forKey: .pending) ?? 0
         self.registered = try c.decodeIfPresent(Bool.self, forKey: .registered) ?? false
+        self.queuePosition = try c.decodeIfPresent(Int.self, forKey: .queuePosition) ?? 0
+        self.settled = try c.decodeIfPresent(Bool.self, forKey: .settled) ?? false
         self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
         self.compareRef = try c.decodeIfPresent(String.self, forKey: .compareRef)
         self.compareSha = try c.decodeIfPresent(String.self, forKey: .compareSha)
@@ -281,6 +289,18 @@ public struct ReviewSummary: Codable, Equatable, Identifiable, Sendable {
 
 public struct ReviewListResponse: Codable, Equatable, Sendable {
     public let reviews: [ReviewSummary]
+    public let queue: ReviewQueueSnapshot?
+
+    public init(reviews: [ReviewSummary], queue: ReviewQueueSnapshot? = nil) {
+        self.reviews = reviews
+        self.queue = queue
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.reviews = try c.decodeIfPresent([ReviewSummary].self, forKey: .reviews) ?? []
+        self.queue = try c.decodeIfPresent(ReviewQueueSnapshot.self, forKey: .queue)
+    }
 }
 
 public struct CommitWithState: Codable, Equatable, Sendable {

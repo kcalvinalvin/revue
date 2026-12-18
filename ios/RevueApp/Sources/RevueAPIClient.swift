@@ -60,14 +60,50 @@ final class RevueAPIClient: Sendable {
         return try await decode(Tunables.self, from: req)
     }
 
-    func listReviews() async throws -> [ReviewSummary] {
+    func listReviewsWithQueue() async throws -> ReviewListResponse {
         let req = URLRequest(
             url: try makeURL("/v1/reviews"),
             cachePolicy: .reloadIgnoringLocalCacheData,
             timeoutInterval: 15
         )
-        let resp = try await decode(ReviewListResponse.self, from: req)
-        return resp.reviews
+        return try await decode(ReviewListResponse.self, from: req)
+    }
+
+    func listReviews() async throws -> [ReviewSummary] {
+        try await listReviewsWithQueue().reviews
+    }
+
+    func putReviewQueue(
+        _ state: ReviewQueueState,
+        onlyIfUninitialized: Bool = false
+    ) async throws -> ReviewQueuePutResponse {
+        var req = URLRequest(url: try makeURL("/v1/reviews/queue"), timeoutInterval: 15)
+        req.httpMethod = "PUT"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct PutQueueBody: Encodable {
+            let orderedIds: [String]
+            let pinnedIds: [String]
+            let dismissedFromQueueIds: [String]
+            let settledHeadById: [String: String]
+            let onlyIfUninitialized: Bool
+        }
+        req.httpBody = try JSONEncoder().encode(PutQueueBody(
+            orderedIds: state.orderedIDs,
+            pinnedIds: state.pinnedIDs.sorted(),
+            dismissedFromQueueIds: state.dismissedFromQueueIDs.sorted(),
+            settledHeadById: state.settledHeadByID,
+            onlyIfUninitialized: onlyIfUninitialized
+        ))
+        return try await decode(ReviewQueuePutResponse.self, from: req)
+    }
+
+    func applyReviewQueueAction(_ payload: ReviewQueueActionPayload) async throws -> ReviewQueueSnapshot {
+        var req = URLRequest(url: try makeURL("/v1/reviews/queue/action"), timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(payload)
+        let resp = try await decode(ReviewQueueActionResponse.self, from: req)
+        return resp.queue
     }
 
     func loadReview(id: String) async throws -> ReviewDetail {
@@ -284,7 +320,8 @@ final class RevueAPIClient: Sendable {
         repoPath: String,
         branch: String,
         baseRef: String? = nil,
-        compareRef: String? = nil
+        compareRef: String? = nil,
+        enqueueAtTop: Bool = false
     ) async throws -> RegisteredReviewEntry {
         var req = URLRequest(url: try makeURL("/v1/reviews/register"), timeoutInterval: 20)
         req.httpMethod = "POST"
@@ -294,6 +331,7 @@ final class RevueAPIClient: Sendable {
             let branch: String
             let baseRef: String
             let compareRef: String?
+            let enqueueAtTop: Bool?
         }
         let trimmedBase = baseRef?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedCompare = compareRef?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -301,7 +339,8 @@ final class RevueAPIClient: Sendable {
             repoPath: repoPath,
             branch: branch,
             baseRef: trimmedBase,
-            compareRef: (trimmedCompare?.isEmpty == false) ? trimmedCompare : nil
+            compareRef: (trimmedCompare?.isEmpty == false) ? trimmedCompare : nil,
+            enqueueAtTop: enqueueAtTop ? true : nil
         ))
         return try await decode(RegisteredReviewEntry.self, from: req)
     }

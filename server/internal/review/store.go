@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -31,18 +30,20 @@ var (
 
 // ReviewSummary is one row in GET /v1/reviews (the iPad Inbox).
 type ReviewSummary struct {
-	ID          string `json:"id"`
-	RepoName    string `json:"repoName"`
-	RepoPath    string `json:"repoPath"`
-	Branch      string `json:"branch"`
-	BaseRef     string `json:"baseRef"`
-	HeadSHA     string `json:"headSha"`
-	ShortHead   string `json:"shortHead"`
-	CommitCount int    `json:"commitCount"`
-	Approved    int    `json:"approved"`
-	Rejected    int    `json:"rejected"`
-	Pending     int    `json:"pending"`
-	Registered  bool   `json:"registered"`
+	ID               string `json:"id"`
+	RepoName         string `json:"repoName"`
+	RepoPath         string `json:"repoPath"`
+	Branch           string `json:"branch"`
+	BaseRef          string `json:"baseRef"`
+	HeadSHA          string `json:"headSha"`
+	ShortHead        string `json:"shortHead"`
+	CommitCount      int    `json:"commitCount"`
+	Approved         int    `json:"approved"`
+	Rejected         int    `json:"rejected"`
+	Pending          int    `json:"pending"`
+	Registered       bool   `json:"registered"`
+	QueuePosition    int    `json:"queuePosition,omitempty"`
+	Settled          bool   `json:"settled,omitempty"`
 	UpdatedAt        string `json:"updatedAt"`
 	CompareRef       string `json:"compareRef,omitempty"`
 	CompareSHA       string `json:"compareSha,omitempty"`
@@ -134,10 +135,10 @@ type DecisionRecord struct {
 
 // RegisteredReview is persisted in <stateDir>/inbox.json by `revue send`.
 type RegisteredReview struct {
-	ID        string `json:"id"`
-	RepoName  string `json:"repoName"`
-	RepoPath  string `json:"repoPath"`
-	Branch    string `json:"branch"`
+	ID         string `json:"id"`
+	RepoName   string `json:"repoName"`
+	RepoPath   string `json:"repoPath"`
+	Branch     string `json:"branch"`
 	BaseRef    string `json:"baseRef"`
 	UpdatedAt  string `json:"updatedAt"`
 	CompareRef string `json:"compareRef,omitempty"`
@@ -300,6 +301,9 @@ func (m *Manager) RegisterNamed(ctx context.Context, repoPath, repoName, branch,
 	if err := m.saveInboxLocked(list); err != nil {
 		return RegisteredReview{}, err
 	}
+	if err := m.cleanQueueOnRegisterLocked(entry.ID); err != nil {
+		return RegisteredReview{}, err
+	}
 	_ = m.recordHeadLocked(absRepo, HeadHistoryRecord{
 		At:       entry.UpdatedAt,
 		ReviewID: entry.ID,
@@ -338,7 +342,10 @@ func (m *Manager) Unregister(id string) error {
 	if !removed {
 		return nil
 	}
-	return m.saveInboxLocked(filtered)
+	if err := m.saveInboxLocked(filtered); err != nil {
+		return err
+	}
+	return m.cleanQueueOnUnregisterLocked(id)
 }
 
 // ListReviews returns registered reviews plus auto-discovered local git repos (excluding sensitive paths).
@@ -349,8 +356,8 @@ func (m *Manager) ListReviews(ctx context.Context) ([]ReviewSummary, error) {
 
 	seen := make(map[string]bool)
 	var entries []struct {
-		reg        RegisteredReview
-		isReg      bool
+		reg   RegisteredReview
+		isReg bool
 	}
 	for _, r := range registered {
 		if m.isSensitive(r.RepoPath) {
@@ -473,17 +480,14 @@ func (m *Manager) ListReviews(ctx context.Context) ([]ReviewSummary, error) {
 		}
 	}
 
-	// Registered reviews first, then most pending commits, then alphabetically.
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Registered != out[j].Registered {
-			return out[i].Registered
-		}
-		if (out[i].CommitCount > 0) != (out[j].CommitCount > 0) {
-			return out[i].CommitCount > 0
-		}
-		return out[i].RepoName < out[j].RepoName
-	})
-	return out, nil
+	m.mu.Lock()
+	queueState, err := m.loadQueueStateLocked()
+	m.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
+	return ApplyReviewQueue(out, queueState), nil
 }
 
 // ResolveReview locates the RegisteredReview metadata for id.

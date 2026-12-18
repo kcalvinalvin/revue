@@ -109,6 +109,13 @@ public struct ReviewQueueState: Codable, Equatable, Sendable {
         self.settledHeadByID = settledHeadByID
     }
 
+    public var isEmpty: Bool {
+        orderedIDs.isEmpty
+            && pinnedIDs.isEmpty
+            && dismissedFromQueueIDs.isEmpty
+            && settledHeadByID.isEmpty
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.orderedIDs = try c.decodeIfPresent([String].self, forKey: .orderedIDs) ?? []
@@ -116,6 +123,109 @@ public struct ReviewQueueState: Codable, Equatable, Sendable {
         self.dismissedFromQueueIDs = try c.decodeIfPresent(Set<String>.self, forKey: .dismissedFromQueueIDs) ?? []
         self.settledHeadByID = try c.decodeIfPresent([String: String].self, forKey: .settledHeadByID) ?? [:]
     }
+}
+
+/// Server-authoritative wire snapshot of the Review Queue state returned by `GET /v1/reviews`
+/// and `/v1/reviews/queue*` endpoints so iPad, iPhone, and `revue status` always share identical
+/// `#1, #2, ...` Review Queue numbers.
+public struct ReviewQueueSnapshot: Codable, Equatable, Sendable {
+    public let version: Int
+    public let orderedIds: [String]
+    public let pinnedIds: [String]
+    public let dismissedFromQueueIds: [String]
+    public let settledHeadById: [String: String]
+
+    public init(
+        version: Int = 0,
+        orderedIds: [String] = [],
+        pinnedIds: [String] = [],
+        dismissedFromQueueIds: [String] = [],
+        settledHeadById: [String: String] = [:]
+    ) {
+        self.version = version
+        self.orderedIds = orderedIds
+        self.pinnedIds = pinnedIds
+        self.dismissedFromQueueIds = dismissedFromQueueIds
+        self.settledHeadById = settledHeadById
+    }
+
+    public init(state: ReviewQueueState, version: Int = 0) {
+        self.version = version
+        self.orderedIds = state.orderedIDs
+        self.pinnedIds = state.pinnedIDs.sorted()
+        self.dismissedFromQueueIds = state.dismissedFromQueueIDs.sorted()
+        self.settledHeadById = state.settledHeadByID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 0
+        self.orderedIds = try c.decodeIfPresent([String].self, forKey: .orderedIds) ?? []
+        self.pinnedIds = try c.decodeIfPresent([String].self, forKey: .pinnedIds) ?? []
+        self.dismissedFromQueueIds = try c.decodeIfPresent([String].self, forKey: .dismissedFromQueueIds) ?? []
+        self.settledHeadById = try c.decodeIfPresent([String: String].self, forKey: .settledHeadById) ?? [:]
+    }
+
+    public var asQueueState: ReviewQueueState {
+        ReviewQueueState(
+            orderedIDs: orderedIds,
+            pinnedIDs: Set(pinnedIds),
+            dismissedFromQueueIDs: Set(dismissedFromQueueIds),
+            settledHeadByID: settledHeadById
+        )
+    }
+}
+
+public struct ReviewQueuePutResponse: Codable, Equatable, Sendable {
+    public let applied: Bool
+    public let queue: ReviewQueueSnapshot
+
+    public init(applied: Bool, queue: ReviewQueueSnapshot) {
+        self.applied = applied
+        self.queue = queue
+    }
+}
+
+public struct ReviewQueueActionResponse: Codable, Equatable, Sendable {
+    public let queue: ReviewQueueSnapshot
+
+    public init(queue: ReviewQueueSnapshot) {
+        self.queue = queue
+    }
+}
+
+public struct ReviewQueueActionPayload: Codable, Equatable, Sendable {
+    public let action: String
+    public let reviewId: String
+    public let atTop: Bool?
+    public let delta: Int?
+    public let headSha: String?
+    public let currentQueueIds: [String]?
+
+    public init(
+        action: String,
+        reviewId: String,
+        atTop: Bool? = nil,
+        delta: Int? = nil,
+        headSha: String? = nil,
+        currentQueueIds: [String]? = nil
+    ) {
+        self.action = action
+        self.reviewId = reviewId
+        self.atTop = atTop
+        self.delta = delta
+        self.headSha = headSha
+        self.currentQueueIds = currentQueueIds
+    }
+}
+
+public enum ReviewQueueSyncDecision: Equatable, Sendable {
+    /// Server does not report queue state (older revued) or local optimistic edits are newer/in-flight.
+    case keepLocal
+    /// Server queue is uninitialized (`version == 0`) while this device has pre-existing local queue state.
+    case migrateLocalToServer(ReviewQueueState)
+    /// Adopt the authoritative server queue state.
+    case adoptServer(ReviewQueueState)
 }
 
 // MARK: - Pure Review Queue Helpers
@@ -212,8 +322,9 @@ public enum ReviewQueueHelper {
                     && !rev.hasActiveOrQueuedAgents
             }
             .sorted { lhs, rhs in
-                let cmp = lhs.repoName.localizedCaseInsensitiveCompare(rhs.repoName)
-                if cmp != .orderedSame { return cmp == .orderedAscending }
+                let lLower = lhs.repoName.lowercased()
+                let rLower = rhs.repoName.lowercased()
+                if lLower != rLower { return lLower < rLower }
                 if lhs.branch != rhs.branch { return lhs.branch < rhs.branch }
                 return lhs.id < rhs.id
             }
@@ -535,6 +646,28 @@ public enum ReviewQueueHelper {
         return trimmed
     }
 
+    /// Reconciles a freshly fetched server queue snapshot against local state, guarding against
+    /// stale refresh clobbering during in-flight local edits and triggering one-time migration
+    /// from local UserDefaults when the server is still uninitialized (`version == 0`).
+    public static func reconcileServerQueue(
+        serverSnapshot: ReviewQueueSnapshot?,
+        localState: ReviewQueueState,
+        requestStartGeneration: Int,
+        currentGeneration: Int,
+        pendingSyncCount: Int
+    ) -> ReviewQueueSyncDecision {
+        guard let serverSnapshot else {
+            return .keepLocal
+        }
+        guard requestStartGeneration == currentGeneration && pendingSyncCount == 0 else {
+            return .keepLocal
+        }
+        if serverSnapshot.version == 0 && !localState.isEmpty {
+            return .migrateLocalToServer(localState)
+        }
+        return .adoptServer(serverSnapshot.asQueueState)
+    }
+
     // MARK: - Private Sorting Helpers
 
     private static func compareRecency(_ lhs: ReviewSummary, _ rhs: ReviewSummary) -> Bool {
@@ -564,9 +697,10 @@ public enum ReviewQueueHelper {
         if (lhs.commitCount > 0) != (rhs.commitCount > 0) {
             return lhs.commitCount > 0
         }
-        let repoCmp = lhs.repoName.localizedCaseInsensitiveCompare(rhs.repoName)
-        if repoCmp != .orderedSame {
-            return repoCmp == .orderedAscending
+        let lLower = lhs.repoName.lowercased()
+        let rLower = rhs.repoName.lowercased()
+        if lLower != rLower {
+            return lLower < rLower
         }
         if lhs.branch != rhs.branch {
             return lhs.branch < rhs.branch

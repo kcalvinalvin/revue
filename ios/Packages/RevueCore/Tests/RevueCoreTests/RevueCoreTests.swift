@@ -5830,6 +5830,189 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(newMap.rowTopY(newTargetRow) - restoredY, 110.0, accuracy: 0.01)
     }
 
+    func testReviewQueueServerSyncMigrationAndParity() throws {
+        // 1. Decode enhanced GET /v1/reviews payload with queue snapshot, queuePosition, and settled.
+        let responseJSON = """
+        {
+          "reviews": [
+            {
+              "id": "rev_ckpt",
+              "repoName": "utreexod-netsync-checkpoint",
+              "repoPath": "/repos/utreexod-netsync-checkpoint",
+              "branch": "2026-12-18-netsync-internal-checkpoint",
+              "baseRef": "8d1878f770",
+              "headSha": "1cc4da98cc",
+              "shortHead": "1cc4da98cc",
+              "commitCount": 2,
+              "approved": 0,
+              "rejected": 0,
+              "pending": 2,
+              "registered": true,
+              "queuePosition": 1,
+              "updatedAt": "2026-12-18T07:52:36Z"
+            },
+            {
+              "id": "rev_deep",
+              "repoName": "utreexod-netsync-deep",
+              "repoPath": "/repos/utreexod-netsync-deep",
+              "branch": "netsync-deep-internal",
+              "baseRef": "8d1878f770",
+              "headSha": "cc4fea029f",
+              "shortHead": "cc4fea029f",
+              "commitCount": 5,
+              "approved": 0,
+              "rejected": 0,
+              "pending": 5,
+              "registered": true,
+              "queuePosition": 2,
+              "updatedAt": "2026-12-18T03:56:04Z"
+            },
+            {
+              "id": "rev_done",
+              "repoName": "btcd-done",
+              "repoPath": "/repos/btcd-done",
+              "branch": "done-branch",
+              "baseRef": "master",
+              "headSha": "deadbeef00",
+              "shortHead": "deadbeef00",
+              "commitCount": 1,
+              "approved": 1,
+              "rejected": 0,
+              "pending": 0,
+              "registered": true,
+              "settled": true,
+              "updatedAt": "2026-12-18T01:00:00Z"
+            }
+          ],
+          "queue": {
+            "version": 3,
+            "orderedIds": ["rev_ckpt", "rev_deep"],
+            "pinnedIds": [],
+            "dismissedFromQueueIds": [],
+            "settledHeadById": {"rev_done": "deadbeef00"}
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(ReviewListResponse.self, from: Data(responseJSON.utf8))
+        XCTAssertEqual(decoded.reviews.count, 3)
+        XCTAssertEqual(decoded.reviews[0].queuePosition, 1)
+        XCTAssertEqual(decoded.reviews[1].queuePosition, 2)
+        XCTAssertEqual(decoded.reviews[2].queuePosition, 0)
+        XCTAssertTrue(decoded.reviews[2].settled)
+        let snapshot = try XCTUnwrap(decoded.queue)
+        XCTAssertEqual(snapshot.version, 3)
+        let queueState = snapshot.asQueueState
+        let mobileOrdered = ReviewQueueHelper.orderedQueue(from: decoded.reviews, state: queueState)
+        XCTAssertEqual(mobileOrdered.map(\.id), ["rev_ckpt", "rev_deep"])
+        for (idx, rev) in mobileOrdered.enumerated() {
+            XCTAssertEqual(rev.queuePosition, idx + 1)
+        }
+        XCTAssertTrue(ReviewQueueHelper.isSettled(decoded.reviews[2], state: queueState))
+
+        // 2. Legacy server response without queue / queuePosition / settled decodes cleanly.
+        let legacyJSON = """
+        {
+          "reviews": [
+            {
+              "id": "rev_old",
+              "repoName": "btcd",
+              "repoPath": "/repos/btcd",
+              "branch": "main",
+              "baseRef": "origin/main",
+              "headSha": "abc123",
+              "shortHead": "abc123",
+              "registered": true,
+              "updatedAt": "2026-12-17T00:00:00Z"
+            }
+          ]
+        }
+        """
+        let legacyDecoded = try JSONDecoder().decode(ReviewListResponse.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacyDecoded.queue)
+        XCTAssertEqual(legacyDecoded.reviews.first?.queuePosition, 0)
+        XCTAssertEqual(legacyDecoded.reviews.first?.settled, false)
+
+        // 3. Reconcile policy: legacy server keeps local state.
+        let localNonEmpty = ReviewQueueState(orderedIDs: ["rev_deep", "rev_ckpt"])
+        XCTAssertEqual(
+            ReviewQueueHelper.reconcileServerQueue(
+                serverSnapshot: nil,
+                localState: localNonEmpty,
+                requestStartGeneration: 1,
+                currentGeneration: 1,
+                pendingSyncCount: 0
+            ),
+            .keepLocal
+        )
+
+        // 4. Reconcile policy: uninitialized server (version 0) migrates existing non-empty local state.
+        XCTAssertEqual(
+            ReviewQueueHelper.reconcileServerQueue(
+                serverSnapshot: ReviewQueueSnapshot(version: 0),
+                localState: localNonEmpty,
+                requestStartGeneration: 1,
+                currentGeneration: 1,
+                pendingSyncCount: 0
+            ),
+            .migrateLocalToServer(localNonEmpty)
+        )
+
+        // 5. Reconcile policy: uninitialized server with empty local state adopts cleanly without migration PUT.
+        XCTAssertEqual(
+            ReviewQueueHelper.reconcileServerQueue(
+                serverSnapshot: ReviewQueueSnapshot(version: 0),
+                localState: ReviewQueueState(),
+                requestStartGeneration: 1,
+                currentGeneration: 1,
+                pendingSyncCount: 0
+            ),
+            .adoptServer(ReviewQueueState())
+        )
+
+        // 6. Reconcile policy: initialized server (version > 0) overrides local state when idle.
+        XCTAssertEqual(
+            ReviewQueueHelper.reconcileServerQueue(
+                serverSnapshot: snapshot,
+                localState: localNonEmpty,
+                requestStartGeneration: 2,
+                currentGeneration: 2,
+                pendingSyncCount: 0
+            ),
+            .adoptServer(queueState)
+        )
+
+        // 7. Reconcile policy: stale refresh during in-flight local mutation never clobbers optimistic UI.
+        XCTAssertEqual(
+            ReviewQueueHelper.reconcileServerQueue(
+                serverSnapshot: snapshot,
+                localState: localNonEmpty,
+                requestStartGeneration: 2,
+                currentGeneration: 3,
+                pendingSyncCount: 0
+            ),
+            .keepLocal
+        )
+        XCTAssertEqual(
+            ReviewQueueHelper.reconcileServerQueue(
+                serverSnapshot: snapshot,
+                localState: localNonEmpty,
+                requestStartGeneration: 3,
+                currentGeneration: 3,
+                pendingSyncCount: 1
+            ),
+            .keepLocal
+        )
+
+        // 8. Timezone & deterministic lowercased tie-break parity with Go server.
+        let tzA = ReviewSummary(id: "a", repoName: "repo-a", repoPath: "/a", branch: "main", baseRef: "main", headSha: "1", shortHead: "1", commitCount: 1, approved: 0, rejected: 0, pending: 1, registered: true, updatedAt: "2026-12-18T03:56:04Z")
+        let tzB = ReviewSummary(id: "b", repoName: "repo-b", repoPath: "/b", branch: "main", baseRef: "main", headSha: "2", shortHead: "2", commitCount: 1, approved: 0, rejected: 0, pending: 1, registered: true, updatedAt: "2026-12-18T14:10:07+09:00")
+        let tzC = ReviewSummary(id: "c", repoName: "repo-c", repoPath: "/c", branch: "main", baseRef: "main", headSha: "3", shortHead: "3", commitCount: 1, approved: 0, rejected: 0, pending: 1, registered: true, updatedAt: "2026-12-18T07:52:36Z")
+        XCTAssertEqual(
+            ReviewQueueHelper.orderedQueue(from: [tzA, tzB, tzC], state: ReviewQueueState()).map(\.id),
+            ["c", "b", "a"]
+        )
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -5885,5 +6068,6 @@ final class RevueCoreTests: XCTestCase {
         ("testQwenLocalReadOnlyBackendAndThinkingEffortControls", testQwenLocalReadOnlyBackendAndThinkingEffortControls),
         ("testReviewDetailSyncDetectsExternalChangesWithoutFeedbackLoops", testReviewDetailSyncDetectsExternalChangesWithoutFeedbackLoops),
         ("testWholeFileReviewReloadPreservesVisibleCode", testWholeFileReviewReloadPreservesVisibleCode),
+        ("testReviewQueueServerSyncMigrationAndParity", testReviewQueueServerSyncMigrationAndParity),
     ]
 }

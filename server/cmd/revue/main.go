@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/kcalvinalvin/revue/server/internal/agentedit"
@@ -28,6 +29,8 @@ func main() {
 		runSend(os.Args[2:])
 	case "status":
 		runStatus(os.Args[2:])
+	case "queue":
+		runQueue(os.Args[2:])
 	case "compare", "diff":
 		runCompare(os.Args[2:])
 	case "comments":
@@ -44,12 +47,13 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
-	fmt.Fprintln(os.Stderr, "  revue send    [--server URL] [--repo .] [--branch <name>] [--base <ref>] [--against <commit-or-ref>]")
-	fmt.Fprintln(os.Stderr, "  revue status  [--server URL] [--id <review-id>]")
-	fmt.Fprintln(os.Stderr, "  revue push    [--server URL] [--id <review-id> | --repo . --branch <name>] [--remote <name>] [--remote-branch <name>] [--force-with-lease] [--approve-all] [--create-pr] [--draft] [--dry-run]")
-	fmt.Fprintln(os.Stderr, "  revue compare [--server URL] [--id <review-id> | --repo . --branch <name>] [--against <ref>] [--list] [--direct] [--range-diff]")
-	fmt.Fprintln(os.Stderr, "  revue comments  [--server URL] [--id <review-id> | --repo . --branch <name>] [--commit <sha>]")
-	fmt.Fprintln(os.Stderr, "  revue questions [--server URL] [--id <review-id> | --repo . --branch <name>] [--commit <sha>]")
+	fmt.Fprintln(os.Stderr, "  revue send    [--server URL] [--repo .] [--branch <name>] [--base <ref>] [--against <commit-or-ref>] [--top]")
+	fmt.Fprintln(os.Stderr, "  revue status  [--server URL] [--id <review-id|#N>] [--queue]")
+	fmt.Fprintln(os.Stderr, "  revue queue   [--server URL] [list | top | up | down | add [--top] | remove | done | reopen [--top=true]] [<review-id|#N>]")
+	fmt.Fprintln(os.Stderr, "  revue push    [--server URL] [--id <review-id|#N> | --repo . --branch <name>] [--remote <name>] [--remote-branch <name>] [--force-with-lease] [--approve-all] [--create-pr] [--draft] [--dry-run]")
+	fmt.Fprintln(os.Stderr, "  revue compare [--server URL] [--id <review-id|#N> | --repo . --branch <name>] [--against <ref>] [--list] [--direct] [--range-diff]")
+	fmt.Fprintln(os.Stderr, "  revue comments  [--server URL] [--id <review-id|#N> | --repo . --branch <name>] [--commit <sha>]")
+	fmt.Fprintln(os.Stderr, "  revue questions [--server URL] [--id <review-id|#N> | --repo . --branch <name>] [--commit <sha>]")
 }
 
 func runSend(args []string) {
@@ -61,19 +65,22 @@ func runSend(args []string) {
 	var against string
 	fs.StringVar(&against, "against", "", "existing commit or ref to diff against on open (e.g. origin/<branch> or commit SHA)")
 	fs.StringVar(&against, "compare", "", "alias for --against")
+	atTop := fs.Bool("top", false, "place this branch at #1 in the Review Queue")
 	_ = fs.Parse(args)
 
 	absRepo, err := resolveRepoRoot(*repo)
 	if err != nil {
 		fatal(err)
 	}
-	payload, _ := json.Marshal(map[string]string{
-		"repoPath":   absRepo,
-		"branch":     *branch,
-		"baseRef":    *base,
-		"compareRef": against,
+	payload, _ := json.Marshal(map[string]any{
+		"repoPath":     absRepo,
+		"branch":       *branch,
+		"baseRef":      *base,
+		"compareRef":   against,
+		"enqueueAtTop": *atTop,
 	})
-	resp, err := http.Post(strings.TrimRight(*serverURL, "/")+"/v1/reviews/register", "application/json", bytes.NewReader(payload))
+	baseURL := strings.TrimRight(*serverURL, "/")
+	resp, err := http.Post(baseURL+"/v1/reviews/register", "application/json", bytes.NewReader(payload))
 	if err != nil {
 		fatal(err)
 	}
@@ -86,68 +93,53 @@ func runSend(args []string) {
 	if err := json.Unmarshal(body, &reg); err != nil {
 		fatal(err)
 	}
+	posPrefix := ""
+	if reviews, err := fetchReviewsList(baseURL); err == nil {
+		for _, r := range reviews {
+			if r.ID == reg.ID && r.QueuePosition > 0 {
+				posPrefix = fmt.Sprintf("#%d, ", r.QueuePosition)
+				break
+			}
+		}
+	}
 	if reg.CompareRef != "" {
 		shortCmp := reg.CompareSHA
 		if len(shortCmp) > 10 {
 			shortCmp = shortCmp[:10]
 		}
-		fmt.Printf("registered %s (%s @ %s, base %s, compare vs %s [%s])\n",
-			reg.ID, reg.RepoName, reg.Branch, reg.BaseRef, reg.CompareRef, shortCmp)
+		fmt.Printf("registered %s (%s%s @ %s, base %s, compare vs %s [%s])\n",
+			reg.ID, posPrefix, reg.RepoName, reg.Branch, reg.BaseRef, reg.CompareRef, shortCmp)
 	} else {
-		fmt.Printf("registered %s (%s @ %s, base %s)\n", reg.ID, reg.RepoName, reg.Branch, reg.BaseRef)
+		fmt.Printf("registered %s (%s%s @ %s, base %s)\n", reg.ID, posPrefix, reg.RepoName, reg.Branch, reg.BaseRef)
 	}
 }
 
 func runStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	serverURL := fs.String("server", defaultServerURL(), "revued base URL")
-	reviewID := fs.String("id", "", "specific review id (lists inbox if omitted)")
+	reviewID := fs.String("id", "", "specific review id or #N queue number (lists inbox if omitted)")
+	queueOnly := fs.Bool("queue", false, "show only reviews currently in the Review Queue (#1, #2, ...)")
 	_ = fs.Parse(args)
 
 	base := strings.TrimRight(*serverURL, "/")
-	if *reviewID == "" {
-		resp, err := http.Get(base + "/v1/reviews")
+	selector := strings.TrimSpace(*reviewID)
+	if selector == "" && fs.NArg() > 0 {
+		selector = strings.TrimSpace(fs.Arg(0))
+	}
+	if selector == "" {
+		reviews, err := fetchReviewsList(base)
 		if err != nil {
 			fatal(err)
 		}
-		defer resp.Body.Close()
-		var out struct {
-			Reviews []review.ReviewSummary `json:"reviews"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-			fatal(err)
-		}
-		for _, r := range out.Reviews {
-			mark := " "
-			if r.Registered {
-				mark = "*"
-			}
-			cmpSuffix := ""
-			if r.CompareRef != "" {
-				cmpSuffix = fmt.Sprintf("  vs=%s", r.CompareRef)
-			}
-			agentSuffix := ""
-			if r.RunningEdits > 0 || r.QueuedEdits > 0 || r.RunningQuestions > 0 || r.QueuedQuestions > 0 {
-				agentSuffix = fmt.Sprintf("  agents(edit=%d/%dq ask=%d/%dq)", r.RunningEdits, r.QueuedEdits, r.RunningQuestions, r.QueuedQuestions)
-			}
-			pushSuffix := ""
-			if r.LastPushedSHA != "" {
-				if r.LastPushedSHA == r.HeadSHA {
-					pushSuffix = fmt.Sprintf("  [pushed:%s]", r.LastPushedRemote)
-				} else {
-					pushSuffix = fmt.Sprintf("  [re-push:%s]", r.LastPushedRemote)
-				}
-			}
-			if r.PRNumber > 0 {
-				pushSuffix += fmt.Sprintf("  PR#%d", r.PRNumber)
-			}
-			fmt.Printf("%s %-14s %-28s %-24s commits=%d (yes=%d no=%d pending=%d)%s%s%s\n",
-				mark, r.ID, r.RepoName, r.Branch, r.CommitCount, r.Approved, r.Rejected, r.Pending, cmpSuffix, agentSuffix, pushSuffix)
-		}
+		printReviewsTable(os.Stdout, reviews, *queueOnly)
 		return
 	}
 
-	resp, err := http.Get(base + "/v1/reviews/" + *reviewID)
+	resolvedID, err := resolveReviewSelector(base, selector)
+	if err != nil {
+		fatal(err)
+	}
+	resp, err := http.Get(base + "/v1/reviews/" + url.PathEscape(resolvedID))
 	if err != nil {
 		fatal(err)
 	}
@@ -170,10 +162,255 @@ func runStatus(args []string) {
 	}
 }
 
+type parsedQueueCmd struct {
+	serverURL string
+	sub       string
+	selector  string
+	atTop     bool
+}
+
+func parseQueueArgs(args []string, defaultServer string) (parsedQueueCmd, error) {
+	out := parsedQueueCmd{serverURL: defaultServer, sub: "list"}
+	var positionals []string
+	var explicitTop *bool
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--server" || arg == "-server":
+			if i+1 >= len(args) {
+				return parsedQueueCmd{}, fmt.Errorf("flag %s requires a value", arg)
+			}
+			i++
+			out.serverURL = args[i]
+		case strings.HasPrefix(arg, "--server="):
+			out.serverURL = strings.TrimPrefix(arg, "--server=")
+		case strings.HasPrefix(arg, "-server="):
+			out.serverURL = strings.TrimPrefix(arg, "-server=")
+		case arg == "--top" || arg == "-top":
+			v := true
+			explicitTop = &v
+		case strings.HasPrefix(arg, "--top=") || strings.HasPrefix(arg, "-top="):
+			raw := arg[strings.IndexByte(arg, '=')+1:]
+			v, err := strconv.ParseBool(raw)
+			if err != nil {
+				return parsedQueueCmd{}, fmt.Errorf("invalid boolean value %q for --top", raw)
+			}
+			explicitTop = &v
+		case strings.HasPrefix(arg, "-") && arg != "-":
+			return parsedQueueCmd{}, fmt.Errorf("unknown flag %q", arg)
+		default:
+			positionals = append(positionals, arg)
+		}
+	}
+
+	if len(positionals) > 0 {
+		out.sub = strings.ToLower(strings.TrimSpace(positionals[0]))
+	}
+	if len(positionals) > 1 {
+		out.selector = strings.TrimSpace(positionals[1])
+	}
+	if len(positionals) > 2 {
+		return parsedQueueCmd{}, fmt.Errorf("unexpected extra argument %q", positionals[2])
+	}
+
+	switch out.sub {
+	case "list":
+		if out.selector != "" {
+			return parsedQueueCmd{}, fmt.Errorf("unexpected argument %q for queue list", out.selector)
+		}
+	case "top", "up", "down", "add", "remove", "done", "reopen":
+		if out.selector == "" {
+			return parsedQueueCmd{}, fmt.Errorf("usage: revue queue %s <review-id|#N>", out.sub)
+		}
+	default:
+		return parsedQueueCmd{}, fmt.Errorf("unknown queue action %q (expected list, top, up, down, add, remove, done, reopen)", out.sub)
+	}
+
+	if explicitTop != nil {
+		out.atTop = *explicitTop
+	} else if out.sub == "reopen" {
+		out.atTop = true
+	}
+	return out, nil
+}
+
+func runQueue(args []string) {
+	parsed, err := parseQueueArgs(args, defaultServerURL())
+	if err != nil {
+		fatal(err)
+	}
+	base := strings.TrimRight(parsed.serverURL, "/")
+	if parsed.sub == "list" {
+		reviews, err := fetchReviewsList(base)
+		if err != nil {
+			fatal(err)
+		}
+		printReviewsTable(os.Stdout, reviews, true)
+		return
+	}
+
+	resolvedID, err := resolveReviewSelector(base, parsed.selector)
+	if err != nil {
+		fatal(err)
+	}
+
+	var req review.ReviewQueueActionRequest
+	req.ReviewID = resolvedID
+	switch parsed.sub {
+	case "top":
+		req.Action = "move_to_top"
+	case "up":
+		req.Action = "move"
+		req.Delta = -1
+	case "down":
+		req.Action = "move"
+		req.Delta = 1
+	case "add":
+		req.Action = "enqueue"
+		req.AtTop = parsed.atTop
+	case "remove":
+		req.Action = "dequeue"
+	case "done":
+		req.Action = "settle"
+	case "reopen":
+		req.Action = "reopen"
+		req.AtTop = parsed.atTop
+	}
+
+	payload, _ := json.Marshal(req)
+	resp, err := http.Post(base+"/v1/reviews/queue/action", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		fatal(fmt.Errorf("server returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
+	}
+
+	reviews, err := fetchReviewsList(base)
+	if err != nil {
+		fatal(err)
+	}
+	printReviewsTable(os.Stdout, reviews, true)
+}
+
+func fetchReviewsList(baseURL string) ([]review.ReviewSummary, error) {
+	resp, err := http.Get(baseURL + "/v1/reviews")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("server returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out struct {
+		Reviews []review.ReviewSummary `json:"reviews"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+	return out.Reviews, nil
+}
+
+func resolveReviewSelector(baseURL, selector string) (string, error) {
+	s := strings.TrimSpace(selector)
+	if s == "" {
+		return "", fmt.Errorf("empty review selector")
+	}
+	if !strings.HasPrefix(s, "#") {
+		return s, nil
+	}
+	pos, err := strconv.Atoi(strings.TrimPrefix(s, "#"))
+	if err != nil || pos <= 0 {
+		return "", fmt.Errorf("invalid queue number %q", selector)
+	}
+	reviews, err := fetchReviewsList(baseURL)
+	if err != nil {
+		return "", err
+	}
+	for _, r := range reviews {
+		if r.QueuePosition == pos {
+			return r.ID, nil
+		}
+	}
+	return "", fmt.Errorf("no review at queue position #%d", pos)
+}
+
+func printReviewsTable(w io.Writer, reviews []review.ReviewSummary, queueOnly bool) {
+	for _, r := range reviews {
+		if queueOnly && r.QueuePosition <= 0 {
+			continue
+		}
+		posLabel := ""
+		if r.QueuePosition > 0 {
+			posLabel = fmt.Sprintf("#%d", r.QueuePosition)
+		}
+		mark := " "
+		if r.Registered {
+			mark = "*"
+		}
+		cmpSuffix := ""
+		if r.CompareRef != "" {
+			cmpSuffix = fmt.Sprintf("  vs=%s", r.CompareRef)
+		}
+		agentSuffix := ""
+		if r.RunningEdits > 0 || r.QueuedEdits > 0 || r.RunningQuestions > 0 || r.QueuedQuestions > 0 {
+			agentSuffix = fmt.Sprintf("  agents(edit=%d/%dq ask=%d/%dq)", r.RunningEdits, r.QueuedEdits, r.RunningQuestions, r.QueuedQuestions)
+		}
+		pushSuffix := ""
+		if r.LastPushedSHA != "" {
+			if r.LastPushedSHA == r.HeadSHA {
+				pushSuffix = fmt.Sprintf("  [pushed:%s]", r.LastPushedRemote)
+			} else {
+				pushSuffix = fmt.Sprintf("  [re-push:%s]", r.LastPushedRemote)
+			}
+		}
+		if r.PRNumber > 0 {
+			pushSuffix += fmt.Sprintf("  PR#%d", r.PRNumber)
+		}
+		doneSuffix := ""
+		if r.Settled {
+			doneSuffix = "  [done]"
+		}
+		fmt.Fprintf(w, "%-4s %s %-20s %-28s %-24s commits=%d (yes=%d no=%d pending=%d)%s%s%s%s\n",
+			posLabel, mark, r.ID, r.RepoName, r.Branch, r.CommitCount, r.Approved, r.Rejected, r.Pending, cmpSuffix, agentSuffix, pushSuffix, doneSuffix)
+	}
+}
+
+func resolveTargetReviewID(baseURL, reviewID, repo, branch string) string {
+	id := strings.TrimSpace(reviewID)
+	if id != "" {
+		resolved, err := resolveReviewSelector(baseURL, id)
+		if err != nil {
+			fatal(err)
+		}
+		return resolved
+	}
+	absRepo, err := resolveRepoRoot(repo)
+	if err != nil {
+		fatal(err)
+	}
+	br := strings.TrimSpace(branch)
+	if br == "" {
+		out, err := exec.Command("git", "-C", absRepo, "rev-parse", "--abbrev-ref", "HEAD").Output()
+		if err != nil {
+			fatal(fmt.Errorf("detect branch in %s: %w", absRepo, err))
+		}
+		br = strings.TrimSpace(string(out))
+	}
+	return review.StableReviewID(absRepo, br)
+}
+
 func runCompare(args []string) {
 	fs := flag.NewFlagSet("compare", flag.ExitOnError)
 	serverURL := fs.String("server", defaultServerURL(), "revued base URL")
-	reviewID := fs.String("id", "", "review id (defaults to current repo + branch)")
+	reviewID := fs.String("id", "", "review id or #N queue number (defaults to current repo + branch)")
 	repo := fs.String("repo", ".", "git repository path (used when --id is omitted)")
 	branch := fs.String("branch", "", "branch name (defaults to HEAD when --id is omitted)")
 	var against string
@@ -184,24 +421,8 @@ func runCompare(args []string) {
 	showRangeDiff := fs.Bool("range-diff", false, "print plain git range-diff text")
 	_ = fs.Parse(args)
 
-	id := strings.TrimSpace(*reviewID)
-	if id == "" {
-		absRepo, err := resolveRepoRoot(*repo)
-		if err != nil {
-			fatal(err)
-		}
-		br := strings.TrimSpace(*branch)
-		if br == "" {
-			out, err := exec.Command("git", "-C", absRepo, "rev-parse", "--abbrev-ref", "HEAD").Output()
-			if err != nil {
-				fatal(fmt.Errorf("detect branch in %s: %w", absRepo, err))
-			}
-			br = strings.TrimSpace(string(out))
-		}
-		id = review.StableReviewID(absRepo, br)
-	}
-
 	base := strings.TrimRight(*serverURL, "/")
+	id := resolveTargetReviewID(base, *reviewID, *repo, *branch)
 
 	if *listOnly {
 		resp, err := http.Get(base + "/v1/reviews/" + url.PathEscape(id) + "/compare-targets")
@@ -285,34 +506,20 @@ func runCompare(args []string) {
 func runComments(args []string) {
 	fs := flag.NewFlagSet("comments", flag.ExitOnError)
 	serverURL := fs.String("server", defaultServerURL(), "revued base URL")
-	reviewID := fs.String("id", "", "review id (defaults to current repo + branch)")
+	reviewID := fs.String("id", "", "review id or #N queue number (defaults to current repo + branch)")
 	repo := fs.String("repo", ".", "git repository path (used when --id is omitted)")
 	branch := fs.String("branch", "", "branch name (defaults to HEAD when --id is omitted)")
 	commitSHA := fs.String("commit", "", "optional commit SHA filter")
 	_ = fs.Parse(args)
 
-	id := strings.TrimSpace(*reviewID)
-	if id == "" {
-		absRepo, err := resolveRepoRoot(*repo)
-		if err != nil {
-			fatal(err)
-		}
-		br := strings.TrimSpace(*branch)
-		if br == "" {
-			out, err := exec.Command("git", "-C", absRepo, "rev-parse", "--abbrev-ref", "HEAD").Output()
-			if err != nil {
-				fatal(fmt.Errorf("detect branch in %s: %w", absRepo, err))
-			}
-			br = strings.TrimSpace(string(out))
-		}
-		id = review.StableReviewID(absRepo, br)
-	}
+	base := strings.TrimRight(*serverURL, "/")
+	id := resolveTargetReviewID(base, *reviewID, *repo, *branch)
 
 	q := url.Values{}
 	if c := strings.TrimSpace(*commitSHA); c != "" {
 		q.Set("commitSha", c)
 	}
-	endpoint := strings.TrimRight(*serverURL, "/") + "/v1/reviews/" + url.PathEscape(id) + "/comments"
+	endpoint := base + "/v1/reviews/" + url.PathEscape(id) + "/comments"
 	if encoded := q.Encode(); encoded != "" {
 		endpoint += "?" + encoded
 	}
@@ -353,34 +560,20 @@ func runComments(args []string) {
 func runQuestions(args []string) {
 	fs := flag.NewFlagSet("questions", flag.ExitOnError)
 	serverURL := fs.String("server", defaultServerURL(), "revued base URL")
-	reviewID := fs.String("id", "", "review id (defaults to current repo + branch)")
+	reviewID := fs.String("id", "", "review id or #N queue number (defaults to current repo + branch)")
 	repo := fs.String("repo", ".", "git repository path (used when --id is omitted)")
 	branch := fs.String("branch", "", "branch name (defaults to HEAD when --id is omitted)")
 	commitSHA := fs.String("commit", "", "optional commit SHA filter")
 	_ = fs.Parse(args)
 
-	id := strings.TrimSpace(*reviewID)
-	if id == "" {
-		absRepo, err := resolveRepoRoot(*repo)
-		if err != nil {
-			fatal(err)
-		}
-		br := strings.TrimSpace(*branch)
-		if br == "" {
-			out, err := exec.Command("git", "-C", absRepo, "rev-parse", "--abbrev-ref", "HEAD").Output()
-			if err != nil {
-				fatal(fmt.Errorf("detect branch in %s: %w", absRepo, err))
-			}
-			br = strings.TrimSpace(string(out))
-		}
-		id = review.StableReviewID(absRepo, br)
-	}
+	base := strings.TrimRight(*serverURL, "/")
+	id := resolveTargetReviewID(base, *reviewID, *repo, *branch)
 
 	q := url.Values{}
 	if c := strings.TrimSpace(*commitSHA); c != "" {
 		q.Set("commitSha", c)
 	}
-	endpoint := strings.TrimRight(*serverURL, "/") + "/v1/reviews/" + url.PathEscape(id) + "/questions"
+	endpoint := base + "/v1/reviews/" + url.PathEscape(id) + "/questions"
 	if encoded := q.Encode(); encoded != "" {
 		endpoint += "?" + encoded
 	}
@@ -429,7 +622,7 @@ func runQuestions(args []string) {
 func runPush(args []string) {
 	fs := flag.NewFlagSet("push", flag.ExitOnError)
 	serverURL := fs.String("server", defaultServerURL(), "revued base URL")
-	reviewID := fs.String("id", "", "review id (defaults to current repo + branch)")
+	reviewID := fs.String("id", "", "review id or #N queue number (defaults to current repo + branch)")
 	repo := fs.String("repo", ".", "git repository path (used when --id is omitted)")
 	branch := fs.String("branch", "", "branch name (defaults to HEAD when --id is omitted)")
 	remote := fs.String("remote", "", "target git remote (defaults to server recommendation)")
@@ -444,24 +637,8 @@ func runPush(args []string) {
 	dryRun := fs.Bool("dry-run", false, "inspect remotes, push kind, and PR status without pushing")
 	_ = fs.Parse(args)
 
-	id := strings.TrimSpace(*reviewID)
-	if id == "" {
-		absRepo, err := resolveRepoRoot(*repo)
-		if err != nil {
-			fatal(err)
-		}
-		br := strings.TrimSpace(*branch)
-		if br == "" {
-			out, err := exec.Command("git", "-C", absRepo, "rev-parse", "--abbrev-ref", "HEAD").Output()
-			if err != nil {
-				fatal(fmt.Errorf("detect branch in %s: %w", absRepo, err))
-			}
-			br = strings.TrimSpace(string(out))
-		}
-		id = review.StableReviewID(absRepo, br)
-	}
-
 	base := strings.TrimRight(*serverURL, "/")
+	id := resolveTargetReviewID(base, *reviewID, *repo, *branch)
 	q := url.Values{}
 	q.Set("refresh", "true")
 	if r := strings.TrimSpace(*remote); r != "" {

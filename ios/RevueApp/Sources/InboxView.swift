@@ -45,6 +45,10 @@ struct InboxView: View {
     // Server & persistent queue state
     @State private var reviews: [ReviewSummary]
     @State private var queueState: ReviewQueueState
+    @State private var queueMutationGeneration: Int = 0
+    @State private var pendingQueueSyncCount: Int = 0
+    @State private var hasSyncedServerQueue: Bool = false
+    @State private var queueSyncTail: Task<Void, Never>? = nil
     @State private var hasLoadedInitialData: Bool = false
     @State private var isLoading: Bool = false
     @State private var activeVisibleRefreshCount: Int = 0
@@ -302,6 +306,10 @@ struct InboxView: View {
             }
             .task(id: serverURL) {
                 let currentURL = serverURL
+                queueSyncTail?.cancel()
+                queueSyncTail = nil
+                pendingQueueSyncCount = 0
+                hasSyncedServerQueue = false
                 queueState = ReviewQueueStore.load(for: currentURL)
                 let prefs = ReaderPreferencesStore.load()
                 savedDefaultFontSizePt = prefs.defaultFontSizePt
@@ -1470,6 +1478,7 @@ struct InboxView: View {
     }
 
     private func enqueueReview(_ rev: ReviewSummary, atTop: Bool) {
+        let preState = queueState
         let currentIDs = allQueuedReviews.map(\.id)
         ReviewQueueHelper.enqueue(
             reviewID: rev.id,
@@ -1479,18 +1488,36 @@ struct InboxView: View {
             state: &queueState
         )
         persistQueueState()
+        syncQueueActionToServer(
+            preMutationState: preState,
+            action: ReviewQueueActionPayload(
+                action: "enqueue",
+                reviewId: rev.id,
+                atTop: atTop,
+                currentQueueIds: currentIDs
+            )
+        )
     }
 
     private func dequeueReview(_ rev: ReviewSummary) {
+        let preState = queueState
         ReviewQueueHelper.dequeue(
             reviewID: rev.id,
             isRegistered: rev.registered,
             state: &queueState
         )
         persistQueueState()
+        syncQueueActionToServer(
+            preMutationState: preState,
+            action: ReviewQueueActionPayload(
+                action: "dequeue",
+                reviewId: rev.id
+            )
+        )
     }
 
     private func moveReviewInQueue(_ rev: ReviewSummary, delta: Int) {
+        let preState = queueState
         let currentIDs = allQueuedReviews.map(\.id)
         if ReviewQueueHelper.moveInQueue(
             reviewID: rev.id,
@@ -1499,10 +1526,20 @@ struct InboxView: View {
             state: &queueState
         ) {
             persistQueueState()
+            syncQueueActionToServer(
+                preMutationState: preState,
+                action: ReviewQueueActionPayload(
+                    action: "move",
+                    reviewId: rev.id,
+                    delta: delta,
+                    currentQueueIds: currentIDs
+                )
+            )
         }
     }
 
     private func promoteReviewToTop(_ rev: ReviewSummary) {
+        let preState = queueState
         let currentIDs = allQueuedReviews.map(\.id)
         ReviewQueueHelper.moveToTop(
             reviewID: rev.id,
@@ -1510,6 +1547,14 @@ struct InboxView: View {
             state: &queueState
         )
         persistQueueState()
+        syncQueueActionToServer(
+            preMutationState: preState,
+            action: ReviewQueueActionPayload(
+                action: "move_to_top",
+                reviewId: rev.id,
+                currentQueueIds: currentIDs
+            )
+        )
     }
 
     private func markReviewDone(
@@ -1517,6 +1562,7 @@ struct InboxView: View {
         advanceIfCurrent: Bool,
         collapseAfterSelect: Bool = false
     ) {
+        let preState = queueState
         let wasCurrent = (activeTarget?.id == rev.id)
         let nextTarget = wasCurrent
             ? ReviewQueueHelper.nextReviewAfterSettling(currentID: rev.id, in: allQueuedReviews)
@@ -1524,6 +1570,14 @@ struct InboxView: View {
 
         ReviewQueueHelper.settle(review: rev, state: &queueState)
         persistQueueState()
+        syncQueueActionToServer(
+            preMutationState: preState,
+            action: ReviewQueueActionPayload(
+                action: "settle",
+                reviewId: rev.id,
+                headSha: rev.headSha
+            )
+        )
 
         if advanceIfCurrent && wasCurrent {
             if let nextTarget {
@@ -1537,6 +1591,7 @@ struct InboxView: View {
     }
 
     private func reopenReview(_ rev: ReviewSummary, enqueueAtTop: Bool) {
+        let preState = queueState
         let currentIDs = allQueuedReviews.map(\.id)
         ReviewQueueHelper.reopen(
             reviewID: rev.id,
@@ -1546,6 +1601,89 @@ struct InboxView: View {
             state: &queueState
         )
         persistQueueState()
+        syncQueueActionToServer(
+            preMutationState: preState,
+            action: ReviewQueueActionPayload(
+                action: "reopen",
+                reviewId: rev.id,
+                atTop: enqueueAtTop,
+                currentQueueIds: enqueueAtTop ? currentIDs : nil
+            )
+        )
+    }
+
+    private func syncQueueActionToServer(
+        preMutationState: ReviewQueueState,
+        action: ReviewQueueActionPayload
+    ) {
+        queueMutationGeneration += 1
+        let myGeneration = queueMutationGeneration
+        pendingQueueSyncCount += 1
+        let targetURL = serverURL
+        let shouldSeedIfUninitialized = !hasSyncedServerQueue && !preMutationState.isEmpty
+        let previousTask = queueSyncTail
+        let client = RevueAPIClient(baseURLString: targetURL)
+
+        queueSyncTail = Task { @MainActor in
+            await previousTask?.value
+            defer {
+                if serverURL == targetURL {
+                    pendingQueueSyncCount = max(0, pendingQueueSyncCount - 1)
+                }
+            }
+            guard !Task.isCancelled, serverURL == targetURL else { return }
+            do {
+                if shouldSeedIfUninitialized && !hasSyncedServerQueue {
+                    _ = try await client.putReviewQueue(preMutationState, onlyIfUninitialized: true)
+                    guard !Task.isCancelled, serverURL == targetURL else { return }
+                    hasSyncedServerQueue = true
+                }
+                let updated = try await client.applyReviewQueueAction(action)
+                guard !Task.isCancelled, serverURL == targetURL else { return }
+                hasSyncedServerQueue = true
+                if pendingQueueSyncCount <= 1 && myGeneration == queueMutationGeneration {
+                    let serverState = updated.asQueueState
+                    if queueState != serverState {
+                        queueState = serverState
+                    }
+                    ReviewQueueStore.save(serverState, for: targetURL)
+                }
+            } catch {
+                // Keep optimistic local queueState cached in UserDefaults; next refresh reconciles with server.
+            }
+        }
+    }
+
+    private func migrateLocalQueueToServer(_ localState: ReviewQueueState, for targetURL: String) {
+        queueMutationGeneration += 1
+        let myGeneration = queueMutationGeneration
+        pendingQueueSyncCount += 1
+        let previousTask = queueSyncTail
+        let client = RevueAPIClient(baseURLString: targetURL)
+
+        queueSyncTail = Task { @MainActor in
+            await previousTask?.value
+            defer {
+                if serverURL == targetURL {
+                    pendingQueueSyncCount = max(0, pendingQueueSyncCount - 1)
+                }
+            }
+            guard !Task.isCancelled, serverURL == targetURL else { return }
+            do {
+                let res = try await client.putReviewQueue(localState, onlyIfUninitialized: true)
+                guard !Task.isCancelled, serverURL == targetURL else { return }
+                hasSyncedServerQueue = true
+                if pendingQueueSyncCount <= 1 && myGeneration == queueMutationGeneration {
+                    let serverState = res.queue.asQueueState
+                    if queueState != serverState {
+                        queueState = serverState
+                    }
+                    ReviewQueueStore.save(serverState, for: targetURL)
+                }
+            } catch {
+                // Retry automatically on next refresh while server remains uninitialized.
+            }
+        }
     }
 
     private func openNextInQueue(collapseAfterSelect: Bool) {
@@ -1559,6 +1697,7 @@ struct InboxView: View {
     }
 
     private func handleRegisteredBranch(_ entry: RegisteredReviewEntry, openImmediately: Bool) {
+        queueMutationGeneration += 1
         let currentIDs = allQueuedReviews.map(\.id)
         ReviewQueueHelper.enqueue(
             reviewID: entry.id,
@@ -1603,6 +1742,7 @@ struct InboxView: View {
         refreshRequestID += 1
         let reqID = refreshRequestID
         let requestedURL = serverURL
+        let startQueueGeneration = queueMutationGeneration
         if !silent {
             activeVisibleRefreshCount += 1
             isLoading = true
@@ -1615,7 +1755,8 @@ struct InboxView: View {
         }
         let client = RevueAPIClient(baseURLString: requestedURL)
         do {
-            let list = try await client.listReviews()
+            let response = try await client.listReviewsWithQueue()
+            let list = response.reviews
             guard !Task.isCancelled, serverURL == requestedURL else {
                 return false
             }
@@ -1625,6 +1766,24 @@ struct InboxView: View {
                 LocalSnapshotCache.shared.saveReviews(list, for: requestedURL)
                 if reviews != list {
                     reviews = list
+                }
+                switch ReviewQueueHelper.reconcileServerQueue(
+                    serverSnapshot: response.queue,
+                    localState: queueState,
+                    requestStartGeneration: startQueueGeneration,
+                    currentGeneration: queueMutationGeneration,
+                    pendingSyncCount: pendingQueueSyncCount
+                ) {
+                case .keepLocal:
+                    break
+                case let .migrateLocalToServer(localToSeed):
+                    migrateLocalQueueToServer(localToSeed, for: requestedURL)
+                case let .adoptServer(serverState):
+                    hasSyncedServerQueue = true
+                    if queueState != serverState {
+                        queueState = serverState
+                    }
+                    ReviewQueueStore.save(serverState, for: requestedURL)
                 }
                 if case let .live(openSummary) = activeTarget {
                     if let updated = list.first(where: { $0.id == openSummary.id }) {
@@ -1662,6 +1821,7 @@ struct InboxView: View {
     }
 
     private func handleReviewUnregistered(_ id: String) {
+        queueMutationGeneration += 1
         let next = (activeTarget?.id == id)
             ? ReviewQueueHelper.nextReviewAfterSettling(currentID: id, in: allQueuedReviews)
             : nil
@@ -1969,6 +2129,11 @@ struct InboxView: View {
             appliedRefreshRequestID = refreshRequestID
             latestServerReviewsVersion = 0
             errorMessage = nil
+            queueSyncTail?.cancel()
+            queueSyncTail = nil
+            pendingQueueSyncCount = 0
+            hasSyncedServerQueue = false
+            queueMutationGeneration += 1
             queueState = ReviewQueueStore.load(for: serverURL)
             reviews = LocalSnapshotCache.shared.loadReviews(for: serverURL) ?? []
         }

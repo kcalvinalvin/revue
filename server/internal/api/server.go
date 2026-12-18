@@ -87,6 +87,9 @@ func NewServer(cfg Config) *Server {
 
 	// Stage 2 endpoints
 	s.mux.HandleFunc("GET /v1/reviews", s.handleListReviews)
+	s.mux.HandleFunc("GET /v1/reviews/queue", s.handleGetReviewQueue)
+	s.mux.HandleFunc("PUT /v1/reviews/queue", s.handlePutReviewQueue)
+	s.mux.HandleFunc("POST /v1/reviews/queue/action", s.handleReviewQueueAction)
 	s.mux.HandleFunc("POST /v1/reviews/register", s.handleRegisterReview)
 	s.mux.HandleFunc("GET /v1/reviews/{id}", s.handleGetReview)
 	s.mux.HandleFunc("DELETE /v1/reviews/{id}", s.handleUnregisterReview)
@@ -254,15 +257,10 @@ func (s *Server) handleFixture(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.cfg.Fixture)
 }
 
-func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.Reviews == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"reviews": []any{}})
-		return
-	}
-	list, err := s.cfg.Reviews.ListReviews(r.Context())
+func (s *Server) listReviewsWithQueue(ctx context.Context) ([]review.ReviewSummary, review.ReviewQueueState, error) {
+	list, err := s.cfg.Reviews.ListReviews(ctx)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		return nil, review.ReviewQueueState{}, err
 	}
 	if s.cfg.AgentEdits != nil {
 		counts := s.cfg.AgentEdits.ActiveCountsByReview()
@@ -275,7 +273,117 @@ func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"reviews": list})
+	queueState, err := s.cfg.Reviews.QueueState()
+	if err != nil {
+		return nil, review.ReviewQueueState{}, err
+	}
+	list = review.ApplyReviewQueue(list, queueState)
+	return list, queueState, nil
+}
+
+func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"reviews": []any{},
+			"queue":   review.EmptyReviewQueueState(),
+		})
+		return
+	}
+	list, queueState, err := s.listReviewsWithQueue(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reviews": list,
+		"queue":   queueState,
+	})
+}
+
+func (s *Server) handleGetReviewQueue(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		writeJSON(w, http.StatusOK, review.EmptyReviewQueueState())
+		return
+	}
+	st, err := s.cfg.Reviews.QueueState()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handlePutReviewQueue(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		OrderedIDs            []string          `json:"orderedIds"`
+		PinnedIDs             []string          `json:"pinnedIds"`
+		DismissedFromQueueIDs []string          `json:"dismissedFromQueueIds"`
+		SettledHeadByID       map[string]string `json:"settledHeadById"`
+		OnlyIfUninitialized   bool              `json:"onlyIfUninitialized,omitempty"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	st, applied, err := s.cfg.Reviews.SaveQueueState(review.ReviewQueueState{
+		OrderedIDs:            req.OrderedIDs,
+		PinnedIDs:             req.PinnedIDs,
+		DismissedFromQueueIDs: req.DismissedFromQueueIDs,
+		SettledHeadByID:       req.SettledHeadByID,
+	}, req.OnlyIfUninitialized)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if applied {
+		s.Publish("review_queue_updated", fmt.Sprintf("v%d", st.Version))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"applied": applied,
+		"queue":   st,
+	})
+}
+
+func (s *Server) handleReviewQueueAction(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Reviews == nil {
+		http.Error(w, "review manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	var req review.ReviewQueueActionRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	var liveReviews []review.ReviewSummary
+	needsQueue := action == "enqueue" || action == "move" || action == "move_to_top" || (action == "reopen" && req.AtTop)
+	if needsQueue && len(req.CurrentQueueIDs) == 0 {
+		list, _, err := s.listReviewsWithQueue(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		liveReviews = list
+	}
+	st, changed, err := s.cfg.Reviews.ApplyQueueAction(r.Context(), req, liveReviews)
+	if err != nil {
+		if errors.Is(err, review.ErrInvalidQueueAction) || errors.Is(err, review.ErrEmptyReviewID) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeReviewError(w, err)
+		return
+	}
+	if changed {
+		s.Publish("review_queue_updated", fmt.Sprintf("v%d", st.Version))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"queue": st,
+	})
 }
 
 func (s *Server) handleRegisterReview(w http.ResponseWriter, r *http.Request) {
@@ -284,10 +392,11 @@ func (s *Server) handleRegisterReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		RepoPath   string `json:"repoPath"`
-		Branch     string `json:"branch"`
-		BaseRef    string `json:"baseRef"`
-		CompareRef string `json:"compareRef,omitempty"`
+		RepoPath     string `json:"repoPath"`
+		Branch       string `json:"branch"`
+		BaseRef      string `json:"baseRef"`
+		CompareRef   string `json:"compareRef,omitempty"`
+		EnqueueAtTop bool   `json:"enqueueAtTop,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
@@ -301,6 +410,17 @@ func (s *Server) handleRegisterReview(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Error(w, err.Error(), status)
 		return
+	}
+	if req.EnqueueAtTop {
+		if live, _, err := s.listReviewsWithQueue(r.Context()); err == nil {
+			if st, changed, err := s.cfg.Reviews.ApplyQueueAction(r.Context(), review.ReviewQueueActionRequest{
+				Action:   "enqueue",
+				ReviewID: entry.ID,
+				AtTop:    true,
+			}, live); err == nil && changed {
+				s.Publish("review_queue_updated", fmt.Sprintf("v%d", st.Version))
+			}
+		}
 	}
 	s.Publish("review_registered", entry.ID)
 	writeJSON(w, http.StatusOK, entry)
