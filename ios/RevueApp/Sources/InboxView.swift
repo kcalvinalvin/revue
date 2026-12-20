@@ -33,6 +33,7 @@ enum SelectedReviewTarget: Identifiable, Equatable, Sendable {
 struct InboxView: View {
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var whisperEngine = LocalWhisperEngine.shared
+    @ObservedObject private var audioInputManager = DictationAudioInputManager.shared
 
     @Binding var serverURL: String
     @Binding var requestedReviewID: String?
@@ -115,6 +116,7 @@ struct InboxView: View {
     @State private var draftRailSide: RailSide? = nil
     @State private var draftDictationBackendMode: DictationBackendMode = .onDeviceWhisper
     @State private var draftLocalWhisperModel: LocalWhisperModel = .defaultModel
+    @State private var draftAudioInput: DictationAudioInputSelection? = nil
     @State private var savedDefaultFontSizePt: Int? = ReaderPreferencesStore.load().defaultFontSizePt
     @State private var savedDictationBackendMode: DictationBackendMode = ReaderPreferencesStore.load().dictationBackendMode
     @State private var savedLocalWhisperModel: LocalWhisperModel = ReaderPreferencesStore.load().localWhisperModel
@@ -2030,10 +2032,156 @@ struct InboxView: View {
 
                 settingsWhisperModelStatusRow(for: draftLocalWhisperModel)
             }
+
+            settingsAudioInputControls
         } header: {
             Text("Voice Dictation (Whisper)")
         } footer: {
-            Text("On-Device Whisper downloads the CoreML model once and transcribes locally on your iPad Neural Engine without server round-trip latency. Falls back to revued server Whisper until downloaded.")
+            Text("On-Device Whisper downloads the CoreML model once and transcribes locally on your iPad Neural Engine without server round-trip latency. Choose a specific microphone (Built-In, Bluetooth, USB, or wired headset) or leave Automatic to follow iPadOS.")
+        }
+    }
+
+    private var draftAudioInputResolution: DictationAudioInputResolution {
+        DictationAudioInputResolver.resolve(
+            preference: draftAudioInput,
+            available: audioInputManager.availableInputs,
+            activeRoute: audioInputManager.activeRouteInput
+        )
+    }
+
+    private var draftAudioInputPortBinding: Binding<String> {
+        Binding(
+            get: {
+                switch draftAudioInputResolution {
+                case .systemDefault:
+                    return ""
+                case let .matched(port, _):
+                    return port.uid
+                case let .unavailableFallback(requested, _):
+                    return requested.uid
+                }
+            },
+            set: { newUID in
+                if newUID.isEmpty {
+                    draftAudioInput = nil
+                    return
+                }
+                if let port = audioInputManager.availableInputs.first(where: { $0.uid == newUID }) {
+                    let preservedSource: DictationAudioInputDataSource?
+                    if case let .matched(matchedPort, matchedDS) = DictationAudioInputResolver.resolve(
+                        preference: draftAudioInput,
+                        available: [port]
+                    ), matchedPort.uid == port.uid {
+                        preservedSource = matchedDS
+                    } else {
+                        preservedSource = nil
+                    }
+                    draftAudioInput = port.asSelection(dataSource: preservedSource)
+                } else if let existing = draftAudioInput, existing.uid == newUID {
+                    draftAudioInput = existing
+                }
+            }
+        )
+    }
+
+    private func draftAudioInputDataSourceBinding(
+        for port: DictationAudioInputDescriptor
+    ) -> Binding<Int?> {
+        Binding(
+            get: {
+                if case let .matched(matchedPort, ds) = draftAudioInputResolution,
+                   matchedPort.uid == port.uid {
+                    return ds?.id
+                }
+                return nil
+            },
+            set: { newID in
+                let chosen = newID.flatMap { id in
+                    port.dataSources.first(where: { $0.id == id })
+                }
+                draftAudioInput = port.asSelection(dataSource: chosen)
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var settingsAudioInputControls: some View {
+        let resolution = draftAudioInputResolution
+        let autoLabel: String = {
+            if let predicted = DictationAudioInputResolver.predictedSystemDefault(
+                from: audioInputManager.availableInputs,
+                activeRoute: audioInputManager.activeRouteInput
+            ) {
+                return "Automatic (\(predicted.name))"
+            }
+            return "Automatic (System Default)"
+        }()
+
+        Picker("Audio Input", selection: draftAudioInputPortBinding) {
+            Text(autoLabel).tag("")
+            ForEach(audioInputManager.availableInputs) { input in
+                Text(input.settingsDisplayLabel).tag(input.uid)
+            }
+            if case let .unavailableFallback(requested, _) = resolution {
+                Text("\(requested.name) (Disconnected)").tag(requested.uid)
+            }
+        }
+        .accessibilityIdentifier("revue.settings.dictationAudioInputPicker")
+
+        if case let .matched(matchedPort, _) = resolution, matchedPort.dataSources.count > 1 {
+            Picker("Microphone Capsule", selection: draftAudioInputDataSourceBinding(for: matchedPort)) {
+                Text("Automatic").tag(Optional<Int>.none)
+                ForEach(matchedPort.dataSources) { source in
+                    Text(source.name).tag(Optional<Int>.some(source.id))
+                }
+            }
+            .accessibilityIdentifier("revue.settings.dictationAudioCapsulePicker")
+        }
+
+        HStack(spacing: 8) {
+            switch resolution {
+            case let .systemDefault(predicted):
+                Image(systemName: predicted?.kind.sfSymbolName ?? "mic")
+                    .foregroundStyle(.secondary)
+                Text(
+                    predicted.map { "Uses system default (currently \($0.name))." }
+                        ?? "Uses iPadOS system default microphone."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            case let .matched(port, dataSource):
+                Image(systemName: port.kind.sfSymbolName)
+                    .foregroundStyle(.cyan)
+                Text(
+                    dataSource.map { "Using \(port.name) (\($0.name))." }
+                        ?? "Using \(port.name) (\(port.kind.kindLabel))."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            case let .unavailableFallback(requested, fallback):
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text("\(requested.displayName) is disconnected — will fall back to \(fallback?.name ?? "System Default") until reconnected.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                audioInputManager.refreshAvailableInputs(probeMode: .forceWhenIdle)
+            } label: {
+                if audioInputManager.isRefreshing {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            .buttonStyle(.borderless)
+            .fixedSize()
+            .accessibilityIdentifier("revue.settings.refreshAudioInputsButton")
         }
     }
 
@@ -2082,6 +2230,8 @@ struct InboxView: View {
         draftRailSide = prefs.preferredRailSide
         draftDictationBackendMode = prefs.dictationBackendMode
         draftLocalWhisperModel = prefs.localWhisperModel
+        draftAudioInput = prefs.dictationAudioInput
+        audioInputManager.refreshAvailableInputs(probeMode: .ifEmpty)
         Task { await whisperEngine.refreshInventory() }
     }
 
@@ -2103,9 +2253,11 @@ struct InboxView: View {
             showReadingGuide: draftShowReadingGuide,
             showDecisionControls: draftShowDecisionControls,
             dictationBackendMode: draftDictationBackendMode,
-            localWhisperModel: draftLocalWhisperModel
+            localWhisperModel: draftLocalWhisperModel,
+            dictationAudioInput: draftAudioInput
         )
         ReaderPreferencesStore.save(updatedPreferences)
+        audioInputManager.syncFromPreferences()
         savedDefaultFontSizePt = updatedPreferences.defaultFontSizePt
         savedDictationBackendMode = updatedPreferences.dictationBackendMode
         savedLocalWhisperModel = updatedPreferences.localWhisperModel

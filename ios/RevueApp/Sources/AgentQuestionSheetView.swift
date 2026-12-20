@@ -720,6 +720,16 @@ struct AgentQuestionSheetView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier(accessibilityId)
 
+            HStack(spacing: 8) {
+                DictationAudioInputPickerMenu(
+                    style: .sheetPill(accent: .indigo),
+                    isDisabled: speech.isRecording || speech.isStarting,
+                    activeRecordingInputName: speech.activeInputName,
+                    accessibilityID: "revue.question.audioInputMenu"
+                )
+                Spacer(minLength: 4)
+            }
+
             if let status = speech.statusMessage, !status.isEmpty {
                 Text(status)
                     .font(.caption)
@@ -1994,6 +2004,14 @@ struct AgentQuestionSheetView: View {
 
                 Spacer()
 
+                DictationAudioInputPickerMenu(
+                    style: .compactCapsule,
+                    isDisabled: speech.isRecording || speech.isStarting,
+                    activeRecordingInputName: speech.activeInputName,
+                    accessibilityID: "revue.question.chatAudioInputMenu"
+                )
+                .layoutPriority(-1)
+
                 let menuChoices = isFixMode ? fixBackendChoices : backendChoices
                 let currentMenuBackend = isFixMode ? effectiveFixBackend : selectedBackend
 
@@ -2152,6 +2170,9 @@ struct AgentQuestionSheetView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(inputDisabled)
+                .contextMenu {
+                    DictationAudioInputMenuItems(isDisabled: speech.isRecording || speech.isStarting)
+                }
                 .accessibilityIdentifier("revue.question.followUpMicButton")
 
                 TextField(

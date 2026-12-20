@@ -5382,10 +5382,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     }
 
     private func saveDefaultFontSizePreference(_ savedPt: Int?) {
-        preferences.defaultFontSizePt = savedPt.map {
+        let clamped = savedPt.map {
             ReaderPreferences.clampFontSize($0, min: tunables.minFontSizePt, max: tunables.maxFontSizePt)
         }
-        ReaderPreferencesStore.save(preferences)
+        preferences = ReaderPreferencesStore.update {
+            $0.defaultFontSizePt = clamped
+        }
         var updated = tunables
         updated.fontSizePt = serverTunables.fontSizePt
         tunables = preferences.applying(to: updated)
@@ -5442,15 +5444,13 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             },
             onSetAutoSave: { [weak self] enabled in
                 guard let self else { return }
-                self.preferences.autoSaveFontSize = enabled
-                ReaderPreferencesStore.save(self.preferences)
+                self.preferences = ReaderPreferencesStore.update { $0.autoSaveFontSize = enabled }
                 self.refreshAllUI()
             },
             onSetTheme: { [weak self] newTheme in
                 guard let self else { return }
                 let normalized = ReaderPreferences.normalizeTheme(newTheme) ?? "molokai"
-                self.preferences.preferredTheme = normalized
-                ReaderPreferencesStore.save(self.preferences)
+                self.preferences = ReaderPreferencesStore.update { $0.preferredTheme = normalized }
                 self.tunables.theme = normalized
                 self.applyThemeToChrome()
                 self.presentedViewController?.overrideUserInterfaceStyle = (normalized == "light") ? .light : .dark
@@ -5458,20 +5458,17 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             },
             onSetShowDecisionControls: { [weak self] enabled in
                 guard let self else { return }
-                self.preferences.showDecisionControls = enabled
-                ReaderPreferencesStore.save(self.preferences)
+                self.preferences = ReaderPreferencesStore.update { $0.showDecisionControls = enabled }
                 self.refreshAllUI()
             },
             onSetShowReadingGuide: { [weak self] enabled in
                 guard let self else { return }
-                self.preferences.showReadingGuide = enabled
-                ReaderPreferencesStore.save(self.preferences)
+                self.preferences = ReaderPreferencesStore.update { $0.showReadingGuide = enabled }
                 self.refreshAllUI()
             },
             onSetShowThumbRail: { [weak self] enabled in
                 guard let self else { return 0 }
-                self.preferences.showThumbRail = enabled
-                ReaderPreferencesStore.save(self.preferences)
+                self.preferences = ReaderPreferencesStore.update { $0.showThumbRail = enabled }
                 let restoredY = self.syncLayoutMetricsIfNeeded()
                 self.requestFrameRelayout()
                 self.refreshAllUI(targetScrollY: restoredY)
@@ -5479,8 +5476,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
             },
             onSetRailSide: { [weak self] side in
                 guard let self else { return }
-                self.preferences.preferredRailSide = side
-                ReaderPreferencesStore.save(self.preferences)
+                self.preferences = ReaderPreferencesStore.update { $0.preferredRailSide = side }
                 self.tunables.railSide = side
                 self.requestFrameRelayout()
                 self.refreshAllUI()

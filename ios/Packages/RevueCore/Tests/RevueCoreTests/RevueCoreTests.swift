@@ -6013,6 +6013,207 @@ final class RevueCoreTests: XCTestCase {
         )
     }
 
+    func testDictationAudioInputSelectionPersistenceResolutionAndRoutingPolicy() throws {
+        // 1. Default preferences use Automatic (nil) and legacy JSON decodes cleanly.
+        XCTAssertNil(ReaderPreferences.default.dictationAudioInput)
+        let legacyJSON = #"{"autoSaveFontSize":true,"dictationBackendMode":"local_whisper"}"#
+        let decodedLegacy = try JSONDecoder().decode(ReaderPreferences.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decodedLegacy.dictationAudioInput)
+
+        // Empty UID is rejected; unknown kind decodes safely to .other.
+        XCTAssertNil(DictationAudioInputSelection(uid: "   ", name: "Empty"))
+        let unknownKindJSON = #"{"uid":"usb-1","name":"Custom Mic","kind":"future_transport"}"#
+        let decodedUnknownKind = try JSONDecoder().decode(
+            DictationAudioInputSelection.self,
+            from: Data(unknownKindJSON.utf8)
+        )
+        XCTAssertEqual(decodedUnknownKind.kind, .other)
+        XCTAssertEqual(decodedUnknownKind.name, "Custom Mic")
+
+        // Round-trip ReaderPreferences with explicit audio input + capsule data source.
+        let frontDS = DictationAudioInputDataSource(id: 101, name: "Front")
+        let backDS = DictationAudioInputDataSource(id: 102, name: "Back")
+        let builtIn = DictationAudioInputDescriptor(
+            uid: "Built-In Microphone",
+            name: "iPad Microphone",
+            kind: .builtInMic,
+            dataSources: [frontDS, backDS],
+            selectedDataSourceID: 101
+        )
+        let airPods = DictationAudioInputDescriptor(
+            uid: "AA:BB:CC:DD:EE:FF-tacl",
+            name: "Calvin's AirPods Pro",
+            kind: .bluetoothHFP
+        )
+        let usbMic = DictationAudioInputDescriptor(
+            uid: "AppleUSBAudioEngine:RODE:NT-USB:1",
+            name: "RØDE NT-USB Mini",
+            kind: .usbAudio
+        )
+        let headset = DictationAudioInputDescriptor(
+            uid: "Wired Headset",
+            name: "Headset Microphone",
+            kind: .headsetMic
+        )
+
+        let builtInFrontPref = try XCTUnwrap(builtIn.asSelection(dataSource: frontDS))
+        let prefs = ReaderPreferences(
+            dictationBackendMode: .onDeviceWhisper,
+            localWhisperModel: .largeV3Turbo,
+            dictationAudioInput: builtInFrontPref
+        )
+        let encoded = try JSONEncoder().encode(prefs)
+        let decoded = try JSONDecoder().decode(ReaderPreferences.self, from: encoded)
+        XCTAssertEqual(decoded.dictationAudioInput, builtInFrontPref)
+        XCTAssertEqual(decoded.dictationAudioInput?.displayName, "iPad Microphone (Front)")
+
+        // 2. Sorting deduplicates UIDs and orders Built-In -> USB -> Wired -> Bluetooth.
+        let sorted = DictationAudioInputResolver.sortedInputs([airPods, headset, usbMic, builtIn, airPods])
+        XCTAssertEqual(sorted.map(\.uid), [builtIn.uid, usbMic.uid, headset.uid, airPods.uid])
+        XCTAssertEqual(builtIn.settingsDisplayLabel, "iPad Microphone")
+        XCTAssertEqual(airPods.settingsDisplayLabel, "Calvin's AirPods Pro (Bluetooth)")
+        XCTAssertEqual(usbMic.settingsDisplayLabel, "RØDE NT-USB Mini")
+
+        // 3. Bluetooth HFP policy: Automatic and Bluetooth enable HFP; explicit Built-In/USB skip HFP.
+        XCTAssertTrue(DictationAudioInputResolver.shouldEnableBluetoothHFPForRecording(preference: nil))
+        XCTAssertTrue(DictationAudioInputResolver.shouldEnableBluetoothHFPForRecording(preference: airPods.asSelection()))
+        XCTAssertFalse(DictationAudioInputResolver.shouldEnableBluetoothHFPForRecording(preference: builtIn.asSelection()))
+        XCTAssertFalse(DictationAudioInputResolver.shouldEnableBluetoothHFPForRecording(preference: usbMic.asSelection()))
+        XCTAssertFalse(DictationAudioInputResolver.shouldEnableBluetoothHFPForRecording(preference: headset.asSelection()))
+
+        // 4. Resolution cases: Automatic, exact UID + capsule, USB UID rotation fallback, Built-In fallback, offline fallback.
+        let autoRes = DictationAudioInputResolver.resolve(
+            preference: nil,
+            available: sorted,
+            activeRoute: airPods
+        )
+        XCTAssertEqual(autoRes, .systemDefault(predicted: airPods))
+
+        let exactRes = DictationAudioInputResolver.resolve(
+            preference: builtInFrontPref,
+            available: sorted
+        )
+        XCTAssertEqual(exactRes, .matched(port: builtIn, dataSource: frontDS))
+        XCTAssertTrue(DictationAudioInputResolver.isPortSelected(builtIn, dataSourceID: 101, preference: builtInFrontPref, available: sorted))
+        XCTAssertFalse(DictationAudioInputResolver.isPortSelected(builtIn, dataSourceID: 102, preference: builtInFrontPref, available: sorted))
+        XCTAssertFalse(DictationAudioInputResolver.isPortSelectedWithAutomaticDataSource(builtIn, preference: builtInFrontPref, available: sorted))
+
+        let builtInAutoCapsule = try XCTUnwrap(builtIn.asSelection(dataSource: nil))
+        XCTAssertTrue(DictationAudioInputResolver.isPortSelectedWithAutomaticDataSource(builtIn, preference: builtInAutoCapsule, available: sorted))
+
+        // USB hub port changed UID, still matches by kind + name.
+        let rotatedUSBPref = try XCTUnwrap(DictationAudioInputSelection(
+            uid: "AppleUSBAudioEngine:RODE:NT-USB:999",
+            name: "røde nt-usb mini",
+            kind: .usbAudio
+        ))
+        XCTAssertEqual(
+            DictationAudioInputResolver.resolve(preference: rotatedUSBPref, available: sorted),
+            .matched(port: usbMic, dataSource: nil)
+        )
+
+        // Built-in mic UID/name changes across OS still resolve to available built-in mic.
+        let legacyBuiltInPref = try XCTUnwrap(DictationAudioInputSelection(
+            uid: "LegacyBuiltInUID",
+            name: "Built-In Microphone",
+            kind: .builtInMic,
+            dataSourceID: 999,
+            dataSourceName: "Back"
+        ))
+        XCTAssertEqual(
+            DictationAudioInputResolver.resolve(preference: legacyBuiltInPref, available: sorted),
+            .matched(port: builtIn, dataSource: backDS)
+        )
+
+        // Disconnected Bluetooth headset produces unavailableFallback without dropping saved identity.
+        let availableWithoutAirPods = [builtIn]
+        let airPodsPref = try XCTUnwrap(airPods.asSelection())
+        XCTAssertEqual(
+            DictationAudioInputResolver.resolve(preference: airPodsPref, available: availableWithoutAirPods),
+            .unavailableFallback(requested: airPodsPref, fallback: builtIn)
+        )
+
+        // 5. Compact label, symbol, and listening status formatting.
+        XCTAssertEqual(
+            DictationAudioInputResolver.compactButtonLabel(
+                preference: nil,
+                available: [builtIn],
+                activeRoute: builtIn
+            ),
+            "Auto (iPad Mic)"
+        )
+        XCTAssertEqual(
+            DictationAudioInputResolver.compactButtonLabel(
+                preference: builtInFrontPref,
+                available: sorted
+            ),
+            "iPad Mic · Front"
+        )
+        XCTAssertEqual(
+            DictationAudioInputResolver.compactButtonLabel(
+                preference: airPodsPref,
+                available: availableWithoutAirPods
+            ),
+            "Calvin's AirPods Pro (Off)"
+        )
+        XCTAssertEqual(
+            DictationAudioInputResolver.compactButtonLabel(
+                preference: airPodsPref,
+                available: availableWithoutAirPods,
+                activeRecordingInputName: "iPad Microphone"
+            ),
+            "iPad Microphone"
+        )
+        XCTAssertEqual(
+            DictationAudioInputResolver.buttonSymbolName(preference: airPodsPref, available: sorted),
+            "headphones"
+        )
+        XCTAssertEqual(
+            DictationAudioInputResolver.buttonSymbolName(preference: airPodsPref, available: availableWithoutAirPods),
+            "exclamationmark.triangle"
+        )
+        XCTAssertEqual(
+            DictationAudioInputResolver.listeningStatusMessage(
+                activeInputName: "iPad Microphone",
+                fallbackFromName: "Calvin's AirPods Pro",
+                backendDetail: "on-device Large v3 Turbo"
+            ),
+            "Listening via iPad Microphone (Calvin's AirPods Pro unavailable — on-device Large v3 Turbo)..."
+        )
+        XCTAssertEqual(
+            DictationAudioInputResolver.listeningStatusMessage(
+                activeInputName: "Calvin's AirPods Pro",
+                fallbackFromName: nil,
+                backendDetail: "server Whisper, 8 code symbols"
+            ),
+            "Listening via Calvin's AirPods Pro (server Whisper, 8 code symbols)..."
+        )
+        XCTAssertEqual(
+            DictationAudioInputResolver.listeningStatusMessage(
+                activeInputName: nil,
+                fallbackFromName: nil,
+                backendDetail: "server Whisper"
+            ),
+            "Listening (server Whisper)..."
+        )
+
+        // 6. Merging non-Bluetooth recording snapshots preserves previously discovered Bluetooth ports,
+        // while full snapshots (includesBluetoothHFP == true) replace removed Bluetooth ports cleanly.
+        let preservedDuringBuiltInRecording = DictationAudioInputResolver.mergeDiscoveredInputs(
+            previous: sorted,
+            fresh: [builtIn],
+            snapshotIncludesBluetoothHFP: false
+        )
+        XCTAssertEqual(preservedDuringBuiltInRecording.map(\.uid), [builtIn.uid, airPods.uid])
+
+        let clearedWhenBluetoothDisconnected = DictationAudioInputResolver.mergeDiscoveredInputs(
+            previous: sorted,
+            fresh: [builtIn],
+            snapshotIncludesBluetoothHFP: true
+        )
+        XCTAssertEqual(clearedWhenBluetoothDisconnected.map(\.uid), [builtIn.uid])
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -6069,5 +6270,6 @@ final class RevueCoreTests: XCTestCase {
         ("testReviewDetailSyncDetectsExternalChangesWithoutFeedbackLoops", testReviewDetailSyncDetectsExternalChangesWithoutFeedbackLoops),
         ("testWholeFileReviewReloadPreservesVisibleCode", testWholeFileReviewReloadPreservesVisibleCode),
         ("testReviewQueueServerSyncMigrationAndParity", testReviewQueueServerSyncMigrationAndParity),
+        ("testDictationAudioInputSelectionPersistenceResolutionAndRoutingPolicy", testDictationAudioInputSelectionPersistenceResolutionAndRoutingPolicy),
     ]
 }

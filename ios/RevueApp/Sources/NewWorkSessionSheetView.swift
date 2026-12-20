@@ -405,6 +405,14 @@ struct T3NewThreadPane: View {
             .buttonStyle(.plain)
 
             Spacer(minLength: 4)
+
+            DictationAudioInputPickerMenu(
+                style: .t3Inline,
+                isDisabled: speech.isRecording || speech.isStarting,
+                activeRecordingInputName: speech.activeInputName,
+                accessibilityID: "revue.newSession.audioInputMenu"
+            )
+            .layoutPriority(-1)
         }
         .padding(.horizontal, 18)
     }
@@ -601,6 +609,9 @@ struct T3NewThreadPane: View {
         }
         .buttonStyle(.plain)
         .disabled(isSubmitting)
+        .contextMenu {
+            DictationAudioInputMenuItems(isDisabled: speech.isRecording || speech.isStarting)
+        }
         .accessibilityIdentifier("revue.newSession.dictateButton")
     }
 

@@ -307,6 +307,16 @@ struct CommitMessageEditorView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("revue.commitMsg.dictateButton")
 
+            HStack(spacing: 8) {
+                DictationAudioInputPickerMenu(
+                    style: .sheetPill(accent: .cyan),
+                    isDisabled: speech.isRecording || speech.isStarting,
+                    activeRecordingInputName: speech.activeInputName,
+                    accessibilityID: "revue.commitMsg.audioInputMenu"
+                )
+                Spacer(minLength: 4)
+            }
+
             if let status = speech.statusMessage, !status.isEmpty {
                 Text(status)
                     .font(.caption)

@@ -86,61 +86,243 @@ private struct RecordedAudioClip: Sendable {
     let durationSec: TimeInterval
 }
 
+private struct StartedRecordingInfo: Sendable {
+    let url: URL
+    let activeInput: DictationAudioInputDescriptor?
+    let activeInputDisplayName: String?
+    let availableInputs: [DictationAudioInputDescriptor]
+    let includedBluetoothHFP: Bool
+    let fallbackFromName: String?
+}
+
 /// Non-isolated audio recorder pipeline isolating AVAudioRecorder lifecycle and temp-file cleanup
 /// from Swift 6 @MainActor state (allowing safe cleanup from `deinit`).
 private final class WhisperRecordingPipeline: @unchecked Sendable {
     private static let maxRecordingDurationSec: TimeInterval = 300 // 5 minutes max per dictation
 
     private let lock = NSLock()
+    /// Serializes `startRecording` audio-session configuration so rapid cancel+restart cycles
+    /// never race on `AVAudioSession`, while keeping `stopRecording()` non-blocking.
+    private let startSerialLock = NSLock()
+    private var generation: Int = 0
     private var recorder: AVAudioRecorder?
     private var fileURL: URL?
     private var startedAt: Date?
+    private var ownsGateToken: Bool = false
 
-    func startRecording() throws -> URL {
-        cancelAndCleanup()
+    private func isCurrentGeneration(_ expected: Int) -> Bool {
+        lock.lock()
+        let matches = (generation == expected)
+        lock.unlock()
+        return matches
+    }
+
+    func startRecording(preferredInput: DictationAudioInputSelection?) throws -> StartedRecordingInfo {
+        lock.lock()
+        generation += 1
+        let myGeneration = generation
+        lock.unlock()
+
+        startSerialLock.lock()
+        defer { startSerialLock.unlock() }
+
+        guard isCurrentGeneration(myGeneration) else {
+            throw CancellationError()
+        }
+
+        // Stop any previous recorder held by this pipeline without bumping `generation`.
+        if let staleClip = detachAndStopRecorder(bumpGeneration: false) {
+            try? FileManager.default.removeItem(at: staleClip.url)
+        }
 
         let audioSession = AVAudioSession.sharedInstance()
-        try audioSession.setCategory(.record, mode: .default, options: [.duckOthers])
+        DictationAudioSessionGate.shared.beginRecording()
+        var gateOwnedLocally = true
+        var sessionActivated = false
+        defer {
+            if gateOwnedLocally {
+                let becameIdle = DictationAudioSessionGate.shared.endRecording()
+                if sessionActivated && becameIdle {
+                    try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
+                }
+            }
+        }
+
+        var includeBluetoothHFP = DictationAudioInputResolver.shouldEnableBluetoothHFPForRecording(
+            preference: preferredInput
+        )
+        try DictationAudioSessionHelper.configureForRecording(
+            session: audioSession,
+            includeBluetoothHFP: includeBluetoothHFP
+        )
         try audioSession.setActive(true, options: [.notifyOthersOnDeactivation])
+        sessionActivated = true
+
+        guard isCurrentGeneration(myGeneration) else {
+            throw CancellationError()
+        }
+
+        var avPorts = audioSession.availableInputs ?? []
+        var descriptors = DictationAudioInputResolver.sortedInputs(
+            avPorts.map(DictationAudioSessionHelper.descriptor(from:))
+        )
+        var resolution = DictationAudioInputResolver.resolve(
+            preference: preferredInput,
+            available: descriptors
+        )
+
+        // If user saved a non-Bluetooth external mic (e.g. USB-C) that is currently unplugged,
+        // widen session options to include Bluetooth HFP so fallback respects connected headsets.
+        if case .unavailableFallback = resolution, !includeBluetoothHFP {
+            includeBluetoothHFP = true
+            if (try? DictationAudioSessionHelper.configureForRecording(
+                session: audioSession,
+                includeBluetoothHFP: true
+            )) != nil {
+                avPorts = audioSession.availableInputs ?? []
+                descriptors = DictationAudioInputResolver.sortedInputs(
+                    avPorts.map(DictationAudioSessionHelper.descriptor(from:))
+                )
+                resolution = DictationAudioInputResolver.resolve(
+                    preference: preferredInput,
+                    available: descriptors
+                )
+            }
+        }
+
+        var fallbackFromName: String? = nil
+        var appliedPortUID: String? = nil
+        var appliedDataSourceName: String? = nil
+
+        switch resolution {
+        case .systemDefault:
+            try? audioSession.setPreferredInput(nil)
+        case let .matched(portDesc, dataSourceDesc):
+            if let avPort = avPorts.first(where: { $0.uid == portDesc.uid }) {
+                if let dataSourceDesc,
+                   let avDS = avPort.dataSources?.first(where: { $0.dataSourceID.intValue == dataSourceDesc.id }) {
+                    try? avPort.setPreferredDataSource(avDS)
+                    appliedDataSourceName = dataSourceDesc.name
+                } else if avPort.dataSources?.isEmpty == false {
+                    try? avPort.setPreferredDataSource(nil)
+                }
+                if (try? audioSession.setPreferredInput(avPort)) != nil {
+                    appliedPortUID = portDesc.uid
+                }
+            }
+        case let .unavailableFallback(requested, _):
+            fallbackFromName = requested.displayName
+            try? audioSession.setPreferredInput(nil)
+        }
+
+        guard isCurrentGeneration(myGeneration) else {
+            throw CancellationError()
+        }
 
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("revue-dictation-\(UUID().uuidString).m4a")
 
         // 16 kHz mono AAC keeps uploads tiny (~48 kbps = ~6 KB/s) while matching Whisper's native rate.
-        let settings: [String: Any] = [
+        let primarySettings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
             AVSampleRateKey: 16_000.0,
             AVNumberOfChannelsKey: 1,
             AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
             AVEncoderBitRateKey: 48_000,
         ]
+        // Fallback AAC settings omitting explicit bitrate for narrowband Bluetooth HFP or exotic USB mics.
+        let fallbackSettings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: 16_000.0,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
+        ]
 
-        let rec: AVAudioRecorder
-        do {
-            rec = try AVAudioRecorder(url: tempURL, settings: settings)
-        } catch {
-            try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
-            throw error
-        }
+        let rec = try Self.makeStartedRecorder(
+            url: tempURL,
+            primarySettings: primarySettings,
+            fallbackSettings: fallbackSettings
+        )
 
-        rec.isMeteringEnabled = true
-        guard rec.prepareToRecord(), rec.record(forDuration: Self.maxRecordingDurationSec) else {
-            try? FileManager.default.removeItem(at: tempURL)
-            try? audioSession.setActive(false, options: [.notifyOthersOnDeactivation])
-            throw NSError(
-                domain: "RevueSpeech",
-                code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Could not start microphone recording."]
-            )
+        // Read `currentRoute` after `AVAudioRecorder` has started so asynchronous Bluetooth/USB
+        // route switches have settled and the UI reflects the actual capturing input.
+        let liveRoutePort = audioSession.currentRoute.inputs.first
+        let liveRouteDescriptor = liveRoutePort.map(DictationAudioSessionHelper.descriptor(from:))
+        let activeInputDisplayName: String?
+        if let liveRouteDescriptor {
+            if let appliedDataSourceName,
+               !appliedDataSourceName.isEmpty,
+               appliedPortUID == liveRouteDescriptor.uid {
+                activeInputDisplayName = "\(liveRouteDescriptor.name) (\(appliedDataSourceName))"
+            } else {
+                activeInputDisplayName = liveRouteDescriptor.name
+            }
+        } else if case let .matched(portDesc, dataSourceDesc) = resolution {
+            if let ds = dataSourceDesc {
+                activeInputDisplayName = "\(portDesc.name) (\(ds.name))"
+            } else {
+                activeInputDisplayName = portDesc.name
+            }
+        } else {
+            activeInputDisplayName = nil
         }
 
         lock.lock()
-        recorder = rec
-        fileURL = tempURL
-        startedAt = Date()
+        let stillCurrent = (generation == myGeneration)
+        if stillCurrent {
+            recorder = rec
+            fileURL = tempURL
+            startedAt = Date()
+            ownsGateToken = true
+            gateOwnedLocally = false
+            sessionActivated = false
+        }
         lock.unlock()
 
-        return tempURL
+        if !stillCurrent {
+            rec.stop()
+            try? FileManager.default.removeItem(at: tempURL)
+            throw CancellationError()
+        }
+
+        return StartedRecordingInfo(
+            url: tempURL,
+            activeInput: liveRouteDescriptor,
+            activeInputDisplayName: activeInputDisplayName,
+            availableInputs: descriptors,
+            includedBluetoothHFP: includeBluetoothHFP,
+            fallbackFromName: fallbackFromName
+        )
+    }
+
+    private static func makeStartedRecorder(
+        url: URL,
+        primarySettings: [String: Any],
+        fallbackSettings: [String: Any]
+    ) throws -> AVAudioRecorder {
+        let candidates = [primarySettings, fallbackSettings]
+        var lastError: Error?
+        for settings in candidates {
+            try? FileManager.default.removeItem(at: url)
+            do {
+                let rec = try AVAudioRecorder(url: url, settings: settings)
+                rec.isMeteringEnabled = true
+                if rec.prepareToRecord(), rec.record(forDuration: Self.maxRecordingDurationSec) {
+                    return rec
+                }
+            } catch {
+                lastError = error
+            }
+        }
+        try? FileManager.default.removeItem(at: url)
+        if let lastError {
+            throw lastError
+        }
+        throw NSError(
+            domain: "RevueSpeech",
+            code: 3,
+            userInfo: [NSLocalizedDescriptionKey: "Could not start microphone recording."]
+        )
     }
 
     func pollMeter() -> (isActive: Bool, level: Float) {
@@ -157,19 +339,33 @@ private final class WhisperRecordingPipeline: @unchecked Sendable {
     }
 
     func stopRecording() -> RecordedAudioClip? {
+        detachAndStopRecorder(bumpGeneration: true)
+    }
+
+    private func detachAndStopRecorder(bumpGeneration: Bool) -> RecordedAudioClip? {
         lock.lock()
+        if bumpGeneration {
+            generation += 1
+        }
         let rec = recorder
         let url = fileURL
         let started = startedAt
+        let releaseGate = ownsGateToken
         recorder = nil
         fileURL = nil
         startedAt = nil
+        ownsGateToken = false
         lock.unlock()
 
         let hadActive = (rec != nil || url != nil)
         let recordedDuration = rec?.currentTime ?? 0
         rec?.stop()
-        if hadActive {
+        if releaseGate {
+            let becameIdle = DictationAudioSessionGate.shared.endRecording()
+            if hadActive && becameIdle {
+                try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            }
+        } else if hadActive {
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
         }
         guard let url else { return nil }
@@ -195,6 +391,7 @@ final class SpeechDictationController: ObservableObject {
     @Published private(set) var isStarting = false
     @Published private(set) var isTranscribing = false
     @Published private(set) var audioLevel: Float = 0
+    @Published private(set) var activeInputName: String?
     @Published private(set) var statusMessage: String?
     @Published private(set) var errorMessage: String?
 
@@ -205,6 +402,8 @@ final class SpeechDictationController: ObservableObject {
     private var transcribeTask: Task<Void, Never>?
     private var activeAPI: RevueAPIClient?
     private var activeContextualStrings: [String] = []
+    private var activeInputUID: String?
+    private var activeBackendDetail: String = ""
     private var onTranscriptCallback: (@MainActor (String) -> Void)?
 
     deinit {
@@ -229,6 +428,7 @@ final class SpeechDictationController: ObservableObject {
         attemptID += 1
         let attempt = attemptID
         isStarting = true
+        activeInputName = nil
         errorMessage = nil
         activeAPI = api
         activeContextualStrings = contextualStrings
@@ -254,11 +454,14 @@ final class SpeechDictationController: ObservableObject {
         pipeline.cancelAndCleanup()
         activeAPI = nil
         activeContextualStrings = []
+        activeInputUID = nil
+        activeBackendDetail = ""
         onTranscriptCallback = nil
         isStarting = false
         isRecording = false
         isTranscribing = false
         audioLevel = 0
+        activeInputName = nil
         statusMessage = nil
     }
 
@@ -273,45 +476,74 @@ final class SpeechDictationController: ObservableObject {
             return
         }
 
+        let prefs = ReaderPreferencesStore.load()
+        let preferredInput = prefs.dictationAudioInput
+        if let preferredInput {
+            statusMessage = "Connecting to \(preferredInput.displayName)..."
+        } else {
+            statusMessage = "Starting microphone..."
+        }
+
         do {
-            _ = try pipeline.startRecording()
+            let pipelineRef = pipeline
+            let started = try await Task.detached(priority: .userInitiated) {
+                try pipelineRef.startRecording(preferredInput: preferredInput)
+            }.value
             guard !Task.isCancelled, attempt == attemptID else {
                 pipeline.cancelAndCleanup()
                 return
             }
             isStarting = false
             isRecording = true
-            let prefs = ReaderPreferencesStore.load()
+            activeInputUID = started.activeInput?.uid
+            activeInputName = started.activeInputDisplayName
+            DictationAudioInputManager.shared.updateLiveSnapshot(
+                available: started.availableInputs,
+                activeRoute: started.activeInput,
+                includesBluetoothHFP: started.includedBluetoothHFP
+            )
+
             let hintCount = min(contextualStrings.count, WhisperTranscriptHelper.maxHints)
+            let backendDetail: String
             switch prefs.dictationBackendMode {
             case .onDeviceWhisper:
                 let engine = LocalWhisperEngine.shared
                 let model = prefs.localWhisperModel
                 if engine.crashRecord(for: model) != nil {
-                    statusMessage = "Listening (server Whisper — on-device \(model.shortName) paused after earlier crash)..."
+                    backendDetail = "server Whisper — on-device \(model.shortName) paused after earlier crash"
                 } else if engine.isDownloaded(model) {
                     engine.warmUpIfDownloaded()
-                    statusMessage = hintCount > 0
-                        ? "Listening (on-device \(model.shortName), \(hintCount) code symbols)..."
-                        : "Listening (on-device \(model.shortName))..."
+                    backendDetail = hintCount > 0
+                        ? "on-device \(model.shortName), \(hintCount) code symbols"
+                        : "on-device \(model.shortName)"
                 } else {
                     engine.triggerOneTimeAutoDownloadIfNeeded(model: model)
                     if case let .downloading(active, progress) = engine.phase, active == model {
                         let pct = Int((progress * 100.0).rounded())
-                        statusMessage = "Listening (downloading \(model.shortName) \(pct)% — using server for now)..."
+                        backendDetail = "downloading \(model.shortName) \(pct)% — using server for now"
                     } else if engine.phase.isBusy && engine.phase.activeModel == model {
-                        statusMessage = "Listening (preparing \(model.shortName) — using server for now)..."
+                        backendDetail = "preparing \(model.shortName) — using server for now"
                     } else {
-                        statusMessage = "Listening (server Whisper — download \(model.shortName) in Settings for faster local dictation)..."
+                        backendDetail = "server Whisper — download \(model.shortName) in Settings for faster local dictation"
                     }
                 }
             case .serverWhisper:
-                statusMessage = hintCount > 0
-                    ? "Listening (server Whisper, \(hintCount) code symbols)..."
-                    : "Listening (server Whisper)..."
+                backendDetail = hintCount > 0
+                    ? "server Whisper, \(hintCount) code symbols"
+                    : "server Whisper"
             }
+
+            activeBackendDetail = backendDetail
+            statusMessage = DictationAudioInputResolver.listeningStatusMessage(
+                activeInputName: started.activeInputDisplayName,
+                fallbackFromName: started.fallbackFromName,
+                backendDetail: backendDetail
+            )
             startLevelMetering(attempt: attempt, publishAudioLevel: publishAudioLevel)
+        } catch is CancellationError {
+            return
         } catch {
+            guard attempt == attemptID else { return }
             stopRecording()
             errorMessage = error.localizedDescription
         }
@@ -328,6 +560,16 @@ final class SpeechDictationController: ObservableObject {
                 let sample = self.pipeline.pollMeter()
                 if publishAudioLevel {
                     self.audioLevel = sample.level
+                }
+                if let liveRoute = DictationAudioInputManager.shared.activeRouteInput,
+                   liveRoute.uid != self.activeInputUID {
+                    self.activeInputUID = liveRoute.uid
+                    self.activeInputName = liveRoute.name
+                    self.statusMessage = DictationAudioInputResolver.listeningStatusMessage(
+                        activeInputName: liveRoute.name,
+                        fallbackFromName: nil,
+                        backendDetail: self.activeBackendDetail
+                    )
                 }
                 // If iOS interrupts recording (call/Siri/lock) or max duration expires,
                 // automatically transcribe whatever was recorded instead of staying stuck.
@@ -357,6 +599,9 @@ final class SpeechDictationController: ObservableObject {
 
         isRecording = false
         audioLevel = 0
+        activeInputUID = nil
+        activeInputName = nil
+        activeBackendDetail = ""
 
         if clip.durationSec < 0.2 {
             try? FileManager.default.removeItem(at: clip.url)

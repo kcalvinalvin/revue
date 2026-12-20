@@ -1165,7 +1165,15 @@ struct WorkSessionDetailView: View {
                     .foregroundStyle(T3QueuePalette.queuedAmber)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
+
+            DictationAudioInputPickerMenu(
+                style: .t3Inline,
+                isDisabled: speech.isRecording || speech.isStarting,
+                activeRecordingInputName: speech.activeInputName,
+                accessibilityID: "revue.session.audioInputMenu"
+            )
+            .layoutPriority(-1)
         }
         .padding(.horizontal, 18)
     }
@@ -1262,6 +1270,9 @@ struct WorkSessionDetailView: View {
         }
         .buttonStyle(.plain)
         .disabled(isSubmitting)
+        .contextMenu {
+            DictationAudioInputMenuItems(isDisabled: speech.isRecording || speech.isStarting)
+        }
     }
 
     private func composerSendButton(willQueue: Bool, canSend: Bool) -> some View {

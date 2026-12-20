@@ -36,6 +36,9 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
     /// On-device WhisperKit CoreML model variant (defaults to Large v3 Turbo ~632 MB).
     public var localWhisperModel: LocalWhisperModel
 
+    /// Preferred audio input source for voice dictation, or `nil` for Automatic (System Default).
+    public var dictationAudioInput: DictationAudioInputSelection?
+
     public init(
         defaultFontSizePt: Int? = nil,
         autoSaveFontSize: Bool = true,
@@ -46,7 +49,8 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
         showReadingGuide: Bool = false,
         showDecisionControls: Bool = false,
         dictationBackendMode: DictationBackendMode = .onDeviceWhisper,
-        localWhisperModel: LocalWhisperModel = .defaultModel
+        localWhisperModel: LocalWhisperModel = .defaultModel,
+        dictationAudioInput: DictationAudioInputSelection? = nil
     ) {
         self.defaultFontSizePt = defaultFontSizePt.map { Self.clampFontSize($0) }
         self.autoSaveFontSize = autoSaveFontSize
@@ -59,6 +63,7 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
         self.showDecisionControls = showDecisionControls
         self.dictationBackendMode = dictationBackendMode
         self.localWhisperModel = localWhisperModel
+        self.dictationAudioInput = dictationAudioInput
     }
 
     public init(from decoder: Decoder) throws {
@@ -79,6 +84,7 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
         self.dictationBackendMode = DictationBackendMode.normalized(rawDictationMode)
         let rawLocalModel = try c.decodeIfPresent(String.self, forKey: .localWhisperModel)
         self.localWhisperModel = LocalWhisperModel.normalized(rawLocalModel)
+        self.dictationAudioInput = try? c.decodeIfPresent(DictationAudioInputSelection.self, forKey: .dictationAudioInput)
     }
 
     public static let `default` = ReaderPreferences()

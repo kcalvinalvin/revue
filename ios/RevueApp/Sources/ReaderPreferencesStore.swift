@@ -13,6 +13,7 @@ enum ReaderPreferencesStore {
     static let showDecisionControlsKey = "revue.showDecisionControls"
     static let dictationBackendModeKey = "revue.dictationBackendMode"
     static let localWhisperModelKey = "revue.localWhisperModel"
+    static let dictationAudioInputKey = "revue.dictationAudioInput"
 
     static func load(from defaults: UserDefaults = .standard) -> ReaderPreferences {
         let savedSize: Int?
@@ -43,6 +44,12 @@ enum ReaderPreferencesStore {
             : false
         let dictationBackendMode = DictationBackendMode.normalized(defaults.string(forKey: dictationBackendModeKey))
         let localWhisperModel = LocalWhisperModel.normalized(defaults.string(forKey: localWhisperModelKey))
+        let dictationAudioInput: DictationAudioInputSelection?
+        if let rawData = defaults.data(forKey: dictationAudioInputKey) {
+            dictationAudioInput = try? JSONDecoder().decode(DictationAudioInputSelection.self, from: rawData)
+        } else {
+            dictationAudioInput = nil
+        }
 
         return ReaderPreferences(
             defaultFontSizePt: savedSize,
@@ -54,7 +61,8 @@ enum ReaderPreferencesStore {
             showReadingGuide: showReadingGuide,
             showDecisionControls: showDecisionControls,
             dictationBackendMode: dictationBackendMode,
-            localWhisperModel: localWhisperModel
+            localWhisperModel: localWhisperModel,
+            dictationAudioInput: dictationAudioInput
         )
     }
 
@@ -90,5 +98,28 @@ enum ReaderPreferencesStore {
         defaults.set(preferences.showDecisionControls, forKey: showDecisionControlsKey)
         defaults.set(preferences.dictationBackendMode.rawValue, forKey: dictationBackendModeKey)
         defaults.set(preferences.localWhisperModel.rawValue, forKey: localWhisperModelKey)
+        saveDictationAudioInput(preferences.dictationAudioInput, to: defaults)
+    }
+
+    static func saveDictationAudioInput(
+        _ selection: DictationAudioInputSelection?,
+        to defaults: UserDefaults = .standard
+    ) {
+        if let selection, let data = try? JSONEncoder().encode(selection) {
+            defaults.set(data, forKey: dictationAudioInputKey)
+        } else {
+            defaults.removeObject(forKey: dictationAudioInputKey)
+        }
+    }
+
+    @discardableResult
+    static func update(
+        in defaults: UserDefaults = .standard,
+        _ mutate: (inout ReaderPreferences) -> Void
+    ) -> ReaderPreferences {
+        var current = load(from: defaults)
+        mutate(&current)
+        save(current, to: defaults)
+        return current
     }
 }
