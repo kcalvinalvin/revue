@@ -6228,6 +6228,10 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(halfH, CompanionThreadLayout.minHalfSheetHeight)
         XCTAssertGreaterThanOrEqual(portraitH - halfH, CompanionThreadLayout.minVisibleCodeAboveHalfSheet)
         XCTAssertGreaterThan(expandedH, halfH + 200)
+        // Tight container (e.g. Slide Over / compact height with keyboard up) keeps at least minHalfSheetHeight.
+        let tightHalfH = CompanionThreadLayout.sheetHeight(forContainerHeight: 460, mode: .half)
+        XCTAssertGreaterThanOrEqual(tightHalfH, CompanionThreadLayout.minHalfSheetHeight)
+        XCTAssertLessThanOrEqual(tightHalfH, 460 - 24)
         XCTAssertEqual(CompanionThreadLayout.sheetHeight(forContainerHeight: portraitH, mode: .minimized), 0)
         XCTAssertEqual(CompanionThreadLayout.sheetHeight(forContainerHeight: portraitH, mode: .split), 0)
 
@@ -6426,6 +6430,50 @@ final class RevueCoreTests: XCTestCase {
                 hasUnsentNewThreadDraft: false
             ),
             .session("s-unrelated")
+        )
+
+        // d) Quote targeting: when drawer is hidden, auto-links to active review instead of pasting
+        //    into a stale unrelated thread; when already presented (open/minimized), targets active thread.
+        XCTAssertEqual(
+            ThreadReviewLinker.resolveQuoteTarget(
+                currentSelection: .session("s-unrelated"),
+                isCompanionPresented: false,
+                hasManualOverrideForCurrentReview: false,
+                activeReview: review,
+                sessions: all,
+                hasUnsentNewThreadDraft: false
+            ),
+            .session("s-exact-run")
+        )
+        XCTAssertEqual(
+            ThreadReviewLinker.resolveQuoteTarget(
+                currentSelection: .session("s-unrelated"),
+                isCompanionPresented: true,
+                hasManualOverrideForCurrentReview: false,
+                activeReview: review,
+                sessions: all,
+                hasUnsentNewThreadDraft: false
+            ),
+            .session("s-unrelated")
+        )
+        // When drawer is hidden and active review has no linked thread, start a fresh New Thread for that review
+        // instead of silently quoting into an unrelated repo's thread.
+        let unlinkedReview = ReviewContextSnapshot(
+            reviewId: "rev-unlinked",
+            repoName: "secp256k1",
+            repoPath: "/home/calvin/secp256k1",
+            branch: "main"
+        )
+        XCTAssertEqual(
+            ThreadReviewLinker.resolveQuoteTarget(
+                currentSelection: .session("s-unrelated"),
+                isCompanionPresented: false,
+                hasManualOverrideForCurrentReview: false,
+                activeReview: unlinkedReview,
+                sessions: all,
+                hasUnsentNewThreadDraft: false
+            ),
+            .newThread
         )
 
         // Code quote formatting and appending.

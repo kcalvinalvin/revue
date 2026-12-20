@@ -4151,13 +4151,18 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let sig = "\(tunables.theme)|avail=\(isAvailable)|mode=\(companionThreadMode.rawValue)|badge=\(queueBadgeCount)|linked=\(hasLinkedThread)|draft=\(hasUnsentThreadDraft)|ws=\(onSelectWorkspaceTab != nil)|new=\(onOpenNewCompanionThread != nil)"
         guard sig != lastTopThreadSignature else { return }
         let previousTitle = topThreadButton.configuration?.title
+        let wasHidden = topThreadButton.isHidden
         lastTopThreadSignature = sig
 
         guard isAvailable else {
             topThreadButton.isHidden = true
             topThreadButton.menu = nil
+            if allowRelayout && !wasHidden {
+                requestFrameRelayout()
+            }
             return
         }
+        topThreadButton.isHidden = false
 
         let pal = ThemePalette.forName(tunables.theme)
         let symbolName = isOpen
@@ -4232,7 +4237,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         }
         topThreadButton.menu = UIMenu(title: "Threads", children: menuItems)
 
-        if allowRelayout && previousTitle != nextTitle {
+        if allowRelayout && (previousTitle != nextTitle || wasHidden != topThreadButton.isHidden) {
             requestFrameRelayout()
         }
     }

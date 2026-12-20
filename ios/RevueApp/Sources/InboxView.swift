@@ -1771,7 +1771,11 @@ struct InboxView: View {
     }
 
     private func openRequestedReview(id reviewID: String) async {
-        defer { requestedReviewID = nil }
+        defer {
+            if requestedReviewID == reviewID {
+                requestedReviewID = nil
+            }
+        }
         let action = CompanionReviewSwitchPolicy.action(
             requestedReviewID: reviewID,
             activeReviewID: activeTarget?.liveSummary?.id,

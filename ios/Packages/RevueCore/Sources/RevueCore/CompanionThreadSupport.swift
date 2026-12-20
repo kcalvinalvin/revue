@@ -123,8 +123,11 @@ public enum CompanionThreadLayout: Sendable {
         switch mode {
         case .half:
             let preferred = max(minHalfSheetHeight, containerHeight * halfSheetHeightFraction)
-            let leavingCode = max(240.0, containerHeight - minVisibleCodeAboveHalfSheet)
-            return min(safeCap, min(preferred, leavingCode))
+            if containerHeight >= minHalfSheetHeight + minVisibleCodeAboveHalfSheet {
+                let leavingCode = containerHeight - minVisibleCodeAboveHalfSheet
+                return min(safeCap, min(preferred, leavingCode))
+            }
+            return min(safeCap, preferred)
         case .expanded:
             let expanded = max(minHalfSheetHeight, containerHeight - expandedTopClearance)
             return min(safeCap, expanded)
@@ -316,6 +319,48 @@ public enum ThreadReviewLinker: Sendable {
             ?? sessions.first(where: { !$0.settled })
             ?? sessions.first {
             return .session(active.id)
+        }
+        return .newThread
+    }
+
+    /// Chooses which thread receives a `Quote` from the Code Peek card:
+    /// - When the Companion Thread is already open or minimized, keep targeting the thread the user
+    ///   is actively working in (`currentSelection`).
+    /// - When the Companion Thread is hidden, auto-link to the current review's linked thread
+    ///   (falling back to a New Thread pre-filled for this review) instead of silently pasting
+    ///   into a stale thread from a different repo.
+    public static func resolveQuoteTarget(
+        currentSelection: CompanionThreadSelection,
+        isCompanionPresented: Bool,
+        hasManualOverrideForCurrentReview: Bool,
+        activeReview: ReviewContextSnapshot?,
+        sessions: [WorkSession],
+        hasUnsentNewThreadDraft: Bool
+    ) -> CompanionThreadSelection {
+        if isCompanionPresented {
+            switch currentSelection {
+            case let .session(sid) where sessions.contains(where: { $0.id == sid }):
+                return .session(sid)
+            case .newThread:
+                return .newThread
+            default:
+                break
+            }
+        }
+        if hasUnsentNewThreadDraft && currentSelection == .newThread {
+            return .newThread
+        }
+        if hasManualOverrideForCurrentReview {
+            if case let .session(sid) = currentSelection,
+               sessions.contains(where: { $0.id == sid }) {
+                return currentSelection
+            }
+            if currentSelection == .newThread {
+                return .newThread
+            }
+        }
+        if let linked = preferredLinkedSession(for: activeReview, in: sessions) {
+            return .session(linked.id)
         }
         return .newThread
     }

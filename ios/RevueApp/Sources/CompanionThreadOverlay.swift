@@ -192,6 +192,7 @@ struct CompanionThreadHost<CodeContent: View>: View {
                 HStack(spacing: 0) {
                     codeContent
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea(.keyboard, edges: isPortraitSheetActive ? .bottom : [])
 
                     if isSplitActive {
                         splitResizeDivider(totalWidth: totalWidth, currentWidth: splitWidth)
@@ -250,6 +251,17 @@ struct CompanionThreadHost<CodeContent: View>: View {
                             style: .continuous
                         )
                     )
+                    .background {
+                        UnevenRoundedRectangle(
+                            topLeadingRadius: 20,
+                            bottomLeadingRadius: 0,
+                            bottomTrailingRadius: 0,
+                            topTrailingRadius: 20,
+                            style: .continuous
+                        )
+                        .fill(T3QueuePalette.canvasBackground)
+                        .ignoresSafeArea(.container, edges: .bottom)
+                    }
                     .overlay(alignment: .top) {
                         UnevenRoundedRectangle(
                             topLeadingRadius: 20,
@@ -301,10 +313,16 @@ struct CompanionThreadHost<CodeContent: View>: View {
                 }
             }
             .onChange(of: mode) { oldMode, newMode in
-                if !oldMode.isExpandedSurface && newMode.isExpandedSurface {
-                    if newMode == .split {
-                        onSplitOpened()
-                    }
+                if newMode == .split && oldMode != .split {
+                    onSplitOpened()
+                }
+                if oldMode.isExpandedSurface && !newMode.isExpandedSurface {
+                    UIApplication.shared.sendAction(
+                        #selector(UIResponder.resignFirstResponder),
+                        to: nil,
+                        from: nil,
+                        for: nil
+                    )
                 }
                 if !newMode.isOverlaySheet {
                     isDraggingSheet = false
@@ -671,7 +689,10 @@ struct CompanionThreadHost<CodeContent: View>: View {
                 including: isSplit ? .subviews : .all
             )
         }
-        .background(T3QueuePalette.sidebarBackground.opacity(0.92))
+        .background {
+            T3QueuePalette.sidebarBackground.opacity(0.92)
+                .ignoresSafeArea(.container, edges: isSplit ? .top : [])
+        }
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(T3QueuePalette.hairline)
@@ -1018,6 +1039,7 @@ private final class RightEdgeSwipeAnchorView: UIView {
 
     private weak var attachedHostView: UIView?
     private var gestureDelegate: RightEdgeSwipeDelegate?
+    fileprivate weak var lastEdgeTouchView: UIView?
     fileprivate let rightEdgeGesture: UIScreenEdgePanGestureRecognizer
 
     override init(frame: CGRect) {
@@ -1076,6 +1098,7 @@ private final class RightEdgeSwipeAnchorView: UIView {
     }
 
     func detachGesture() {
+        lastEdgeTouchView = nil
         if let host = attachedHostView {
             host.removeGestureRecognizer(rightEdgeGesture)
         }
@@ -1095,10 +1118,68 @@ private final class RightEdgeSwipeAnchorView: UIView {
     }
 
     fileprivate func hasActiveModalPresentation() -> Bool {
+        var responder: UIResponder? = attachedHostView?.next
+        while let current = responder {
+            if let vc = current as? UIViewController,
+               let presented = vc.presentedViewController,
+               !presented.isBeingDismissed {
+                return true
+            }
+            responder = current.next
+        }
         if let rootVC = window?.rootViewController, Self.hasPresentedModal(in: rootVC) {
             return true
         }
         return false
+    }
+
+    private func cancelCompetingNonPanGestures(
+        startingFrom startView: UIView?,
+        upTo rootView: UIView,
+        excluding activeRecognizer: UIGestureRecognizer
+    ) {
+        var visited = Set<ObjectIdentifier>()
+        var cursor = startView
+        while let view = cursor {
+            cancelNonPanGestures(on: view, excluding: activeRecognizer, visited: &visited)
+            if view === rootView {
+                break
+            }
+            cursor = view.superview
+        }
+        cancelNonPanGestures(on: rootView, excluding: activeRecognizer, visited: &visited)
+    }
+
+    private func cancelNonPanGestures(
+        on view: UIView,
+        excluding activeRecognizer: UIGestureRecognizer,
+        visited: inout Set<ObjectIdentifier>
+    ) {
+        guard let recognizers = view.gestureRecognizers else { return }
+        for recognizer in recognizers {
+            let id = ObjectIdentifier(recognizer)
+            guard visited.insert(id).inserted else { continue }
+            guard recognizer !== activeRecognizer, recognizer.isEnabled else { continue }
+            guard !(recognizer is UIPanGestureRecognizer),
+                  !(recognizer is UITapGestureRecognizer),
+                  !(recognizer is UISwipeGestureRecognizer),
+                  !(recognizer is UIPinchGestureRecognizer),
+                  !(recognizer is UIRotationGestureRecognizer),
+                  !(recognizer is UIHoverGestureRecognizer) else {
+                continue
+            }
+            if let longPress = recognizer as? UILongPressGestureRecognizer,
+               longPress.minimumPressDuration > 0.05 {
+                continue
+            }
+            let isParticipating = recognizer.numberOfTouches > 0
+                || recognizer.state == .began
+                || recognizer.state == .changed
+            if isParticipating {
+                recognizer.isEnabled = false
+                recognizer.isEnabled = true
+            }
+        }
     }
 
     private static func hasPresentedModal(in vc: UIViewController) -> Bool {
@@ -1145,9 +1226,27 @@ private final class RightEdgeSwipeAnchorView: UIView {
     }
 
     @objc private func handleRightEdgePan(_ gr: UIScreenEdgePanGestureRecognizer) {
-        if gr.state == .began {
-            guard isEdgeOpenEnabled else { return }
+        switch gr.state {
+        case .began:
+            guard isEdgeOpenEnabled else {
+                lastEdgeTouchView = nil
+                return
+            }
+            if let host = attachedHostView {
+                cancelCompetingNonPanGestures(
+                    startingFrom: lastEdgeTouchView,
+                    upTo: host,
+                    excluding: gr
+                )
+            }
+            lastEdgeTouchView = nil
             onEdgeOpen?()
+
+        case .ended, .cancelled, .failed:
+            lastEdgeTouchView = nil
+
+        default:
+            break
         }
     }
 }
@@ -1175,7 +1274,9 @@ private final class RightEdgeSwipeDelegate: NSObject, UIGestureRecognizerDelegat
         }
         let rightEdgeZone = max(44, hostView.safeAreaInsets.right + 44)
         let x = touch.location(in: hostView).x
-        return x >= (hostView.bounds.width - rightEdgeZone)
+        guard x >= (hostView.bounds.width - rightEdgeZone) else { return false }
+        anchor.lastEdgeTouchView = touch.view
+        return true
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -1210,6 +1311,35 @@ private final class RightEdgeSwipeDelegate: NSObject, UIGestureRecognizerDelegat
            otherGestureRecognizer === scrollView.panGestureRecognizer {
             return true
         }
+        if otherGestureRecognizer is UITapGestureRecognizer,
+           let otherView = otherGestureRecognizer.view,
+           otherView.window === window,
+           otherView.isDescendant(of: hostView) {
+            return true
+        }
         return false
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard let anchor = anchorView,
+              anchor.isEdgeOpenEnabled,
+              gestureRecognizer.isEnabled else {
+            return false
+        }
+        if otherGestureRecognizer is UIPanGestureRecognizer
+            || otherGestureRecognizer is UITapGestureRecognizer
+            || otherGestureRecognizer is UISwipeGestureRecognizer
+            || otherGestureRecognizer is UIPinchGestureRecognizer
+            || otherGestureRecognizer is UIRotationGestureRecognizer {
+            return false
+        }
+        if let longPress = otherGestureRecognizer as? UILongPressGestureRecognizer,
+           longPress.minimumPressDuration > 0.05 {
+            return false
+        }
+        return true
     }
 }

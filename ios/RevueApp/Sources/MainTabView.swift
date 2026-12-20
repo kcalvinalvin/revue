@@ -210,7 +210,11 @@ struct MainTabView: View {
 
     private func quoteInCompanionThread(_ quote: String) {
         let context = (selectedTab == .reviews) ? activeReviewContext : nil
-        workQueueStore.insertCodeQuote(quote, activeReview: context)
+        workQueueStore.insertCodeQuote(
+            quote,
+            activeReview: context,
+            isCompanionPresented: companionMode.isPresented
+        )
         openCompanionDrawer()
     }
 

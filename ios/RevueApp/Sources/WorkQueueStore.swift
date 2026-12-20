@@ -59,6 +59,7 @@ final class WorkQueueStore: ObservableObject {
     @Published private(set) var hasLoadedInitialData: Bool = false
 
     private var sessionsVersion: Int = 0
+    private var pendingPreferredRepoContext: ReviewContextSnapshot? = nil
 
     init(initialURL: String) {
         self.serverURL = initialURL
@@ -264,45 +265,58 @@ final class WorkQueueStore: ObservableObject {
     func prepareNewThread(for context: ReviewContextSnapshot?) {
         selection = .newThread
         manualOverrideReviewID = context?.reviewId ?? "__none__"
-        guard let context else { return }
-        let normContextPath = ThreadReviewLinker.normalizePath(context.repoPath)
-        let matchingRepo = repos.first(where: {
-            ThreadReviewLinker.normalizePath($0.path) == normContextPath
-        }) ?? repos.first(where: {
-            $0.name.caseInsensitiveCompare(context.repoName) == .orderedSame
-                || $0.displayName.caseInsensitiveCompare(context.repoName) == .orderedSame
-        })
-        if let matchingRepo {
-            selectDraftRepo(matchingRepo)
-            if !context.baseRef.isEmpty {
-                draftSelectedBaseRef = context.baseRef
-            }
+        guard let context else {
+            pendingPreferredRepoContext = nil
+            return
+        }
+        if let matchingRepo = findMatchingRepo(for: context, in: repos) {
+            pendingPreferredRepoContext = nil
+            selectDraftRepo(
+                matchingRepo,
+                preferredBaseRef: context.baseRef.isEmpty ? nil : context.baseRef
+            )
+        } else {
+            pendingPreferredRepoContext = context
         }
     }
 
+    private func findMatchingRepo(for context: ReviewContextSnapshot, in repoList: [RepoInfo]) -> RepoInfo? {
+        let normContextPath = ThreadReviewLinker.normalizePath(context.repoPath)
+        return repoList.first(where: {
+            ThreadReviewLinker.normalizePath($0.path) == normContextPath
+        }) ?? repoList.first(where: {
+            $0.name.caseInsensitiveCompare(context.repoName) == .orderedSame
+                || $0.displayName.caseInsensitiveCompare(context.repoName) == .orderedSame
+        })
+    }
+
     /// Inserts a formatted code reference into the active thread's composer (or New Thread draft),
-    /// auto-selecting the linked branch thread when no thread is currently focused.
-    func insertCodeQuote(_ quote: String, activeReview: ReviewContextSnapshot?) {
+    /// auto-linking to the open review's branch thread when the Companion Drawer is currently hidden.
+    func insertCodeQuote(
+        _ quote: String,
+        activeReview: ReviewContextSnapshot?,
+        isCompanionPresented: Bool
+    ) {
         let cleanQuote = quote.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanQuote.isEmpty else { return }
 
-        // Choose target: keep an active session or non-empty New Thread draft; otherwise auto-link.
-        let target: CompanionThreadSelection
-        switch selection {
-        case let .session(sid) where sessions.contains(where: { $0.id == sid }):
-            target = .session(sid)
-        case .newThread where !trimmedDraftPrompt.isEmpty:
-            target = .newThread
-        default:
-            if let linked = preferredLinkedSession(for: activeReview) {
-                target = .session(linked.id)
-            } else {
-                prepareNewThread(for: activeReview)
-                target = .newThread
-            }
+        let hasOverride = (activeReview != nil && manualOverrideReviewID == activeReview?.reviewId)
+            || (activeReview == nil && manualOverrideReviewID == "__none__")
+        let target = ThreadReviewLinker.resolveQuoteTarget(
+            currentSelection: selection,
+            isCompanionPresented: isCompanionPresented,
+            hasManualOverrideForCurrentReview: hasOverride,
+            activeReview: activeReview,
+            sessions: sessions,
+            hasUnsentNewThreadDraft: !trimmedDraftPrompt.isEmpty
+        )
+
+        if target == .newThread && !isCompanionPresented && trimmedDraftPrompt.isEmpty {
+            prepareNewThread(for: activeReview)
+        } else {
+            selection = target
         }
 
-        selection = target
         switch target {
         case let .session(sid):
             let updated = ThreadReviewLinker.appendCodeQuote(cleanQuote, to: followUpText(for: sid))
@@ -312,12 +326,21 @@ final class WorkQueueStore: ObservableObject {
         }
     }
 
-    func selectDraftRepo(_ repo: RepoInfo) {
+    func selectDraftRepo(_ repo: RepoInfo, preferredBaseRef: String? = nil) {
+        let isSameRepo = (draftSelectedRepo?.path == repo.path)
         draftSelectedRepo = repo
         UserDefaults.standard.set(repo.path, forKey: Self.lastRepoPathKey)
-        draftAvailableRefs = []
-        draftSelectedBaseRef = repo.defaultBaseRef
-        Task { await loadDraftRefs(for: repo) }
+        if !isSameRepo {
+            draftAvailableRefs = []
+        }
+        if let preferredBaseRef, !preferredBaseRef.isEmpty {
+            draftSelectedBaseRef = preferredBaseRef
+        } else if !isSameRepo || draftSelectedBaseRef.isEmpty {
+            draftSelectedBaseRef = repo.defaultBaseRef
+        }
+        if !isSameRepo || draftAvailableRefs.isEmpty {
+            Task { await loadDraftRefs(for: repo) }
+        }
     }
 
     // MARK: - Server URL Switching
@@ -330,6 +353,7 @@ final class WorkQueueStore: ObservableObject {
         selection = .newThread
         followUpDrafts = [:]
         manualOverrideReviewID = nil
+        pendingPreferredRepoContext = nil
 
         let cachedSessions = LocalSnapshotCache.shared.loadWorkSessions(for: newURL)
         let cachedRepos = LocalSnapshotCache.shared.loadRepos(for: newURL) ?? []
@@ -506,6 +530,16 @@ final class WorkQueueStore: ObservableObject {
 
     private func syncDraftSelectedRepoIfNeeded(from fetchedRepos: [RepoInfo], forceRefreshRefs: Bool = false) async {
         guard !fetchedRepos.isEmpty else { return }
+        if let pendingContext = pendingPreferredRepoContext,
+           selection == .newThread,
+           let matched = findMatchingRepo(for: pendingContext, in: fetchedRepos) {
+            pendingPreferredRepoContext = nil
+            draftSelectedRepo = matched
+            UserDefaults.standard.set(matched.path, forKey: Self.lastRepoPathKey)
+            draftSelectedBaseRef = pendingContext.baseRef.isEmpty ? matched.defaultBaseRef : pendingContext.baseRef
+            await loadDraftRefs(for: matched)
+            return
+        }
         if let current = draftSelectedRepo,
            let refreshed = fetchedRepos.first(where: { $0.path == current.path }) {
             let headChanged = refreshed.shortHead != current.shortHead
