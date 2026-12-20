@@ -6,7 +6,7 @@ import UIKit
 /// clean top bar with sidebar toggle & branch/repo capsule, centered
 /// "What should we build in <repo>?" hero, workspace/branch selector row,
 /// and rounded bottom composer card with backend picker, Queue/Now selector,
-/// Whisper dictation, and blue circular send button.
+/// voice dictation, and blue circular send button.
 @MainActor
 struct T3NewThreadPane: View {
     let api: RevueAPIClient
@@ -473,8 +473,6 @@ struct T3NewThreadPane: View {
                 }
                 .padding(.horizontal, 18)
             }
-
-            WhisperDownloadProgressStrip(horizontalPadding: 18)
 
             if let err = speech.errorMessage, !err.isEmpty {
                 Text(err)

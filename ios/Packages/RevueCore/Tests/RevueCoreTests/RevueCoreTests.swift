@@ -3882,30 +3882,33 @@ final class RevueCoreTests: XCTestCase {
     }
 
     func testDictationPreferencesDefaultsAndWhisperPromptCleanup() throws {
-        // Default ReaderPreferences select on-device Large v3 Turbo Whisper.
+        // Default ReaderPreferences select on-device Apple Speech.
         let defaults = ReaderPreferences.default
-        XCTAssertEqual(defaults.dictationBackendMode, .onDeviceWhisper)
-        XCTAssertEqual(defaults.localWhisperModel, .largeV3Turbo)
+        XCTAssertEqual(defaults.dictationBackendMode, .onDeviceAppleSpeech)
 
-        // Legacy persisted JSON without dictation keys decodes cleanly to on-device Large v3 Turbo.
+        // Legacy persisted JSON without dictation keys or with legacy local_whisper/localWhisperModel
+        // decodes cleanly and migrates to on-device Apple Speech.
         let legacyJSON = #"{"autoSaveFontSize":true,"showThumbRail":false}"#
         let decodedLegacy = try JSONDecoder().decode(ReaderPreferences.self, from: Data(legacyJSON.utf8))
-        XCTAssertEqual(decodedLegacy.dictationBackendMode, .onDeviceWhisper)
-        XCTAssertEqual(decodedLegacy.localWhisperModel, .largeV3Turbo)
+        XCTAssertEqual(decodedLegacy.dictationBackendMode, .onDeviceAppleSpeech)
 
-        // Round-trip explicit server mode + small.en model.
+        let legacyWhisperJSON = #"{"dictationBackendMode":"local_whisper","localWhisperModel":"openai_whisper-large-v3-v20240930_turbo_632MB"}"#
+        let migratedLegacy = try JSONDecoder().decode(ReaderPreferences.self, from: Data(legacyWhisperJSON.utf8))
+        XCTAssertEqual(migratedLegacy.dictationBackendMode, .onDeviceAppleSpeech)
+
+        // Round-trip explicit server Whisper mode.
         let custom = ReaderPreferences(
-            dictationBackendMode: .serverWhisper,
-            localWhisperModel: .smallEn
+            dictationBackendMode: .serverWhisper
         )
         let encoded = try JSONEncoder().encode(custom)
         let roundTripped = try JSONDecoder().decode(ReaderPreferences.self, from: encoded)
         XCTAssertEqual(roundTripped.dictationBackendMode, .serverWhisper)
-        XCTAssertEqual(roundTripped.localWhisperModel, .smallEn)
 
-        // Unknown raw strings safely fall back to defaults.
-        XCTAssertEqual(DictationBackendMode.normalized("bogus"), .onDeviceWhisper)
-        XCTAssertEqual(LocalWhisperModel.normalized("nonexistent_model"), .largeV3Turbo)
+        // Unknown raw strings and legacy local_whisper safely normalize to Apple Speech.
+        XCTAssertEqual(DictationBackendMode.normalized("bogus"), .onDeviceAppleSpeech)
+        XCTAssertEqual(DictationBackendMode.normalized("local_whisper"), .onDeviceAppleSpeech)
+        XCTAssertEqual(DictationBackendMode.normalized("apple_speech"), .onDeviceAppleSpeech)
+        XCTAssertEqual(DictationBackendMode.normalized("server_whisper"), .serverWhisper)
 
         // Prompt builder deduplicates case-insensitively, drops 1-char/oversized hints, and respects cap.
         let prompt = WhisperTranscriptHelper.buildPrompt(
@@ -3926,20 +3929,6 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertLessThanOrEqual(cappedPrompt.count, WhisperTranscriptHelper.maxPromptChars)
         XCTAssertFalse(cappedPrompt.hasSuffix(","))
 
-        // On-device prompt uses tighter character/hint caps while prioritizing earlier symbols.
-        let onDevicePrompt = WhisperTranscriptHelper.buildOnDevicePrompt(hints: manyHints)
-        XCTAssertLessThanOrEqual(onDevicePrompt.count, WhisperTranscriptHelper.maxOnDevicePromptChars)
-        XCTAssertFalse(onDevicePrompt.hasSuffix(","))
-        XCTAssertTrue(onDevicePrompt.contains("VeryLongIdentifierSymbolName_0"))
-        XCTAssertLessThan(onDevicePrompt.count, cappedPrompt.count)
-
-        // On-device transcription timeouts are strictly bounded for short, long, and non-finite clips.
-        XCTAssertEqual(WhisperTranscriptHelper.localTranscriptionTimeoutSeconds(audioDurationSec: 0.5), 18.0, accuracy: 0.001)
-        XCTAssertEqual(WhisperTranscriptHelper.localTranscriptionTimeoutSeconds(audioDurationSec: 4.0), 22.0, accuracy: 0.001)
-        XCTAssertEqual(WhisperTranscriptHelper.localTranscriptionTimeoutSeconds(audioDurationSec: 120.0), 120.0, accuracy: 0.001)
-        XCTAssertEqual(WhisperTranscriptHelper.localTranscriptionTimeoutSeconds(audioDurationSec: .nan), 18.0, accuracy: 0.001)
-        XCTAssertEqual(WhisperTranscriptHelper.localTranscriptionTimeoutSeconds(audioDurationSec: -5.0), 18.0, accuracy: 0.001)
-
         // Transcript cleaner strips Whisper special tags, silence placeholders, and extra whitespace.
         XCTAssertEqual(WhisperTranscriptHelper.cleanTranscript("  [BLANK_AUDIO]  "), "")
         XCTAssertEqual(WhisperTranscriptHelper.cleanTranscript("(silence)"), "")
@@ -3949,94 +3938,26 @@ final class RevueCoreTests: XCTestCase {
         )
     }
 
-    func testLocalWhisperLifecyclePolicyPrewarmSignatureAndCrashGuard() throws {
-        let os26 = "Version 26.5 (Build 23F123)"
-        let os27 = "Version 27.0 (Build 24A100)"
-
-        // Prewarm signature is keyed on OS version alone (ignores CFBundleVersion bumps).
-        XCTAssertEqual(LocalWhisperLifecyclePolicy.prewarmSignature(osVersion: "  \(os26)\n"), os26)
-        XCTAssertTrue(LocalWhisperLifecyclePolicy.needsPrewarm(storedSignature: nil, currentOSSignature: os26))
-        XCTAssertTrue(LocalWhisperLifecyclePolicy.needsPrewarm(storedSignature: "", currentOSSignature: os26))
-        XCTAssertFalse(LocalWhisperLifecyclePolicy.needsPrewarm(storedSignature: os26, currentOSSignature: os26))
-        // Legacy "<osVersion>|<buildVersion>" entries on the same OS version do not force re-prewarm.
-        XCTAssertFalse(LocalWhisperLifecyclePolicy.needsPrewarm(storedSignature: "\(os26)|142", currentOSSignature: os26))
-        // Upgrading iPadOS invalidates both modern and legacy prewarm signatures.
-        XCTAssertTrue(LocalWhisperLifecyclePolicy.needsPrewarm(storedSignature: os26, currentOSSignature: os27))
-        XCTAssertTrue(LocalWhisperLifecyclePolicy.needsPrewarm(storedSignature: "\(os26)|142", currentOSSignature: os27))
-
-        // In-flight CoreML breadcrumbs round-trip cleanly and reject malformed strings.
-        let crumb = LocalWhisperLifecyclePolicy.encodeInFlightBreadcrumb(osSignature: os27, operation: .prewarm)
-        let parsed = LocalWhisperLifecyclePolicy.parseInFlightBreadcrumb(crumb)
-        XCTAssertEqual(parsed?.osSignature, os27)
-        XCTAssertEqual(parsed?.operation, .prewarm)
-        XCTAssertNil(LocalWhisperLifecyclePolicy.parseInFlightBreadcrumb(nil))
-        XCTAssertNil(LocalWhisperLifecyclePolicy.parseInFlightBreadcrumb("no-delimiter"))
-        XCTAssertNil(LocalWhisperLifecyclePolicy.parseInFlightBreadcrumb("\(os27)|unknown_op"))
-
-        // Crash record blocks auto-load on the same OS version and unblocks after an OS upgrade.
-        let crash = LocalWhisperCrashRecord(osSignature: os27, operation: .prewarm, count: 1)
-        let encodedCrash = try JSONEncoder().encode(crash)
-        let decodedCrash = try JSONDecoder().decode(LocalWhisperCrashRecord.self, from: encodedCrash)
-        XCTAssertEqual(decodedCrash, crash)
-        XCTAssertTrue(LocalWhisperLifecyclePolicy.isAutoLoadBlocked(crashRecord: crash, currentOSSignature: os27))
-        XCTAssertFalse(LocalWhisperLifecyclePolicy.isAutoLoadBlocked(crashRecord: crash, currentOSSignature: os26))
-        XCTAssertFalse(LocalWhisperLifecyclePolicy.isAutoLoadBlocked(crashRecord: nil, currentOSSignature: os27))
-
-        // Memory-warning cooldown blocks automatic warmup for 5 minutes and expires afterward.
-        XCTAssertFalse(LocalWhisperLifecyclePolicy.isMemoryWarningCooldownActive(lastWarningUptime: nil, nowUptime: 1000))
-        XCTAssertTrue(LocalWhisperLifecyclePolicy.isMemoryWarningCooldownActive(lastWarningUptime: 1000, nowUptime: 1050))
-        XCTAssertFalse(LocalWhisperLifecyclePolicy.isMemoryWarningCooldownActive(lastWarningUptime: 1000, nowUptime: 1301))
-
-        // Auto-warmup gate enforces foreground, thermal state, crash guard, and memory-warning cooldown.
-        XCTAssertTrue(
-            LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
-                isForeground: true,
-                isCriticalThermal: false,
-                crashRecord: nil,
-                currentOSSignature: os27,
-                lastMemoryWarningUptime: nil,
-                nowUptime: 1000
-            )
+    func testAppleSpeechLocaleCandidateResolution() throws {
+        // Preserves preferred order, normalizes underscores, deduplicates case-insensitively,
+        // and appends en-US last as a fallback.
+        let candidates = AppleSpeechLocaleResolver.candidateLocaleIdentifiers(
+            preferredLanguages: ["  ko_KR ", "en-US", "KO-kr", ""],
+            currentLocaleIdentifier: "en_KR"
         )
-        XCTAssertFalse(
-            LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
-                isForeground: false,
-                isCriticalThermal: false,
-                crashRecord: nil,
-                currentOSSignature: os27,
-                lastMemoryWarningUptime: nil,
-                nowUptime: 1000
-            )
+        XCTAssertEqual(candidates, ["ko-KR", "en-US", "en-KR"])
+
+        // When preferredLanguages does not include en-US, en-US is appended as final fallback.
+        let fallbackCandidates = AppleSpeechLocaleResolver.candidateLocaleIdentifiers(
+            preferredLanguages: ["ja-JP"],
+            currentLocaleIdentifier: "ja_JP"
         )
-        XCTAssertFalse(
-            LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
-                isForeground: true,
-                isCriticalThermal: true,
-                crashRecord: nil,
-                currentOSSignature: os27,
-                lastMemoryWarningUptime: nil,
-                nowUptime: 1000
-            )
-        )
-        XCTAssertFalse(
-            LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
-                isForeground: true,
-                isCriticalThermal: false,
-                crashRecord: crash,
-                currentOSSignature: os27,
-                lastMemoryWarningUptime: nil,
-                nowUptime: 1000
-            )
-        )
-        XCTAssertFalse(
-            LocalWhisperLifecyclePolicy.shouldAllowAutoWarmup(
-                isForeground: true,
-                isCriticalThermal: false,
-                crashRecord: nil,
-                currentOSSignature: os27,
-                lastMemoryWarningUptime: 900,
-                nowUptime: 1000
-            )
+        XCTAssertEqual(fallbackCandidates, ["ja-JP", "en-US"])
+
+        // Empty inputs still yield en-US.
+        XCTAssertEqual(
+            AppleSpeechLocaleResolver.candidateLocaleIdentifiers(preferredLanguages: [], currentLocaleIdentifier: ""),
+            ["en-US"]
         )
     }
 
@@ -6058,8 +5979,7 @@ final class RevueCoreTests: XCTestCase {
 
         let builtInFrontPref = try XCTUnwrap(builtIn.asSelection(dataSource: frontDS))
         let prefs = ReaderPreferences(
-            dictationBackendMode: .onDeviceWhisper,
-            localWhisperModel: .largeV3Turbo,
+            dictationBackendMode: .onDeviceAppleSpeech,
             dictationAudioInput: builtInFrontPref
         )
         let encoded = try JSONEncoder().encode(prefs)
@@ -6569,7 +6489,7 @@ final class RevueCoreTests: XCTestCase {
         ("testSessionQueueModelsTimelinePartitioningBannerPriorityAndReorderMath", testSessionQueueModelsTimelinePartitioningBannerPriorityAndReorderMath),
         ("testQueuePartitioningCompactLocationsAndPreviewFormatting", testQueuePartitioningCompactLocationsAndPreviewFormatting),
         ("testDictationPreferencesDefaultsAndWhisperPromptCleanup", testDictationPreferencesDefaultsAndWhisperPromptCleanup),
-        ("testLocalWhisperLifecyclePolicyPrewarmSignatureAndCrashGuard", testLocalWhisperLifecyclePolicyPrewarmSignatureAndCrashGuard),
+        ("testAppleSpeechLocaleCandidateResolution", testAppleSpeechLocaleCandidateResolution),
         ("testWorkSessionModelsDecodePartitionOrderAndBranchPreview", testWorkSessionModelsDecodePartitionOrderAndBranchPreview),
         ("testPushModelsDecodeValidationAndBlockingRules", testPushModelsDecodeValidationAndBlockingRules),
         ("testPollBackoffPolicyDoublesAndCapsSafely", testPollBackoffPolicyDoublesAndCapsSafely),

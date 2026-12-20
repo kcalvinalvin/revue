@@ -497,7 +497,7 @@ struct AgentQuestionSheetView: View {
                 }
 
                 dictationButton(
-                    titleIdle: "Dictate Question (Whisper)",
+                    titleIdle: "Dictate Question",
                     accessibilityId: "revue.question.dictateButton"
                 ) { transcript in
                     let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -681,12 +681,12 @@ struct AgentQuestionSheetView: View {
                             speech.isRecording
                                 ? "Listening — Tap to Transcribe"
                                 : (speech.isTranscribing
-                                    ? "Transcribing with Whisper..."
+                                    ? "Transcribing..."
                                     : (speech.isStarting ? "Starting Microphone..." : titleIdle))
                         )
                         .font(.system(.subheadline, design: .rounded).weight(.bold))
                         if speech.isRecording {
-                            Text("Speak naturally; tap again to transcribe with code symbols")
+                            Text("Speak naturally; tap again to transcribe")
                                 .font(.caption2)
                                 .opacity(0.9)
                         } else if speech.isTranscribing {
@@ -735,7 +735,6 @@ struct AgentQuestionSheetView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            WhisperDownloadProgressStrip()
             if let err = speech.errorMessage, !err.isEmpty {
                 Text(err)
                     .font(.caption)
@@ -1944,7 +1943,6 @@ struct AgentQuestionSheetView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
             }
-            WhisperDownloadProgressStrip(horizontalPadding: 16)
             if let err = speech.errorMessage, !err.isEmpty {
                 Text(err)
                     .font(.caption2)

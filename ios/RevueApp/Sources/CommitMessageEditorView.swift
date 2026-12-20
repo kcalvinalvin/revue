@@ -268,12 +268,12 @@ struct CommitMessageEditorView: View {
                             speech.isRecording
                                 ? "Listening — Tap to Transcribe"
                                 : (speech.isTranscribing
-                                    ? "Transcribing with Whisper..."
-                                    : (speech.isStarting ? "Starting Microphone..." : "Dictate into Commit Message (Whisper)"))
+                                    ? "Transcribing..."
+                                    : (speech.isStarting ? "Starting Microphone..." : "Dictate into Commit Message"))
                         )
                         .font(.system(.subheadline, design: .rounded).weight(.bold))
                         if speech.isRecording {
-                            Text("Appending to \(dictationTargetIsSubject ? "subject" : "body") with code symbol hints")
+                            Text("Appending to \(dictationTargetIsSubject ? "subject" : "body")")
                                 .font(.caption2)
                                 .opacity(0.9)
                         } else if speech.isTranscribing {
@@ -322,7 +322,6 @@ struct CommitMessageEditorView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            WhisperDownloadProgressStrip()
             if let err = speech.errorMessage, !err.isEmpty {
                 Text(err)
                     .font(.caption)

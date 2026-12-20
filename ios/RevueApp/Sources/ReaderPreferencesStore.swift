@@ -12,7 +12,6 @@ enum ReaderPreferencesStore {
     static let showReadingGuideKey = "revue.showReadingGuide"
     static let showDecisionControlsKey = "revue.showDecisionControls"
     static let dictationBackendModeKey = "revue.dictationBackendMode"
-    static let localWhisperModelKey = "revue.localWhisperModel"
     static let dictationAudioInputKey = "revue.dictationAudioInput"
 
     static func load(from defaults: UserDefaults = .standard) -> ReaderPreferences {
@@ -43,7 +42,6 @@ enum ReaderPreferencesStore {
             ? defaults.bool(forKey: showDecisionControlsKey)
             : false
         let dictationBackendMode = DictationBackendMode.normalized(defaults.string(forKey: dictationBackendModeKey))
-        let localWhisperModel = LocalWhisperModel.normalized(defaults.string(forKey: localWhisperModelKey))
         let dictationAudioInput: DictationAudioInputSelection?
         if let rawData = defaults.data(forKey: dictationAudioInputKey) {
             dictationAudioInput = try? JSONDecoder().decode(DictationAudioInputSelection.self, from: rawData)
@@ -61,7 +59,6 @@ enum ReaderPreferencesStore {
             showReadingGuide: showReadingGuide,
             showDecisionControls: showDecisionControls,
             dictationBackendMode: dictationBackendMode,
-            localWhisperModel: localWhisperModel,
             dictationAudioInput: dictationAudioInput
         )
     }
@@ -97,7 +94,6 @@ enum ReaderPreferencesStore {
         defaults.set(preferences.showReadingGuide, forKey: showReadingGuideKey)
         defaults.set(preferences.showDecisionControls, forKey: showDecisionControlsKey)
         defaults.set(preferences.dictationBackendMode.rawValue, forKey: dictationBackendModeKey)
-        defaults.set(preferences.localWhisperModel.rawValue, forKey: localWhisperModelKey)
         saveDictationAudioInput(preferences.dictationAudioInput, to: defaults)
     }
 

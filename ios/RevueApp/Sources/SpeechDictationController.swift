@@ -97,7 +97,7 @@ private struct StartedRecordingInfo: Sendable {
 
 /// Non-isolated audio recorder pipeline isolating AVAudioRecorder lifecycle and temp-file cleanup
 /// from Swift 6 @MainActor state (allowing safe cleanup from `deinit`).
-private final class WhisperRecordingPipeline: @unchecked Sendable {
+private final class DictationRecordingPipeline: @unchecked Sendable {
     private static let maxRecordingDurationSec: TimeInterval = 300 // 5 minutes max per dictation
 
     private let lock = NSLock()
@@ -381,10 +381,15 @@ private final class WhisperRecordingPipeline: @unchecked Sendable {
     }
 }
 
-/// Main-actor dictation controller: records compressed 16 kHz audio on the iPad and transcribes
-/// locally via on-device WhisperKit (Neural Engine / CoreML) when enabled and downloaded, falling
-/// back seamlessly to `revued`'s local Whisper daemon (`POST /v1/transcribe`) and finally Apple
-/// on-device file recognition if neither is available.
+private struct OnDeviceAppleSpeechResult: Sendable {
+    let text: String
+    let durationMs: Int64
+}
+
+/// Main-actor dictation controller: records compressed 16 kHz mono AAC audio on the iPad and
+/// transcribes locally by default via Apple's system-managed on-device `SpeechAnalyzer`
+/// (iOS/iPadOS 26+, matching T3 Code, with `SFSpeechRecognizer` fallback on older OS versions),
+/// or via `revued`'s server-side Whisper daemon (`POST /v1/transcribe`) when selected in Settings.
 @MainActor
 final class SpeechDictationController: ObservableObject {
     @Published private(set) var isRecording = false
@@ -395,15 +400,18 @@ final class SpeechDictationController: ObservableObject {
     @Published private(set) var statusMessage: String?
     @Published private(set) var errorMessage: String?
 
-    private nonisolated let pipeline = WhisperRecordingPipeline()
+    private nonisolated let pipeline = DictationRecordingPipeline()
     private var attemptID: Int = 0
     private var startTask: Task<Void, Never>?
     private var meterTask: Task<Void, Never>?
+    private var appleSpeechPrepareTask: Task<Locale, Error>?
     private var transcribeTask: Task<Void, Never>?
     private var activeAPI: RevueAPIClient?
     private var activeContextualStrings: [String] = []
     private var activeInputUID: String?
     private var activeBackendDetail: String = ""
+    private var isPreparingAppleSpeechAsset = false
+    private var isDownloadingAppleSpeechAsset = false
     private var onTranscriptCallback: (@MainActor (String) -> Void)?
 
     deinit {
@@ -449,6 +457,8 @@ final class SpeechDictationController: ObservableObject {
         startTask = nil
         meterTask?.cancel()
         meterTask = nil
+        appleSpeechPrepareTask?.cancel()
+        appleSpeechPrepareTask = nil
         transcribeTask?.cancel()
         transcribeTask = nil
         pipeline.cancelAndCleanup()
@@ -456,6 +466,8 @@ final class SpeechDictationController: ObservableObject {
         activeContextualStrings = []
         activeInputUID = nil
         activeBackendDetail = ""
+        isPreparingAppleSpeechAsset = false
+        isDownloadingAppleSpeechAsset = false
         onTranscriptCallback = nil
         isStarting = false
         isRecording = false
@@ -503,30 +515,45 @@ final class SpeechDictationController: ObservableObject {
                 includesBluetoothHFP: started.includedBluetoothHFP
             )
 
+            appleSpeechPrepareTask?.cancel()
+            appleSpeechPrepareTask = nil
+            isPreparingAppleSpeechAsset = false
+            isDownloadingAppleSpeechAsset = false
+
             let hintCount = min(contextualStrings.count, WhisperTranscriptHelper.maxHints)
             let backendDetail: String
             switch prefs.dictationBackendMode {
-            case .onDeviceWhisper:
-                let engine = LocalWhisperEngine.shared
-                let model = prefs.localWhisperModel
-                if engine.crashRecord(for: model) != nil {
-                    backendDetail = "server Whisper — on-device \(model.shortName) paused after earlier crash"
-                } else if engine.isDownloaded(model) {
-                    engine.warmUpIfDownloaded()
-                    backendDetail = hintCount > 0
-                        ? "on-device \(model.shortName), \(hintCount) code symbols"
-                        : "on-device \(model.shortName)"
-                } else {
-                    engine.triggerOneTimeAutoDownloadIfNeeded(model: model)
-                    if case let .downloading(active, progress) = engine.phase, active == model {
-                        let pct = Int((progress * 100.0).rounded())
-                        backendDetail = "downloading \(model.shortName) \(pct)% — using server for now"
-                    } else if engine.phase.isBusy && engine.phase.activeModel == model {
-                        backendDetail = "preparing \(model.shortName) — using server for now"
-                    } else {
-                        backendDetail = "server Whisper — download \(model.shortName) in Settings for faster local dictation"
+            case .onDeviceAppleSpeech:
+                #if compiler(>=6.2)
+                if #available(iOS 26.0, *), AppleSpeechEngine.isSpeechAnalyzerAvailable {
+                    // Prepare Apple's system-managed speech asset in parallel while recording
+                    // so transcription starts immediately when the user taps Stop.
+                    isPreparingAppleSpeechAsset = true
+                    let candidates = AppleSpeechEngine.defaultCandidateLocales()
+                    appleSpeechPrepareTask = Task.detached(priority: .userInitiated) { [weak self] in
+                        defer {
+                            Task { @MainActor [weak self] in
+                                guard let self, self.attemptID == attempt else { return }
+                                self.isPreparingAppleSpeechAsset = false
+                                self.isDownloadingAppleSpeechAsset = false
+                            }
+                        }
+                        return try await AppleSpeechEngine.prepare(
+                            candidateLocales: candidates,
+                            onAssetDownloadStarted: {
+                                Task { @MainActor [weak self] in
+                                    guard let self, self.attemptID == attempt, self.isPreparingAppleSpeechAsset else { return }
+                                    self.isDownloadingAppleSpeechAsset = true
+                                    if self.isTranscribing {
+                                        self.statusMessage = "Downloading Apple Speech asset (one-time)..."
+                                    }
+                                }
+                            }
+                        )
                     }
                 }
+                #endif
+                backendDetail = "Apple Speech"
             case .serverWhisper:
                 backendDetail = hintCount > 0
                     ? "server Whisper, \(hintCount) code symbols"
@@ -590,9 +617,12 @@ final class SpeechDictationController: ObservableObject {
         let hints = activeContextualStrings
         let callback = onTranscriptCallback
         let apiClient = activeAPI ?? RevueAPIClient()
+        let prepareTask = appleSpeechPrepareTask
+        appleSpeechPrepareTask = nil
         activeAPI = nil
 
         guard let clip = pipeline.stopRecording() else {
+            prepareTask?.cancel()
             stopRecording()
             return
         }
@@ -604,6 +634,7 @@ final class SpeechDictationController: ObservableObject {
         activeBackendDetail = ""
 
         if clip.durationSec < 0.2 {
+            prepareTask?.cancel()
             try? FileManager.default.removeItem(at: clip.url)
             onTranscriptCallback = nil
             activeContextualStrings = []
@@ -613,29 +644,18 @@ final class SpeechDictationController: ObservableObject {
 
         let prefs = ReaderPreferencesStore.load()
         let backendMode = prefs.dictationBackendMode
-        let localModel = prefs.localWhisperModel
 
         isTranscribing = true
         errorMessage = nil
         switch backendMode {
-        case .onDeviceWhisper:
-            let engine = LocalWhisperEngine.shared
-            if engine.crashRecord(for: localModel) != nil {
-                statusMessage = "Transcribing via server Whisper (on-device \(localModel.shortName) paused)..."
-            } else if engine.isReady(localModel) {
-                statusMessage = "Transcribing on iPad (\(localModel.shortName))..."
-            } else if engine.isDownloaded(localModel) {
-                if case let .specializing(active) = engine.phase, active == localModel {
-                    statusMessage = "Transcribing via server while \(localModel.shortName) optimizes..."
-                } else {
-                    statusMessage = "Loading \(localModel.shortName) on iPad..."
-                }
-            } else if engine.phase.isBusy && engine.phase.activeModel == localModel {
-                statusMessage = "Transcribing via server while \(localModel.shortName) prepares..."
-            } else {
-                statusMessage = "Transcribing via server Whisper..."
-            }
+        case .onDeviceAppleSpeech:
+            statusMessage = (isPreparingAppleSpeechAsset && isDownloadingAppleSpeechAsset)
+                ? "Downloading Apple Speech asset (one-time)..."
+                : "Transcribing on iPad (Apple Speech)..."
         case .serverWhisper:
+            prepareTask?.cancel()
+            isPreparingAppleSpeechAsset = false
+            isDownloadingAppleSpeechAsset = false
             statusMessage = "Transcribing via server Whisper..."
         }
 
@@ -643,180 +663,255 @@ final class SpeechDictationController: ObservableObject {
         transcribeTask = Task { [weak self] in
             defer { try? FileManager.default.removeItem(at: clip.url) }
 
-            var localFallbackReason: String?
-
-            // Tier 1: On-device WhisperKit (Neural Engine / CoreML) when enabled and downloaded.
-            if backendMode == .onDeviceWhisper {
+            switch backendMode {
+            case .onDeviceAppleSpeech:
+                var appleErrorDescription: String?
                 do {
-                    if let localResult = try await LocalWhisperEngine.shared.transcribeIfAvailableLocally(
-                        audioURL: clip.url,
-                        audioDurationSec: clip.durationSec,
-                        model: localModel,
-                        hints: hints,
-                        onStatus: { [weak self] nextStatus in
-                            guard let self, self.attemptID == capturedAttempt else { return }
-                            self.statusMessage = nextStatus
+                    let result = try await Self.transcribeWithAppleSpeech(
+                        url: clip.url,
+                        prepareTask: prepareTask,
+                        contextualStrings: hints,
+                        onStatus: { nextStatus in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.attemptID == capturedAttempt, self.isTranscribing else { return }
+                                if !nextStatus.hasPrefix("Downloading") {
+                                    self.isPreparingAppleSpeechAsset = false
+                                    self.isDownloadingAppleSpeechAsset = false
+                                }
+                                self.statusMessage = nextStatus
+                            }
                         }
-                    ) {
+                    )
+                    guard !Task.isCancelled, let self, self.attemptID == capturedAttempt else { return }
+
+                    self.isTranscribing = false
+                    self.isPreparingAppleSpeechAsset = false
+                    self.isDownloadingAppleSpeechAsset = false
+                    self.onTranscriptCallback = nil
+                    self.activeContextualStrings = []
+
+                    let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cleaned.isEmpty {
+                        self.statusMessage = "No speech detected."
+                    } else {
+                        callback?(cleaned)
+                        let secs = String(format: "%.1fs", Double(result.durationMs) / 1000.0)
+                        self.statusMessage = "Transcribed on iPad (Apple Speech, \(secs))"
+                    }
+                    return
+                } catch is CancellationError {
+                    if Task.isCancelled { return }
+                    appleErrorDescription = "cancelled"
+                } catch {
+                    if Task.isCancelled { return }
+                    appleErrorDescription = error.localizedDescription
+                }
+
+                // Fallback: Apple Speech unavailable or failed — try revued Server Whisper so the
+                // user doesn't lose the recorded dictation clip.
+                guard self?.attemptID == capturedAttempt else { return }
+                self?.isPreparingAppleSpeechAsset = false
+                self?.isDownloadingAppleSpeechAsset = false
+                self?.statusMessage = "Apple Speech unavailable — trying server Whisper..."
+                do {
+                    let response = try await Self.transcribeWithServerWhisper(
+                        apiClient: apiClient,
+                        clipURL: clip.url,
+                        hints: hints
+                    )
+                    guard !Task.isCancelled, let self, self.attemptID == capturedAttempt else { return }
+
+                    self.isTranscribing = false
+                    self.onTranscriptCallback = nil
+                    self.activeContextualStrings = []
+
+                    let cleaned = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cleaned.isEmpty {
+                        self.statusMessage = "No speech detected."
+                    } else {
+                        callback?(cleaned)
+                        let timeSuffix = Self.formatDurationSuffix(ms: response.durationMs)
+                        self.statusMessage = "Apple Speech unavailable — transcribed via server Whisper\(timeSuffix)"
+                    }
+                } catch is CancellationError {
+                    return
+                } catch let serverError {
+                    if (serverError as? URLError)?.code == .cancelled || Task.isCancelled {
+                        return
+                    }
+                    guard let self, self.attemptID == capturedAttempt else { return }
+                    self.isTranscribing = false
+                    self.onTranscriptCallback = nil
+                    self.activeContextualStrings = []
+                    self.statusMessage = nil
+                    if let appleErrorDescription, !appleErrorDescription.isEmpty {
+                        self.errorMessage = "Dictation failed (Apple Speech: \(appleErrorDescription); server: \(serverError.localizedDescription))"
+                    } else {
+                        self.errorMessage = "Dictation failed: \(serverError.localizedDescription)"
+                    }
+                }
+
+            case .serverWhisper:
+                do {
+                    let response = try await Self.transcribeWithServerWhisper(
+                        apiClient: apiClient,
+                        clipURL: clip.url,
+                        hints: hints
+                    )
+                    guard !Task.isCancelled, let self, self.attemptID == capturedAttempt else { return }
+
+                    self.isTranscribing = false
+                    self.onTranscriptCallback = nil
+                    self.activeContextualStrings = []
+
+                    let cleaned = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cleaned.isEmpty {
+                        self.statusMessage = "No speech detected."
+                    } else {
+                        callback?(cleaned)
+                        let timeSuffix = Self.formatDurationSuffix(ms: response.durationMs)
+                        self.statusMessage = "Transcribed via server Whisper\(timeSuffix)"
+                    }
+                    return
+                } catch is CancellationError {
+                    return
+                } catch let serverError {
+                    if (serverError as? URLError)?.code == .cancelled || Task.isCancelled {
+                        return
+                    }
+                    guard self?.attemptID == capturedAttempt else { return }
+
+                    // Fallback: Server Whisper unreachable — try on-device Apple Speech on the
+                    // already-recorded clip so the user does not have to re-dictate.
+                    self?.statusMessage = "Server Whisper unavailable — trying Apple Speech..."
+                    do {
+                        let result = try await Self.transcribeWithAppleSpeech(
+                            url: clip.url,
+                            prepareTask: nil,
+                            contextualStrings: hints,
+                            onStatus: nil
+                        )
                         guard !Task.isCancelled, let self, self.attemptID == capturedAttempt else { return }
 
                         self.isTranscribing = false
                         self.onTranscriptCallback = nil
                         self.activeContextualStrings = []
 
-                        let cleaned = localResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                         if cleaned.isEmpty {
-                            self.statusMessage = "No speech detected."
+                            self.statusMessage = "No speech detected (Apple Speech fallback)."
                         } else {
                             callback?(cleaned)
-                            let secs = String(format: "%.1fs", Double(localResult.durationMs) / 1000.0)
-                            self.statusMessage = "Transcribed on iPad (\(localModel.shortName), \(secs))"
+                            self.statusMessage = "Server Whisper unavailable — transcribed with Apple Speech"
                         }
                         return
-                    } else {
-                        // Model not downloaded yet — ensure one-time download is underway and use server now.
-                        LocalWhisperEngine.shared.triggerOneTimeAutoDownloadIfNeeded(model: localModel)
-                        let isPreparing = LocalWhisperEngine.shared.phase.isBusy && LocalWhisperEngine.shared.phase.activeModel == localModel
-                        localFallbackReason = isPreparing ? "downloading" : "not_downloaded"
+                    } catch is CancellationError {
+                        if Task.isCancelled { return }
+                    } catch {
+                        // Fall through to surface the primary server Whisper error.
                     }
-                } catch is CancellationError {
-                    if Task.isCancelled { return }
+
                     guard let self, self.attemptID == capturedAttempt else { return }
-                    localFallbackReason = "cancelled"
-                    self.statusMessage = "On-device Whisper paused — transcribing via server Whisper..."
-                } catch let localError as LocalWhisperError {
-                    if Task.isCancelled { return }
-                    guard let self, self.attemptID == capturedAttempt else { return }
-                    switch localError {
-                    case .modelSpecializing:
-                        localFallbackReason = "preparing"
-                        self.statusMessage = "Transcribing via server while \(localModel.shortName) optimizes..."
-                    case .modelStillLoading:
-                        localFallbackReason = "loading"
-                        self.statusMessage = "iPad model still loading — transcribing via server Whisper..."
-                    case .previousCrashGuard:
-                        localFallbackReason = "crash_guard"
-                        self.statusMessage = "On-device \(localModel.shortName) paused after earlier crash — transcribing via server Whisper..."
-                    case .memoryPressureCooldown:
-                        localFallbackReason = "memory_cooldown"
-                        self.statusMessage = "iPad memory tight — transcribing via server Whisper..."
-                    case .appBackgrounded:
-                        localFallbackReason = "backgrounded"
-                        self.statusMessage = "App backgrounded — transcribing via server Whisper..."
-                    case .transcriptionTimedOut:
-                        localFallbackReason = localError.localizedDescription
-                        self.statusMessage = "On-device Whisper timed out — trying server Whisper..."
-                    case .engineBusy:
-                        localFallbackReason = localError.localizedDescription
-                        self.statusMessage = "On-device Whisper busy — trying server Whisper..."
-                    default:
-                        localFallbackReason = localError.localizedDescription
-                        self.statusMessage = "On-device Whisper failed — trying server Whisper..."
-                    }
-                } catch {
-                    if Task.isCancelled { return }
-                    localFallbackReason = error.localizedDescription
-                    guard let self, self.attemptID == capturedAttempt else { return }
-                    self.statusMessage = "On-device Whisper failed — trying server Whisper..."
-                }
-            }
-
-            // Tier 2: revued server Whisper (`POST /v1/transcribe`).
-            do {
-                let audioData = try Data(contentsOf: clip.url)
-                guard !audioData.isEmpty else {
-                    throw NSError(
-                        domain: "RevueSpeech",
-                        code: 4,
-                        userInfo: [NSLocalizedDescriptionKey: "Recorded audio was empty."]
-                    )
-                }
-
-                let response = try await apiClient.transcribeAudio(
-                    audioData: audioData,
-                    filename: clip.url.lastPathComponent,
-                    hints: hints,
-                    language: "en"
-                )
-                guard !Task.isCancelled, let self, self.attemptID == capturedAttempt else { return }
-
-                self.isTranscribing = false
-                self.onTranscriptCallback = nil
-                self.activeContextualStrings = []
-
-                let cleaned = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if cleaned.isEmpty {
-                    self.statusMessage = "No speech detected."
-                } else {
-                    callback?(cleaned)
-                    let timeSuffix: String
-                    if let ms = response.durationMs, ms > 0 {
-                        timeSuffix = " (\(String(format: "%.1fs", Double(ms) / 1000.0)))"
-                    } else {
-                        timeSuffix = ""
-                    }
-                    if localFallbackReason == "downloading" || localFallbackReason == "preparing" || localFallbackReason == "loading" {
-                        self.statusMessage = "Transcribed via server\(timeSuffix) — \(localModel.shortName) preparing for next time"
-                    } else if localFallbackReason == "not_downloaded" {
-                        self.statusMessage = "Transcribed via server\(timeSuffix) — download \(localModel.shortName) in Settings for local speed"
-                    } else if localFallbackReason == "crash_guard" {
-                        self.statusMessage = "Transcribed via server\(timeSuffix) — on-device \(localModel.shortName) paused after crash (Settings to retry or switch to Small.en)"
-                    } else if localFallbackReason == "memory_cooldown" {
-                        self.statusMessage = "Transcribed via server\(timeSuffix) — skipped on-device load after memory warning"
-                    } else if localFallbackReason == "backgrounded" || localFallbackReason == "cancelled" {
-                        self.statusMessage = "Transcribed via server Whisper\(timeSuffix)"
-                    } else {
-                        self.statusMessage = "Transcribed via server Whisper\(timeSuffix)"
-                    }
-                }
-            } catch is CancellationError {
-                return
-            } catch let serverError {
-                if (serverError as? URLError)?.code == .cancelled || Task.isCancelled {
-                    return
-                }
-                guard self?.attemptID == capturedAttempt else { return }
-
-                // Tier 3: Server Whisper failed or is unreachable — try Apple on-device file recognition
-                // on the already-recorded clip so the user does not have to re-dictate.
-                self?.statusMessage = "Server Whisper unavailable — trying Apple on-device fallback..."
-                let fallbackText = await Self.transcribeFileOnDevice(url: clip.url, contextualStrings: hints)
-                guard !Task.isCancelled, let self, self.attemptID == capturedAttempt else { return }
-
-                self.isTranscribing = false
-                self.onTranscriptCallback = nil
-                self.activeContextualStrings = []
-
-                if let fallbackText {
-                    let cleaned = fallbackText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if cleaned.isEmpty {
-                        self.statusMessage = "No speech detected (Apple on-device fallback)."
-                    } else {
-                        callback?(cleaned)
-                        self.statusMessage = "Whisper unavailable — transcribed with Apple Speech"
-                    }
-                    return
-                }
-
-                self.statusMessage = nil
-                if let localFallbackReason,
-                   localFallbackReason != "downloading",
-                   localFallbackReason != "preparing",
-                   localFallbackReason != "loading",
-                   localFallbackReason != "not_downloaded",
-                   localFallbackReason != "crash_guard",
-                   localFallbackReason != "memory_cooldown",
-                   localFallbackReason != "backgrounded",
-                   localFallbackReason != "cancelled" {
-                    self.errorMessage = "Whisper failed (iPad: \(localFallbackReason); server: \(serverError.localizedDescription))"
-                } else {
-                    self.errorMessage = "Whisper transcription failed: \(serverError.localizedDescription)"
+                    self.isTranscribing = false
+                    self.onTranscriptCallback = nil
+                    self.activeContextualStrings = []
+                    self.statusMessage = nil
+                    self.errorMessage = "Server Whisper failed: \(serverError.localizedDescription)"
                 }
             }
         }
     }
 
-    private nonisolated static func transcribeFileOnDevice(
+    private nonisolated static func formatDurationSuffix(ms: Int64?) -> String {
+        guard let ms, ms > 0 else { return "" }
+        return " (\(String(format: "%.1fs", Double(ms) / 1000.0)))"
+    }
+
+    private nonisolated static func transcribeWithServerWhisper(
+        apiClient: RevueAPIClient,
+        clipURL: URL,
+        hints: [String]
+    ) async throws -> RevueAPIClient.TranscribeResponse {
+        let audioData = try Data(contentsOf: clipURL)
+        guard !audioData.isEmpty else {
+            throw NSError(
+                domain: "RevueSpeech",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "Recorded audio was empty."]
+            )
+        }
+        return try await apiClient.transcribeAudio(
+            audioData: audioData,
+            filename: clipURL.lastPathComponent,
+            hints: hints,
+            language: "en"
+        )
+    }
+
+    /// Runs on-device Apple Speech transcription: uses iOS/iPadOS 26+ `SpeechAnalyzer`
+    /// (`AppleSpeechEngine`) when available, falling back cleanly to on-device `SFSpeechRecognizer`
+    /// on iOS 17–25 or devices where `SpeechTranscriber` is unavailable.
+    private nonisolated static func transcribeWithAppleSpeech(
+        url: URL,
+        prepareTask: Task<Locale, Error>?,
+        contextualStrings: [String],
+        onStatus: (@Sendable (String) -> Void)?
+    ) async throws -> OnDeviceAppleSpeechResult {
+        try Task.checkCancellation()
+        let started = Date()
+
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), AppleSpeechEngine.isSpeechAnalyzerAvailable {
+            do {
+                let locale: Locale
+                if let prepareTask {
+                    locale = try await withTaskCancellationHandler {
+                        try await prepareTask.value
+                    } onCancel: {
+                        prepareTask.cancel()
+                    }
+                } else {
+                    locale = try await AppleSpeechEngine.prepare(
+                        onAssetDownloadStarted: {
+                            onStatus?("Downloading Apple Speech asset (one-time)...")
+                        }
+                    )
+                }
+                try Task.checkCancellation()
+                onStatus?("Transcribing on iPad (Apple Speech)...")
+                let text = try await AppleSpeechEngine.transcribe(fileURL: url, locale: locale)
+                let durationMs = max(1, Int64((Date().timeIntervalSince(started) * 1000.0).rounded()))
+                return OnDeviceAppleSpeechResult(text: text, durationMs: durationMs)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch AppleSpeechEngine.Failure.unavailable, AppleSpeechEngine.Failure.unsupportedLocale(_) {
+                // Fall through to legacy SFSpeechRecognizer below.
+            } catch {
+                // If SpeechAnalyzer failed unexpectedly, try legacy SFSpeechRecognizer once before failing.
+                if let legacy = await transcribeFileWithLegacyAppleSpeech(url: url, contextualStrings: contextualStrings) {
+                    let durationMs = max(1, Int64((Date().timeIntervalSince(started) * 1000.0).rounded()))
+                    return OnDeviceAppleSpeechResult(text: legacy, durationMs: durationMs)
+                }
+                try Task.checkCancellation()
+                throw error
+            }
+        }
+        #endif
+
+        prepareTask?.cancel()
+        if let legacy = await transcribeFileWithLegacyAppleSpeech(url: url, contextualStrings: contextualStrings) {
+            let durationMs = max(1, Int64((Date().timeIntervalSince(started) * 1000.0).rounded()))
+            return OnDeviceAppleSpeechResult(text: legacy, durationMs: durationMs)
+        }
+        try Task.checkCancellation()
+        throw NSError(
+            domain: "RevueSpeech",
+            code: 5,
+            userInfo: [NSLocalizedDescriptionKey: "On-device Apple Speech is unavailable or not authorized."]
+        )
+    }
+
+    private nonisolated static func transcribeFileWithLegacyAppleSpeech(
         url: URL,
         contextualStrings: [String]
     ) async -> String? {

@@ -32,7 +32,6 @@ enum SelectedReviewTarget: Identifiable, Equatable, Sendable {
 @MainActor
 struct InboxView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @ObservedObject private var whisperEngine = LocalWhisperEngine.shared
     @ObservedObject private var audioInputManager = DictationAudioInputManager.shared
 
     @Binding var serverURL: String
@@ -135,12 +134,9 @@ struct InboxView: View {
     @State private var draftShowReadingGuide: Bool = false
     @State private var draftShowThumbRail: Bool = false
     @State private var draftRailSide: RailSide? = nil
-    @State private var draftDictationBackendMode: DictationBackendMode = .onDeviceWhisper
-    @State private var draftLocalWhisperModel: LocalWhisperModel = .defaultModel
+    @State private var draftDictationBackendMode: DictationBackendMode = .onDeviceAppleSpeech
     @State private var draftAudioInput: DictationAudioInputSelection? = nil
     @State private var savedDefaultFontSizePt: Int? = ReaderPreferencesStore.load().defaultFontSizePt
-    @State private var savedDictationBackendMode: DictationBackendMode = ReaderPreferencesStore.load().dictationBackendMode
-    @State private var savedLocalWhisperModel: LocalWhisperModel = ReaderPreferencesStore.load().localWhisperModel
 
     @FocusState private var isSearchFocused: Bool
 
@@ -336,8 +332,6 @@ struct InboxView: View {
                 queueState = ReviewQueueStore.load(for: currentURL)
                 let prefs = ReaderPreferencesStore.load()
                 savedDefaultFontSizePt = prefs.defaultFontSizePt
-                savedDictationBackendMode = prefs.dictationBackendMode
-                savedLocalWhisperModel = prefs.localWhisperModel
 
                 if let cached = LocalSnapshotCache.shared.loadReviews(for: currentURL) {
                     if reviews != cached {
@@ -1444,9 +1438,6 @@ struct InboxView: View {
                 queueBadgeCount: queueBadgeCount,
                 companionMode: companionMode,
                 hasUnsentThreadDraft: hasUnsentThreadDraft,
-                showWhisperBanner: shouldShowInboxWhisperBanner,
-                localWhisperModel: savedLocalWhisperModel,
-                whisperEngine: whisperEngine,
                 onToggleSidebar: {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         isSidebarVisible.toggle()
@@ -1954,8 +1945,6 @@ struct InboxView: View {
     private func reloadSavedPreferenceBadges() {
         let reloaded = ReaderPreferencesStore.load()
         savedDefaultFontSizePt = reloaded.defaultFontSizePt
-        savedDictationBackendMode = reloaded.dictationBackendMode
-        savedLocalWhisperModel = reloaded.localWhisperModel
     }
 
     // MARK: - Settings Sheet
@@ -1965,7 +1954,7 @@ struct InboxView: View {
             Form {
                 settingsTextSizeSection
                 settingsAgentSection
-                settingsWhisperSection
+                settingsDictationSection
                 settingsLayoutSection
                 settingsServerSection
             }
@@ -2091,7 +2080,7 @@ struct InboxView: View {
         }
     }
 
-    private var settingsWhisperSection: some View {
+    private var settingsDictationSection: some View {
         Section {
             Picker("Transcription Engine", selection: $draftDictationBackendMode) {
                 ForEach(DictationBackendMode.allCases) { mode in
@@ -2100,22 +2089,11 @@ struct InboxView: View {
             }
             .accessibilityIdentifier("revue.settings.dictationModePicker")
 
-            if draftDictationBackendMode == .onDeviceWhisper {
-                Picker("On-Device Model", selection: $draftLocalWhisperModel) {
-                    ForEach(LocalWhisperModel.allCases) { model in
-                        Text(model.displayName).tag(model)
-                    }
-                }
-                .accessibilityIdentifier("revue.settings.localWhisperModelPicker")
-
-                settingsWhisperModelStatusRow(for: draftLocalWhisperModel)
-            }
-
             settingsAudioInputControls
         } header: {
-            Text("Voice Dictation (Whisper)")
+            Text("Voice Dictation")
         } footer: {
-            Text("On-Device Whisper downloads the CoreML model once and transcribes locally on your iPad Neural Engine without server round-trip latency. Choose a specific microphone (Built-In, Bluetooth, USB, or wired headset) or leave Automatic to follow iPadOS.")
+            Text("On-Device Apple Speech uses iPadOS's built-in SpeechAnalyzer (zero model loading or background battery drain; works offline). Switch to Server Whisper to upload recordings to your revued host with code symbol hints. Choose a specific microphone or leave Automatic to follow iPadOS.")
         }
     }
 
@@ -2307,10 +2285,8 @@ struct InboxView: View {
         draftShowThumbRail = prefs.showThumbRail
         draftRailSide = prefs.preferredRailSide
         draftDictationBackendMode = prefs.dictationBackendMode
-        draftLocalWhisperModel = prefs.localWhisperModel
         draftAudioInput = prefs.dictationAudioInput
         audioInputManager.refreshAvailableInputs(probeMode: .ifEmpty)
-        Task { await whisperEngine.refreshInventory() }
     }
 
     private func saveSettingsDraft() {
@@ -2331,23 +2307,13 @@ struct InboxView: View {
             showReadingGuide: draftShowReadingGuide,
             showDecisionControls: draftShowDecisionControls,
             dictationBackendMode: draftDictationBackendMode,
-            localWhisperModel: draftLocalWhisperModel,
             dictationAudioInput: draftAudioInput
         )
         ReaderPreferencesStore.save(updatedPreferences)
         audioInputManager.syncFromPreferences()
         savedDefaultFontSizePt = updatedPreferences.defaultFontSizePt
-        savedDictationBackendMode = updatedPreferences.dictationBackendMode
-        savedLocalWhisperModel = updatedPreferences.localWhisperModel
         preferencesVersion += 1
         showSettings = false
-
-        if updatedPreferences.dictationBackendMode == .serverWhisper {
-            whisperEngine.unloadModel()
-        } else if let activeModel = whisperEngine.phase.activeModel,
-                  activeModel != updatedPreferences.localWhisperModel {
-            whisperEngine.unloadModel()
-        }
 
         if serverChanged {
             activeTarget = nil
@@ -2366,103 +2332,6 @@ struct InboxView: View {
             queueMutationGeneration += 1
             queueState = ReviewQueueStore.load(for: serverURL)
             reviews = LocalSnapshotCache.shared.loadReviews(for: serverURL) ?? []
-        }
-    }
-
-    private var shouldShowInboxWhisperBanner: Bool {
-        guard savedDictationBackendMode == .onDeviceWhisper else { return false }
-        if !whisperEngine.isDownloaded(savedLocalWhisperModel) {
-            return true
-        }
-        switch whisperEngine.phase {
-        case let .downloading(active, _) where active == savedLocalWhisperModel,
-             let .specializing(active) where active == savedLocalWhisperModel,
-             let .failed(active, _) where active == savedLocalWhisperModel:
-            return true
-        default:
-            return false
-        }
-    }
-
-    @ViewBuilder
-    private func settingsWhisperModelStatusRow(for model: LocalWhisperModel) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                if case let .ready(active) = whisperEngine.phase, active == model {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                } else if case let .failed(active, _) = whisperEngine.phase, active == model {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                } else if !(whisperEngine.phase.isBusy && whisperEngine.phase.activeModel == model) && whisperEngine.crashRecord(for: model) != nil {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                } else if whisperEngine.isDownloaded(model) {
-                    Image(systemName: "internaldrive.fill")
-                        .foregroundStyle(.cyan)
-                } else {
-                    Image(systemName: "icloud.and.arrow.down")
-                        .foregroundStyle(.secondary)
-                }
-                Text(whisperEngine.statusSummary(for: model))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if case let .downloading(active, progress) = whisperEngine.phase, active == model {
-                ProgressView(value: progress)
-                    .tint(.cyan)
-            } else if case let .specializing(active) = whisperEngine.phase, active == model {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Compiling CoreML model for iPad Neural Engine...")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            } else if case let .loading(active) = whisperEngine.phase, active == model {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Loading model into memory...")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-
-        if case let .downloading(active, _) = whisperEngine.phase, active == model {
-            Button("Cancel Download", role: .destructive) {
-                whisperEngine.cancelActivePreparation()
-            }
-            .accessibilityIdentifier("revue.settings.cancelWhisperDownloadButton")
-        } else if case let .specializing(active) = whisperEngine.phase, active == model {
-            Button("Cancel", role: .destructive) {
-                whisperEngine.cancelActivePreparation()
-            }
-        } else if case let .loading(active) = whisperEngine.phase, active == model {
-            Button("Cancel Loading", role: .destructive) {
-                whisperEngine.cancelActivePreparation()
-            }
-        } else if whisperEngine.isDownloaded(model) {
-            if !whisperEngine.isReady(model) {
-                Button(whisperEngine.crashRecord(for: model) != nil ? "Retry \(model.shortName) on iPad" : "Load into Memory Now") {
-                    whisperEngine.startDownloadAndLoad(model: model)
-                }
-                .tint(.cyan)
-            }
-            Button("Delete \(model.shortName) from iPad", role: .destructive) {
-                Task { await whisperEngine.deleteDownloadedModel(model) }
-            }
-            .accessibilityIdentifier("revue.settings.deleteWhisperModelButton")
-        } else {
-            Button {
-                whisperEngine.startDownloadAndLoad(model: model)
-            } label: {
-                Label("Download \(model.shortName) (\(model.approxSizeLabel))", systemImage: "arrow.down.circle.fill")
-            }
-            .tint(.cyan)
-            .accessibilityIdentifier("revue.settings.downloadWhisperModelButton")
         }
     }
 

@@ -2,7 +2,7 @@ import RevueCore
 import SwiftUI
 
 /// Right-pane T3-Code obsidian canvas shown in the Reviews tab when no diff is currently open.
-/// Surfaces the ordered Review Queue ("Up Next"), active Whisper setup prompts, server status,
+/// Surfaces the ordered Review Queue ("Up Next"), server status,
 /// and the bundled offline `btcd` fixture so starting or resuming a review takes one tap.
 @MainActor
 struct ReviewOverviewPane: View {
@@ -16,9 +16,6 @@ struct ReviewOverviewPane: View {
     var queueBadgeCount: Int = 0
     var companionMode: CompanionThreadMode = .hidden
     var hasUnsentThreadDraft: Bool = false
-    let showWhisperBanner: Bool
-    let localWhisperModel: LocalWhisperModel
-    @ObservedObject var whisperEngine: LocalWhisperEngine
 
     let onToggleSidebar: @MainActor () -> Void
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
@@ -41,10 +38,6 @@ struct ReviewOverviewPane: View {
                 VStack(alignment: .leading, spacing: 18) {
                     if let errorMessage, !errorMessage.isEmpty {
                         errorCard(errorMessage)
-                    }
-
-                    if showWhisperBanner {
-                        whisperBannerCard
                     }
 
                     heroSection
@@ -388,7 +381,7 @@ struct ReviewOverviewPane: View {
         }
     }
 
-    // MARK: - Error & Whisper Cards
+    // MARK: - Error Card
 
     private func errorCard(_ message: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
@@ -411,134 +404,6 @@ struct ReviewOverviewPane: View {
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(T3QueuePalette.queuedAmber.opacity(0.32), lineWidth: 1)
-        )
-    }
-
-    private var whisperBannerCard: some View {
-        let model = localWhisperModel
-        return VStack(alignment: .leading, spacing: 8) {
-            switch whisperEngine.phase {
-            case let .downloading(active, progress) where active == model:
-                HStack {
-                    Text("Downloading \(model.shortName)...")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(T3QueuePalette.textPrimary)
-                    Spacer()
-                    Text("\(Int((progress * 100).rounded()))%")
-                        .font(.system(.caption, design: .monospaced).weight(.semibold))
-                        .foregroundStyle(T3QueuePalette.accentBlue)
-                }
-                ProgressView(value: progress)
-                    .tint(T3QueuePalette.accentBlue)
-                HStack {
-                    Text("One-time download · uses server Whisper until ready")
-                        .font(.caption2)
-                        .foregroundStyle(T3QueuePalette.textSecondary)
-                    Spacer()
-                    Button("Cancel", role: .destructive) {
-                        whisperEngine.cancelActivePreparation()
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption.weight(.semibold))
-                }
-
-            case let .specializing(active) where active == model:
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .tint(T3QueuePalette.accentBlue)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Optimizing \(model.shortName) for Neural Engine...")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(T3QueuePalette.textPrimary)
-                        Text("One-time CoreML compilation on this iPad")
-                            .font(.caption2)
-                            .foregroundStyle(T3QueuePalette.textSecondary)
-                    }
-                    Spacer()
-                    Button("Cancel", role: .destructive) {
-                        whisperEngine.cancelActivePreparation()
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption.weight(.semibold))
-                }
-
-            case let .loading(active) where active == model:
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .tint(T3QueuePalette.accentBlue)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Loading \(model.shortName) into iPad memory...")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(T3QueuePalette.textPrimary)
-                        Text("Using server Whisper until ready")
-                            .font(.caption2)
-                            .foregroundStyle(T3QueuePalette.textSecondary)
-                    }
-                    Spacer()
-                    Button("Cancel", role: .destructive) {
-                        whisperEngine.cancelActivePreparation()
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption.weight(.semibold))
-                }
-
-            case let .failed(active, message) where active == model:
-                Text("Failed to prepare \(model.shortName): \(message)")
-                    .font(.caption)
-                    .foregroundStyle(T3QueuePalette.queuedAmber)
-                Button {
-                    whisperEngine.startDownloadAndLoad(model: model)
-                } label: {
-                    Label(
-                        whisperEngine.isDownloaded(model) ? "Retry Loading \(model.shortName)" : "Retry Download (\(model.approxSizeLabel))",
-                        systemImage: "arrow.clockwise"
-                    )
-                    .font(.subheadline.weight(.semibold))
-                }
-                .buttonStyle(.borderless)
-                .tint(T3QueuePalette.accentBlue)
-
-            default:
-                if let crash = whisperEngine.crashRecord(for: model) {
-                    Text("On-device \(model.shortName) paused after an earlier crash during \(crash.operation.displayLabel) — using server Whisper.")
-                        .font(.caption)
-                        .foregroundStyle(T3QueuePalette.queuedAmber)
-                    Button {
-                        whisperEngine.startDownloadAndLoad(model: model)
-                    } label: {
-                        Label("Retry \(model.shortName)", systemImage: "arrow.clockwise")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .buttonStyle(.borderless)
-                    .tint(T3QueuePalette.accentBlue)
-                } else {
-                    HStack(alignment: .center, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Download \(model.shortName) (\(model.approxSizeLabel))")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(T3QueuePalette.textPrimary)
-                            Text("One-time download for fast local dictation on iPad. Uses server Whisper until ready.")
-                                .font(.caption2)
-                                .foregroundStyle(T3QueuePalette.textSecondary)
-                        }
-                        Spacer()
-                        Button("Download") {
-                            whisperEngine.startDownloadAndLoad(model: model)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(T3QueuePalette.accentBlue)
-                        .controlSize(.small)
-                        .accessibilityIdentifier("revue.inbox.downloadWhisperButton")
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .background(T3QueuePalette.elevatedSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .stroke(T3QueuePalette.border, lineWidth: 1)
         )
     }
 }

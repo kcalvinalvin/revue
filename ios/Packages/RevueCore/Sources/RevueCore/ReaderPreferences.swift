@@ -30,11 +30,8 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
     /// Whether Approve / Reject (and Push) decision controls are shown in the reader bottom toolbar (off by default).
     public var showDecisionControls: Bool
 
-    /// Where Whisper speech-to-text runs (on-device WhisperKit by default, or `revued` server).
+    /// Where speech-to-text runs (on-device Apple Speech by default, or `revued` server Whisper).
     public var dictationBackendMode: DictationBackendMode
-
-    /// On-device WhisperKit CoreML model variant (defaults to Large v3 Turbo ~632 MB).
-    public var localWhisperModel: LocalWhisperModel
 
     /// Preferred audio input source for voice dictation, or `nil` for Automatic (System Default).
     public var dictationAudioInput: DictationAudioInputSelection?
@@ -48,8 +45,7 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
         preferredRailSide: RailSide? = nil,
         showReadingGuide: Bool = false,
         showDecisionControls: Bool = false,
-        dictationBackendMode: DictationBackendMode = .onDeviceWhisper,
-        localWhisperModel: LocalWhisperModel = .defaultModel,
+        dictationBackendMode: DictationBackendMode = .onDeviceAppleSpeech,
         dictationAudioInput: DictationAudioInputSelection? = nil
     ) {
         self.defaultFontSizePt = defaultFontSizePt.map { Self.clampFontSize($0) }
@@ -62,7 +58,6 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
         self.showReadingGuide = showReadingGuide
         self.showDecisionControls = showDecisionControls
         self.dictationBackendMode = dictationBackendMode
-        self.localWhisperModel = localWhisperModel
         self.dictationAudioInput = dictationAudioInput
     }
 
@@ -82,8 +77,6 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
         self.showDecisionControls = try c.decodeIfPresent(Bool.self, forKey: .showDecisionControls) ?? false
         let rawDictationMode = try c.decodeIfPresent(String.self, forKey: .dictationBackendMode)
         self.dictationBackendMode = DictationBackendMode.normalized(rawDictationMode)
-        let rawLocalModel = try c.decodeIfPresent(String.self, forKey: .localWhisperModel)
-        self.localWhisperModel = LocalWhisperModel.normalized(rawLocalModel)
         self.dictationAudioInput = try? c.decodeIfPresent(DictationAudioInputSelection.self, forKey: .dictationAudioInput)
     }
 

@@ -4,7 +4,7 @@ import UIKit
 
 /// T3-Code-style thread detail pane for a `WorkSession`:
 /// matches `T3NewThreadPane`'s top bar, obsidian canvas, open Markdown output,
-/// sleek queued follow-up tray, and rounded bottom prompt composer with Whisper dictation.
+/// sleek queued follow-up tray, and rounded bottom prompt composer with voice dictation.
 @MainActor
 struct WorkSessionDetailView: View {
     let initialSession: WorkSession
@@ -1150,8 +1150,6 @@ struct WorkSessionDetailView: View {
             }
             .padding(.horizontal, 18)
         }
-
-        WhisperDownloadProgressStrip(horizontalPadding: 18)
 
         if let err = speech.errorMessage, !err.isEmpty {
             Text(err)

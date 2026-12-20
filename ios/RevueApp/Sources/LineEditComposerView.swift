@@ -276,12 +276,12 @@ struct LineEditComposerView: View {
                             speech.isRecording
                                 ? "Listening — Tap to Transcribe"
                                 : (speech.isTranscribing
-                                    ? "Transcribing with Whisper..."
-                                    : (speech.isStarting ? "Starting Microphone..." : "Dictate Instruction (Whisper)"))
+                                    ? "Transcribing..."
+                                    : (speech.isStarting ? "Starting Microphone..." : "Dictate Instruction"))
                         )
                         .font(.system(.subheadline, design: .rounded).weight(.bold))
                         if speech.isRecording {
-                            Text("Speak naturally; tap again to transcribe with code symbols")
+                            Text("Speak naturally; tap again to transcribe")
                                 .font(.caption2)
                                 .opacity(0.9)
                         } else if speech.isTranscribing {
@@ -330,7 +330,6 @@ struct LineEditComposerView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            WhisperDownloadProgressStrip()
             if let err = speech.errorMessage, !err.isEmpty {
                 Text(err)
                     .font(.caption)
