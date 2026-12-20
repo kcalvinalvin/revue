@@ -530,25 +530,29 @@ final class SpeechDictationController: ObservableObject {
                     // so transcription starts immediately when the user taps Stop.
                     isPreparingAppleSpeechAsset = true
                     let candidates = AppleSpeechEngine.defaultCandidateLocales()
-                    appleSpeechPrepareTask = Task.detached(priority: .userInitiated) { [weak self] in
-                        defer {
-                            Task { @MainActor [weak self] in
-                                guard let self, self.attemptID == attempt else { return }
-                                self.isPreparingAppleSpeechAsset = false
-                                self.isDownloadingAppleSpeechAsset = false
+                    let onPrepareFinished: @Sendable () -> Void = { [weak self] in
+                        guard let self else { return }
+                        Task { @MainActor in
+                            guard self.attemptID == attempt else { return }
+                            self.isPreparingAppleSpeechAsset = false
+                            self.isDownloadingAppleSpeechAsset = false
+                        }
+                    }
+                    let onAssetDownloadStarted: @Sendable () -> Void = { [weak self] in
+                        guard let self else { return }
+                        Task { @MainActor in
+                            guard self.attemptID == attempt, self.isPreparingAppleSpeechAsset else { return }
+                            self.isDownloadingAppleSpeechAsset = true
+                            if self.isTranscribing {
+                                self.statusMessage = "Downloading Apple Speech asset (one-time)..."
                             }
                         }
+                    }
+                    appleSpeechPrepareTask = Task.detached(priority: .userInitiated) {
+                        defer { onPrepareFinished() }
                         return try await AppleSpeechEngine.prepare(
                             candidateLocales: candidates,
-                            onAssetDownloadStarted: {
-                                Task { @MainActor [weak self] in
-                                    guard let self, self.attemptID == attempt, self.isPreparingAppleSpeechAsset else { return }
-                                    self.isDownloadingAppleSpeechAsset = true
-                                    if self.isTranscribing {
-                                        self.statusMessage = "Downloading Apple Speech asset (one-time)..."
-                                    }
-                                }
-                            }
+                            onAssetDownloadStarted: onAssetDownloadStarted
                         )
                     }
                 }
@@ -659,6 +663,18 @@ final class SpeechDictationController: ObservableObject {
             statusMessage = "Transcribing via server Whisper..."
         }
 
+        let onAppleSpeechStatus: @Sendable (String) -> Void = { [weak self] nextStatus in
+            guard let self else { return }
+            Task { @MainActor in
+                guard self.attemptID == capturedAttempt, self.isTranscribing else { return }
+                if !nextStatus.hasPrefix("Downloading") {
+                    self.isPreparingAppleSpeechAsset = false
+                    self.isDownloadingAppleSpeechAsset = false
+                }
+                self.statusMessage = nextStatus
+            }
+        }
+
         transcribeTask?.cancel()
         transcribeTask = Task { [weak self] in
             defer { try? FileManager.default.removeItem(at: clip.url) }
@@ -671,16 +687,7 @@ final class SpeechDictationController: ObservableObject {
                         url: clip.url,
                         prepareTask: prepareTask,
                         contextualStrings: hints,
-                        onStatus: { nextStatus in
-                            Task { @MainActor [weak self] in
-                                guard let self, self.attemptID == capturedAttempt, self.isTranscribing else { return }
-                                if !nextStatus.hasPrefix("Downloading") {
-                                    self.isPreparingAppleSpeechAsset = false
-                                    self.isDownloadingAppleSpeechAsset = false
-                                }
-                                self.statusMessage = nextStatus
-                            }
-                        }
+                        onStatus: onAppleSpeechStatus
                     )
                     guard !Task.isCancelled, let self, self.attemptID == capturedAttempt else { return }
 
