@@ -630,9 +630,13 @@ struct FileReaderPane: View {
     let isSidebarVisible: Bool
     let isReviewActionBusy: Bool
     var queueBadgeCount: Int = 0
+    var companionMode: CompanionThreadMode = .hidden
+    var hasUnsentThreadDraft: Bool = false
 
     let onToggleSidebar: @MainActor () -> Void
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
+    var onToggleCompanionThread: (@MainActor () -> Void)? = nil
+    var onOpenNewCompanionThread: (@MainActor () -> Void)? = nil
     let onRefresh: @MainActor () -> Void
     let onLoadMoreLines: @MainActor () -> Void
     let onRevealContainingFolder: @MainActor () -> Void
@@ -771,6 +775,22 @@ struct FileReaderPane: View {
                     }
                 }
                 .accessibilityLabel("Find in File")
+            }
+
+            if let onToggleCompanionThread {
+                let openFullThreads: (@MainActor () -> Void)? = {
+                    guard let selectTab = onSelectWorkspaceTab else { return nil }
+                    return { @MainActor in selectTab(.threads) }
+                }()
+                T3CompanionThreadToggleButton(
+                    companionMode: companionMode,
+                    badgeCount: queueBadgeCount,
+                    hasLinkedThread: false,
+                    hasUnsentDraft: hasUnsentThreadDraft,
+                    onTap: onToggleCompanionThread,
+                    onOpenFullThreads: openFullThreads,
+                    onNewThread: onOpenNewCompanionThread
+                )
             }
 
             if !file.isBinary && !file.isImage {

@@ -18,6 +18,7 @@ struct T3NewThreadPane: View {
     let activeCount: Int
     let queuedCount: Int
     let isSidebarVisible: Bool
+    var isCompanionMode: Bool = false
     var isVisibleInTab: Bool = true
     var queueBadgeCount: Int = 0
 
@@ -38,6 +39,7 @@ struct T3NewThreadPane: View {
     let submitError: String?
     let onToggleSidebar: @MainActor () -> Void
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
+    var onDockOverCode: (@MainActor () -> Void)? = nil
     var onModelSelectionChanged: (@MainActor (String, String, String) -> Void)? = nil
     let onOpenRepoPicker: @MainActor () -> Void
     let onOpenBranchOptions: @MainActor () -> Void
@@ -112,8 +114,14 @@ struct T3NewThreadPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            topHeaderBar
-            centerHeroArea
+            if !isCompanionMode {
+                topHeaderBar
+            }
+            if isCompanionMode {
+                companionHeroArea
+            } else {
+                centerHeroArea
+            }
             bottomComposerSection
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -152,6 +160,30 @@ struct T3NewThreadPane: View {
             Spacer(minLength: 8)
 
             HStack(spacing: 0) {
+                if let onDockOverCode {
+                    Button {
+                        onDockOverCode()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "rectangle.righthalf.inset.filled")
+                                .font(.system(size: 13.5, weight: .medium))
+                            Text("Code")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(T3QueuePalette.textPrimary)
+                        .padding(.horizontal, 11)
+                        .frame(height: 36)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dock New Thread Alongside Code")
+                    .accessibilityIdentifier("revue.newSession.dockOverCodeButton")
+
+                    Rectangle()
+                        .fill(T3QueuePalette.hairline)
+                        .frame(width: 1, height: 18)
+                }
+
                 Button {
                     onOpenBranchOptions()
                 } label: {
@@ -195,6 +227,115 @@ struct T3NewThreadPane: View {
         .padding(.horizontal, 14)
         .padding(.top, 10)
         .padding(.bottom, 8)
+    }
+
+    // MARK: - Companion Compact Hero
+
+    private var companionHeroArea: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Button {
+                        onOpenRepoPicker()
+                    } label: {
+                        HStack(spacing: 6) {
+                            T3RepoMonogramBadge(
+                                name: selectedRepo?.displayName ?? "Revue",
+                                colorKey: selectedRepo?.path ?? "new-thread",
+                                size: 20
+                            )
+                            Text(selectedRepo?.displayName ?? (isLoadingRepos ? "Loading..." : "Select repo"))
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(T3QueuePalette.textPrimary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(T3QueuePalette.textTertiary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(T3QueuePalette.elevatedSurface)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(T3QueuePalette.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        onOpenBranchOptions()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(branchControlLabel)
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(
+                            (!trimmedBranch.isEmpty || !trimmedTitle.isEmpty)
+                                ? T3QueuePalette.accentBlue
+                                : T3QueuePalette.textSecondary
+                        )
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(T3QueuePalette.elevatedSurface)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(T3QueuePalette.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 0)
+                }
+
+                if !trimmedTitle.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "tag")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(trimmedTitle)
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                        Button {
+                            titleText = ""
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(T3QueuePalette.elevatedSurface)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(T3QueuePalette.border, lineWidth: 1))
+                }
+
+                if let submitError, !submitError.isEmpty {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(T3QueuePalette.errorRed)
+                        Text(submitError)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(T3QueuePalette.errorRed)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(T3QueuePalette.errorRed.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                Text("Queue a new thread while keeping your code right beside you, or tap Quote in any code peek card.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(T3QueuePalette.textSecondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Center Hero

@@ -6214,6 +6214,273 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(clearedWhenBluetoothDisconnected.map(\.uid), [builtIn.uid])
     }
 
+    func testCompanionThreadLayoutBreakpointsDetentsRotationAndRightEdgeSwipe() {
+        // 1. iPad mini portrait (756 x 1158) uses overlay sheet; landscape (1158 x 756) uses side-by-side split.
+        XCTAssertFalse(CompanionThreadLayout.isSplitLayout(forWidth: 756))
+        XCTAssertEqual(CompanionThreadLayout.defaultOpenMode(forWidth: 756), .half)
+        XCTAssertTrue(CompanionThreadLayout.isSplitLayout(forWidth: 1158))
+        XCTAssertEqual(CompanionThreadLayout.defaultOpenMode(forWidth: 1158), .split)
+
+        // 2. Portrait half-sheet leaves at least minVisibleCodeAboveHalfSheet of live code above it.
+        let portraitH = 1158.0
+        let halfH = CompanionThreadLayout.sheetHeight(forContainerHeight: portraitH, mode: .half)
+        let expandedH = CompanionThreadLayout.sheetHeight(forContainerHeight: portraitH, mode: .expanded)
+        XCTAssertGreaterThanOrEqual(halfH, CompanionThreadLayout.minHalfSheetHeight)
+        XCTAssertGreaterThanOrEqual(portraitH - halfH, CompanionThreadLayout.minVisibleCodeAboveHalfSheet)
+        XCTAssertGreaterThan(expandedH, halfH + 200)
+        XCTAssertEqual(CompanionThreadLayout.sheetHeight(forContainerHeight: portraitH, mode: .minimized), 0)
+        XCTAssertEqual(CompanionThreadLayout.sheetHeight(forContainerHeight: portraitH, mode: .split), 0)
+
+        // 3. Landscape split pane width clamping guarantees code always keeps >= 46% width.
+        let defaultSplit = CompanionThreadLayout.splitPaneWidth(forTotalWidth: 1158)
+        XCTAssertGreaterThanOrEqual(defaultSplit, CompanionThreadLayout.minSplitPaneWidth)
+        XCTAssertLessThanOrEqual(defaultSplit, 500)
+        XCTAssertEqual(
+            CompanionThreadLayout.splitPaneWidth(forTotalWidth: 1158, preferredWidth: 120),
+            CompanionThreadLayout.minSplitPaneWidth
+        )
+        XCTAssertLessThanOrEqual(
+            CompanionThreadLayout.splitPaneWidth(forTotalWidth: 920, preferredWidth: 800),
+            920 * CompanionThreadLayout.maxSplitWidthFraction + 0.01
+        )
+
+        // 4. Rotation smoothly adapts .half/.expanded <-> .split while preserving .hidden & .minimized.
+        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .half, newWidth: 1158), .split)
+        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .expanded, newWidth: 1158), .split)
+        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .split, newWidth: 756), .half)
+        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .minimized, newWidth: 1158), .minimized)
+        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .hidden, newWidth: 1158), .hidden)
+
+        // 5. Portrait drag-handle detent snap physics.
+        XCTAssertEqual(
+            CompanionThreadLayout.resolveSheetDragEnd(
+                currentMode: .half,
+                dragTranslationY: 40,
+                velocityY: 650,
+                containerHeight: portraitH
+            ),
+            .minimized
+        )
+        XCTAssertEqual(
+            CompanionThreadLayout.resolveSheetDragEnd(
+                currentMode: .expanded,
+                dragTranslationY: 80,
+                velocityY: 650,
+                containerHeight: portraitH
+            ),
+            .half
+        )
+        XCTAssertEqual(
+            CompanionThreadLayout.resolveSheetDragEnd(
+                currentMode: .expanded,
+                dragTranslationY: 340,
+                velocityY: 700,
+                containerHeight: portraitH
+            ),
+            .minimized
+        )
+        XCTAssertEqual(
+            CompanionThreadLayout.resolveSheetDragEnd(
+                currentMode: .half,
+                dragTranslationY: -60,
+                velocityY: -650,
+                containerHeight: portraitH
+            ),
+            .expanded
+        )
+        XCTAssertEqual(
+            CompanionThreadLayout.resolveSheetDragEnd(
+                currentMode: .half,
+                dragTranslationY: 15,
+                velocityY: 10,
+                containerHeight: portraitH
+            ),
+            .half
+        )
+
+        // 6. Right-edge inward pan accepts leftward horizontal drags and rejects rightward/vertical drags.
+        XCTAssertTrue(CompanionThreadLayout.shouldBeginRightEdgeOpenPan(
+            translationX: 0, translationY: 0, velocityX: 0, velocityY: 0
+        ))
+        XCTAssertTrue(CompanionThreadLayout.shouldBeginRightEdgeOpenPan(
+            translationX: -24, translationY: 8, velocityX: -300, velocityY: 40
+        ))
+        XCTAssertFalse(CompanionThreadLayout.shouldBeginRightEdgeOpenPan(
+            translationX: 20, translationY: 2, velocityX: 250, velocityY: 0
+        ))
+        XCTAssertFalse(CompanionThreadLayout.shouldBeginRightEdgeOpenPan(
+            translationX: -8, translationY: 32, velocityX: -60, velocityY: 280
+        ))
+    }
+
+    func testThreadReviewLinkerPrioritySelectionQuoteFormattingAndLosslessSwitchPolicy() {
+        func makeSession(
+            id: String,
+            repoPath: String,
+            worktreePath: String? = nil,
+            branch: String? = nil,
+            reviewId: String? = nil,
+            status: String = "completed",
+            settled: Bool = false,
+            updatedAt: String = "2026-12-20T09:00:00Z"
+        ) -> WorkSession {
+            WorkSession(
+                id: id,
+                title: "Session \(id)",
+                repoPath: repoPath,
+                repoName: "utreexod",
+                repoDisplayName: "utreexod",
+                workspaceMode: worktreePath == nil ? "local" : "worktree",
+                baseRef: "origin/master",
+                branch: branch,
+                worktreePath: worktreePath,
+                reviewId: reviewId,
+                backend: "agy",
+                status: status,
+                settled: settled,
+                createdAt: "2026-12-20T08:00:00Z",
+                updatedAt: updatedAt
+            )
+        }
+
+        let review = ReviewContextSnapshot(
+            reviewId: "rev-42",
+            repoName: "utreexod",
+            repoPath: "/home/calvin/utreexod/",
+            branch: "feat/fast-sync",
+            baseRef: "origin/master"
+        )
+
+        let branchMatch = makeSession(
+            id: "s-branch",
+            repoPath: "/home/calvin/utreexod",
+            branch: "feat/fast-sync",
+            status: "running",
+            updatedAt: "2026-12-20T09:30:00Z"
+        )
+        let worktreeMatch = makeSession(
+            id: "s-wt",
+            repoPath: "/home/calvin/other",
+            worktreePath: "/home/calvin/utreexod",
+            branch: "other",
+            updatedAt: "2026-12-20T09:10:00Z"
+        )
+        let exactCompleted = makeSession(
+            id: "s-exact-done",
+            repoPath: "/home/calvin/utreexod",
+            reviewId: "rev-42",
+            status: "completed",
+            updatedAt: "2026-12-20T09:20:00Z"
+        )
+        let exactRunning = makeSession(
+            id: "s-exact-run",
+            repoPath: "/home/calvin/utreexod",
+            reviewId: "rev-42",
+            status: "running",
+            updatedAt: "2026-12-20T09:05:00Z"
+        )
+        let unrelated = makeSession(
+            id: "s-unrelated",
+            repoPath: "/home/calvin/btcd",
+            branch: "other",
+            reviewId: "rev-99",
+            status: "running",
+            updatedAt: "2026-12-20T09:40:00Z"
+        )
+
+        let all = [unrelated, branchMatch, worktreeMatch, exactCompleted, exactRunning]
+        let linked = ThreadReviewLinker.linkedSessions(for: review, in: all)
+        XCTAssertEqual(linked.map(\.id), ["s-exact-run", "s-exact-done", "s-wt", "s-branch"])
+        XCTAssertEqual(ThreadReviewLinker.preferredLinkedSession(for: review, in: all)?.id, "s-exact-run")
+
+        // Recommended selection on open:
+        // a) Never clobbers an unsent New Thread draft.
+        XCTAssertEqual(
+            ThreadReviewLinker.recommendedSelectionOnOpen(
+                currentSelection: .newThread,
+                hasManualOverrideForCurrentReview: false,
+                activeReview: review,
+                sessions: all,
+                hasUnsentNewThreadDraft: true
+            ),
+            .newThread
+        )
+        // b) Auto-selects linked session on fresh open.
+        XCTAssertEqual(
+            ThreadReviewLinker.recommendedSelectionOnOpen(
+                currentSelection: .session("s-unrelated"),
+                hasManualOverrideForCurrentReview: false,
+                activeReview: review,
+                sessions: all,
+                hasUnsentNewThreadDraft: false
+            ),
+            .session("s-exact-run")
+        )
+        // c) Respects explicit manual selection made while staying on the same review.
+        XCTAssertEqual(
+            ThreadReviewLinker.recommendedSelectionOnOpen(
+                currentSelection: .session("s-unrelated"),
+                hasManualOverrideForCurrentReview: true,
+                activeReview: review,
+                sessions: all,
+                hasUnsentNewThreadDraft: false
+            ),
+            .session("s-unrelated")
+        )
+
+        // Code quote formatting and appending.
+        XCTAssertEqual(
+            ThreadReviewLinker.formatCodeQuote(filePath: "blockchain/process.go", line: 412, symbol: "checkBlockSanity"),
+            "`blockchain/process.go:412` (`checkBlockSanity`)"
+        )
+        XCTAssertEqual(
+            ThreadReviewLinker.formatCodeQuote(filePath: "blockchain/process.go", line: 412, symbol: nil),
+            "`blockchain/process.go:412`"
+        )
+        XCTAssertEqual(
+            ThreadReviewLinker.formatCodeQuote(filePath: "", line: nil, symbol: "checkBlockSanity"),
+            "`checkBlockSanity`"
+        )
+        XCTAssertEqual(
+            ThreadReviewLinker.appendCodeQuote("`foo.go:10`", to: ""),
+            "`foo.go:10` "
+        )
+        XCTAssertEqual(
+            ThreadReviewLinker.appendCodeQuote("`bar.go:22`", to: "Check `foo.go:10`"),
+            "Check `foo.go:10` `bar.go:22` "
+        )
+        XCTAssertEqual(
+            ThreadReviewLinker.appendCodeQuote("`bar.go:22`", to: "Check "),
+            "Check `bar.go:22` "
+        )
+
+        // Lossless review switching policy: never tears down already-open review.
+        XCTAssertEqual(
+            CompanionReviewSwitchPolicy.action(
+                requestedReviewID: "rev-42",
+                activeReviewID: "rev-42",
+                availableReviewIDs: ["rev-42", "rev-99"]
+            ),
+            .keepMountedAndRefresh
+        )
+        XCTAssertEqual(
+            CompanionReviewSwitchPolicy.action(
+                requestedReviewID: "rev-99",
+                activeReviewID: "rev-42",
+                availableReviewIDs: ["rev-42", "rev-99"]
+            ),
+            .selectImmediatelyThenRefresh("rev-99")
+        )
+        XCTAssertEqual(
+            CompanionReviewSwitchPolicy.action(
+                requestedReviewID: "rev-new",
+                activeReviewID: "rev-42",
+                availableReviewIDs: ["rev-42", "rev-99"]
+            ),
+            .fetchThenSelect
+        )
+    }
+
     static var allTests = [
         ("testLeftHandPortraitLayoutMetrics", testLeftHandPortraitLayoutMetrics),
         ("testBTCDFixtureDecodeAndCenterGlyphPickingProperty", testBTCDFixtureDecodeAndCenterGlyphPickingProperty),
@@ -6271,5 +6538,7 @@ final class RevueCoreTests: XCTestCase {
         ("testWholeFileReviewReloadPreservesVisibleCode", testWholeFileReviewReloadPreservesVisibleCode),
         ("testReviewQueueServerSyncMigrationAndParity", testReviewQueueServerSyncMigrationAndParity),
         ("testDictationAudioInputSelectionPersistenceResolutionAndRoutingPolicy", testDictationAudioInputSelectionPersistenceResolutionAndRoutingPolicy),
+        ("testCompanionThreadLayoutBreakpointsDetentsRotationAndRightEdgeSwipe", testCompanionThreadLayoutBreakpointsDetentsRotationAndRightEdgeSwipe),
+        ("testThreadReviewLinkerPrioritySelectionQuoteFormattingAndLosslessSwitchPolicy", testThreadReviewLinkerPrioritySelectionQuoteFormattingAndLosslessSwitchPolicy),
     ]
 }

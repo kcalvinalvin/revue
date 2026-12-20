@@ -35,7 +35,11 @@ struct FilesTabView: View {
     @Binding var serverURL: String
     @Binding var isSidebarVisible: Bool
     var queueBadgeCount: Int = 0
+    var companionMode: CompanionThreadMode = .hidden
+    var hasUnsentThreadDraft: Bool = false
     let onSelectTab: @MainActor (RevueWorkspaceTab) -> Void
+    var onToggleCompanionThread: (@MainActor () -> Void)? = nil
+    var onOpenNewCompanionThread: (@MainActor () -> Void)? = nil
     var isTabActive: Bool = true
     let onOpenReviewById: @MainActor (String) -> Void
 
@@ -51,14 +55,22 @@ struct FilesTabView: View {
         serverURL: Binding<String>,
         isSidebarVisible: Binding<Bool>,
         queueBadgeCount: Int = 0,
+        companionMode: CompanionThreadMode = .hidden,
+        hasUnsentThreadDraft: Bool = false,
         onSelectTab: @escaping @MainActor (RevueWorkspaceTab) -> Void,
+        onToggleCompanionThread: (@MainActor () -> Void)? = nil,
+        onOpenNewCompanionThread: (@MainActor () -> Void)? = nil,
         isTabActive: Bool = true,
         onOpenReviewById: @escaping @MainActor (String) -> Void
     ) {
         _serverURL = serverURL
         _isSidebarVisible = isSidebarVisible
         self.queueBadgeCount = queueBadgeCount
+        self.companionMode = companionMode
+        self.hasUnsentThreadDraft = hasUnsentThreadDraft
         self.onSelectTab = onSelectTab
+        self.onToggleCompanionThread = onToggleCompanionThread
+        self.onOpenNewCompanionThread = onOpenNewCompanionThread
         self.isTabActive = isTabActive
         self.onOpenReviewById = onOpenReviewById
         let initialURL = serverURL.wrappedValue
@@ -1006,8 +1018,12 @@ struct FilesTabView: View {
                 isSidebarVisible: isSidebarVisible,
                 isReviewActionBusy: openFile.gitProject.map { busyReviewRepoPath == $0.repoPath } ?? false,
                 queueBadgeCount: queueBadgeCount,
+                companionMode: companionMode,
+                hasUnsentThreadDraft: hasUnsentThreadDraft,
                 onToggleSidebar: toggleSidebar,
                 onSelectWorkspaceTab: onSelectTab,
+                onToggleCompanionThread: onToggleCompanionThread,
+                onOpenNewCompanionThread: onOpenNewCompanionThread,
                 onRefresh: {
                     Task { await reloadOpenFile() }
                 },
@@ -1169,6 +1185,20 @@ struct FilesTabView: View {
             )
 
             Spacer()
+
+            if let onToggleCompanionThread {
+                T3CompanionThreadToggleButton(
+                    companionMode: companionMode,
+                    badgeCount: queueBadgeCount,
+                    hasLinkedThread: false,
+                    hasUnsentDraft: hasUnsentThreadDraft,
+                    onTap: onToggleCompanionThread,
+                    onOpenFullThreads: {
+                        onSelectTab(.threads)
+                    },
+                    onNewThread: onOpenNewCompanionThread
+                )
+            }
 
             if let parent = listing?.parentPath, !parent.isEmpty {
                 T3CircleIconButton(systemImage: "arrow.turn.left.up", size: 34) {

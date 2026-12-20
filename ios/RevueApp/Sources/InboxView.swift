@@ -39,7 +39,14 @@ struct InboxView: View {
     @Binding var requestedReviewID: String?
     @Binding var isSidebarVisible: Bool
     var queueBadgeCount: Int = 0
+    var companionMode: CompanionThreadMode = .hidden
+    var hasLinkedThreadForActiveReview: Bool = false
+    var hasUnsentThreadDraft: Bool = false
     let onSelectTab: @MainActor (RevueWorkspaceTab) -> Void
+    var onToggleCompanionThread: (@MainActor () -> Void)? = nil
+    var onOpenNewCompanionThread: (@MainActor () -> Void)? = nil
+    var onQuoteInThread: (@MainActor (String) -> Void)? = nil
+    var onActiveReviewContextChanged: (@MainActor (ReviewContextSnapshot?, Bool) -> Void)? = nil
     var isTabActive: Bool = true
     var refreshTick: Int = 0
 
@@ -62,7 +69,14 @@ struct InboxView: View {
         requestedReviewID: Binding<String?>,
         isSidebarVisible: Binding<Bool>,
         queueBadgeCount: Int = 0,
+        companionMode: CompanionThreadMode = .hidden,
+        hasLinkedThreadForActiveReview: Bool = false,
+        hasUnsentThreadDraft: Bool = false,
         onSelectTab: @escaping @MainActor (RevueWorkspaceTab) -> Void,
+        onToggleCompanionThread: (@MainActor () -> Void)? = nil,
+        onOpenNewCompanionThread: (@MainActor () -> Void)? = nil,
+        onQuoteInThread: (@MainActor (String) -> Void)? = nil,
+        onActiveReviewContextChanged: (@MainActor (ReviewContextSnapshot?, Bool) -> Void)? = nil,
         isTabActive: Bool = true,
         refreshTick: Int = 0
     ) {
@@ -70,7 +84,14 @@ struct InboxView: View {
         _requestedReviewID = requestedReviewID
         _isSidebarVisible = isSidebarVisible
         self.queueBadgeCount = queueBadgeCount
+        self.companionMode = companionMode
+        self.hasLinkedThreadForActiveReview = hasLinkedThreadForActiveReview
+        self.hasUnsentThreadDraft = hasUnsentThreadDraft
         self.onSelectTab = onSelectTab
+        self.onToggleCompanionThread = onToggleCompanionThread
+        self.onOpenNewCompanionThread = onOpenNewCompanionThread
+        self.onQuoteInThread = onQuoteInThread
+        self.onActiveReviewContextChanged = onActiveReviewContextChanged
         self.isTabActive = isTabActive
         self.refreshTick = refreshTick
         let initialURL = serverURL.wrappedValue
@@ -365,6 +386,15 @@ struct InboxView: View {
                 if !active {
                     isSearchFocused = false
                 }
+            }
+            .onAppear {
+                notifyActiveReviewContext()
+            }
+            .onChange(of: activeTarget) { _, _ in
+                notifyActiveReviewContext()
+            }
+            .onChange(of: activeLiveReviewSummary) { _, _ in
+                notifyActiveReviewContext()
             }
     }
 
@@ -1358,6 +1388,9 @@ struct InboxView: View {
                 isTabActive: isTabActive,
                 queueItems: embeddedQueueMenuItems,
                 queueBadgeCount: queueBadgeCount,
+                companionThreadMode: companionMode,
+                hasLinkedThread: hasLinkedThreadForActiveReview,
+                hasUnsentThreadDraft: hasUnsentThreadDraft,
                 preferencesVersion: preferencesVersion,
                 observedServerSummary: (latestServerActiveSummary?.id == target.id) ? latestServerActiveSummary : nil,
                 observedServerSummaryVersion: (latestServerActiveSummary?.id == target.id) ? latestServerReviewsVersion : 0,
@@ -1368,6 +1401,9 @@ struct InboxView: View {
                     }
                 },
                 onSelectWorkspaceTab: onSelectTab,
+                onToggleCompanionThread: onToggleCompanionThread,
+                onOpenNewCompanionThread: onOpenNewCompanionThread,
+                onQuoteInThread: onQuoteInThread,
                 onSelectReviewById: { revID in
                     if let match = reviews.first(where: { $0.id == revID }) {
                         selectReview(match, collapseAfterSelect: false)
@@ -1406,6 +1442,8 @@ struct InboxView: View {
                 activeBranches: allActiveBranches,
                 totalReviewCount: reviews.count,
                 queueBadgeCount: queueBadgeCount,
+                companionMode: companionMode,
+                hasUnsentThreadDraft: hasUnsentThreadDraft,
                 showWhisperBanner: shouldShowInboxWhisperBanner,
                 localWhisperModel: savedLocalWhisperModel,
                 whisperEngine: whisperEngine,
@@ -1415,6 +1453,8 @@ struct InboxView: View {
                     }
                 },
                 onSelectWorkspaceTab: onSelectTab,
+                onToggleCompanionThread: onToggleCompanionThread,
+                onOpenNewCompanionThread: onOpenNewCompanionThread,
                 onSelectReview: { rev in
                     selectReview(rev, collapseAfterSelect: false)
                 },
@@ -1717,23 +1757,57 @@ struct InboxView: View {
         }
     }
 
+    private func notifyActiveReviewContext() {
+        let snapshot = activeLiveReviewSummary.map { ReviewContextSnapshot(summary: $0) }
+        onActiveReviewContextChanged?(snapshot, activeTarget != nil)
+    }
+
+    private func ensureReviewQueuedIfNeeded(_ match: ReviewSummary) {
+        if ReviewQueueHelper.isSettled(match, state: queueState) {
+            reopenReview(match, enqueueAtTop: true)
+        } else if !ReviewQueueHelper.isInQueue(match, state: queueState) {
+            enqueueReview(match, atTop: true)
+        }
+    }
+
     private func openRequestedReview(id reviewID: String) async {
         defer { requestedReviewID = nil }
-        let ok = await refreshInbox(silent: true)
-        if let match = reviews.first(where: { $0.id == reviewID }) {
-            if ReviewQueueHelper.isSettled(match, state: queueState) {
-                reopenReview(match, enqueueAtTop: true)
-            } else if !ReviewQueueHelper.isInQueue(match, state: queueState) {
-                enqueueReview(match, atTop: true)
+        let action = CompanionReviewSwitchPolicy.action(
+            requestedReviewID: reviewID,
+            activeReviewID: activeTarget?.liveSummary?.id,
+            availableReviewIDs: reviews.map(\.id)
+        )
+        switch action {
+        case .keepMountedAndRefresh:
+            if let match = reviews.first(where: { $0.id == reviewID }) {
+                ensureReviewQueuedIfNeeded(match)
             }
-            if activeTarget?.id == match.id {
-                activeReviewReloadNonce += 1
+            // Keep the mounted ReviewShellViewController intact (preserving scroll offset,
+            // dive stack, compare mode, and peek card) and trigger a non-destructive refresh.
+            activeReviewRefreshVersion += 1
+            Task { await refreshInbox(silent: true) }
+
+        case let .selectImmediatelyThenRefresh(matchID):
+            if let match = reviews.first(where: { $0.id == matchID }) {
+                ensureReviewQueuedIfNeeded(match)
+                selectReview(match, collapseAfterSelect: false, refreshIfAlreadySelected: false)
             }
-            selectReview(match, collapseAfterSelect: false, refreshIfAlreadySelected: false)
-        } else if ok {
-            openReviewError = "Review branch \(reviewID) is not registered yet. Wait for the worktree to initialize and try again."
-        } else {
-            openReviewError = errorMessage ?? "Unable to reach revued to open branch \(reviewID)."
+            Task { await refreshInbox(silent: true) }
+
+        case .fetchThenSelect:
+            let ok = await refreshInbox(silent: true)
+            if let match = reviews.first(where: { $0.id == reviewID }) {
+                ensureReviewQueuedIfNeeded(match)
+                if activeTarget?.id == match.id {
+                    activeReviewRefreshVersion += 1
+                } else {
+                    selectReview(match, collapseAfterSelect: false, refreshIfAlreadySelected: false)
+                }
+            } else if ok {
+                openReviewError = "Review branch \(reviewID) is not registered yet. Wait for the worktree to initialize and try again."
+            } else {
+                openReviewError = errorMessage ?? "Unable to reach revued to open branch \(reviewID)."
+            }
         }
     }
 
@@ -2434,12 +2508,18 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
     var isTabActive: Bool = true
     var queueItems: [EmbeddedQueueMenuItem] = []
     var queueBadgeCount: Int = 0
+    var companionThreadMode: CompanionThreadMode = .hidden
+    var hasLinkedThread: Bool = false
+    var hasUnsentThreadDraft: Bool = false
     var preferencesVersion: Int = 0
     var observedServerSummary: ReviewSummary? = nil
     var observedServerSummaryVersion: Int = 0
     var manualRefreshVersion: Int = 0
     var onToggleSidebar: (@MainActor () -> Void)? = nil
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
+    var onToggleCompanionThread: (@MainActor () -> Void)? = nil
+    var onOpenNewCompanionThread: (@MainActor () -> Void)? = nil
+    var onQuoteInThread: (@MainActor (String) -> Void)? = nil
     var onSelectReviewById: (@MainActor (String) -> Void)? = nil
     var onNextInQueue: (@MainActor () -> Void)? = nil
     var onMarkDoneAndNext: (@MainActor () -> Void)? = nil
@@ -2457,11 +2537,17 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
             isTabActive: isTabActive,
             queueItems: queueItems,
             queueBadgeCount: queueBadgeCount,
+            companionThreadMode: companionThreadMode,
+            hasLinkedThread: hasLinkedThread,
+            hasUnsentThreadDraft: hasUnsentThreadDraft,
             preferencesVersion: preferencesVersion,
             observedServerSummaryVersion: observedServerSummaryVersion,
             manualRefreshVersion: manualRefreshVersion,
             onToggleSplitSidebar: onToggleSidebar,
             onSelectWorkspaceTab: onSelectWorkspaceTab,
+            onToggleCompanionThread: onToggleCompanionThread,
+            onOpenNewCompanionThread: onOpenNewCompanionThread,
+            onQuoteInThread: onQuoteInThread,
             onSelectReviewById: onSelectReviewById,
             onNextInQueue: onNextInQueue,
             onMarkDoneAndNext: onMarkDoneAndNext,
@@ -2476,12 +2562,18 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
             isTabActive: isTabActive,
             queueItems: queueItems,
             queueBadgeCount: queueBadgeCount,
+            companionThreadMode: companionThreadMode,
+            hasLinkedThread: hasLinkedThread,
+            hasUnsentThreadDraft: hasUnsentThreadDraft,
             preferencesVersion: preferencesVersion,
             observedServerSummary: observedServerSummary,
             observedServerSummaryVersion: observedServerSummaryVersion,
             manualRefreshVersion: manualRefreshVersion,
             onToggleSidebar: onToggleSidebar,
             onSelectWorkspaceTab: onSelectWorkspaceTab,
+            onToggleCompanionThread: onToggleCompanionThread,
+            onOpenNewCompanionThread: onOpenNewCompanionThread,
+            onQuoteInThread: onQuoteInThread,
             onSelectReviewById: onSelectReviewById,
             onNextInQueue: onNextInQueue,
             onMarkDoneAndNext: onMarkDoneAndNext,

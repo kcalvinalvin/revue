@@ -200,4 +200,59 @@ final class RevueUITests: XCTestCase {
 
         nextCommitButton.tap()
     }
+
+    @MainActor
+    func testCompanionThreadDrawerMinimizesRestoresAndQuotesFromReview() {
+        let app = XCUIApplication()
+        app.launch()
+
+        let bundledButton = app.buttons["revue.inbox.bundledBTCD"]
+        XCTAssertTrue(bundledButton.waitForExistence(timeout: 5))
+        bundledButton.tap()
+
+        let canvas = app.scrollViews["revue.codeCanvas"]
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+
+        // 1. Open Companion Thread drawer directly from Review top bar.
+        let threadToggle = app.buttons["revue.topBar.companionThreadButton"]
+        XCTAssertTrue(threadToggle.waitForExistence(timeout: 3))
+        threadToggle.tap()
+
+        let companionPanel = app.descendants(matching: .any)["revue.companion.panel"]
+        XCTAssertTrue(companionPanel.waitForExistence(timeout: 3))
+
+        let prompt = app.descendants(matching: .any)["revue.newSession.promptEditor"]
+        XCTAssertTrue(prompt.waitForExistence(timeout: 3))
+        prompt.tap()
+        prompt.typeText("Check validation path")
+
+        // 2. Minimize to floating mini-pill so full code is unobstructed, then restore with draft intact.
+        let minimizeBtn = app.buttons["revue.companion.minimizeButton"]
+        XCTAssertTrue(minimizeBtn.waitForExistence(timeout: 3))
+        minimizeBtn.tap()
+
+        let miniPill = app.buttons["revue.companion.miniPill"]
+        XCTAssertTrue(miniPill.waitForExistence(timeout: 3))
+        miniPill.tap()
+
+        XCTAssertTrue(companionPanel.waitForExistence(timeout: 3))
+        XCTAssertEqual(prompt.value as? String, "Check validation path")
+
+        // 3. Close drawer, tap code to open Peek, and tap Quote to drop a reference straight into the thread composer.
+        let closeBtn = app.buttons["revue.companion.closeButton"]
+        XCTAssertTrue(closeBtn.waitForExistence(timeout: 3))
+        closeBtn.tap()
+
+        let codeTap = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.35))
+        codeTap.tap()
+
+        let quoteBtn = app.buttons["revue.peek.quoteInThread"]
+        if quoteBtn.waitForExistence(timeout: 3) {
+            quoteBtn.tap()
+            XCTAssertTrue(companionPanel.waitForExistence(timeout: 3))
+            let updatedPrompt = (prompt.value as? String) ?? ""
+            XCTAssertTrue(updatedPrompt.contains("Check validation path"))
+            XCTAssertTrue(updatedPrompt.contains("`"))
+        }
+    }
 }

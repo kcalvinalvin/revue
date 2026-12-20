@@ -14,12 +14,16 @@ struct ReviewOverviewPane: View {
     let activeBranches: [ReviewSummary]
     let totalReviewCount: Int
     var queueBadgeCount: Int = 0
+    var companionMode: CompanionThreadMode = .hidden
+    var hasUnsentThreadDraft: Bool = false
     let showWhisperBanner: Bool
     let localWhisperModel: LocalWhisperModel
     @ObservedObject var whisperEngine: LocalWhisperEngine
 
     let onToggleSidebar: @MainActor () -> Void
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
+    var onToggleCompanionThread: (@MainActor () -> Void)? = nil
+    var onOpenNewCompanionThread: (@MainActor () -> Void)? = nil
     let onSelectReview: @MainActor (ReviewSummary) -> Void
     let onOpenBundledBTCD: @MainActor () -> Void
     let onOpenAddBranch: @MainActor () -> Void
@@ -97,6 +101,22 @@ struct ReviewOverviewPane: View {
             )
 
             Spacer()
+
+            if let onToggleCompanionThread {
+                let openFullThreads: (@MainActor () -> Void)? = {
+                    guard let selectTab = onSelectWorkspaceTab else { return nil }
+                    return { @MainActor in selectTab(.threads) }
+                }()
+                T3CompanionThreadToggleButton(
+                    companionMode: companionMode,
+                    badgeCount: queueBadgeCount,
+                    hasLinkedThread: false,
+                    hasUnsentDraft: hasUnsentThreadDraft,
+                    onTap: onToggleCompanionThread,
+                    onOpenFullThreads: openFullThreads,
+                    onNewThread: onOpenNewCompanionThread
+                )
+            }
 
             T3CircleIconButton(systemImage: "plus", size: 34) {
                 onOpenAddBranch()

@@ -11,7 +11,9 @@ struct WorkSessionDetailView: View {
     let syncedSession: WorkSession
     let api: RevueAPIClient
     let availableBackends: [AgentBackendInfo]
+    @Binding var followUpText: String
     var embeddedInSplitView: Bool = true
+    var isCompanionMode: Bool = false
     var isSidebarVisible: Bool = true
     var isVisibleInTab: Bool = true
     var queueBadgeCount: Int = 0
@@ -21,6 +23,7 @@ struct WorkSessionDetailView: View {
     var canMoveQueueDown: Bool = false
     var onToggleSidebar: (@MainActor () -> Void)? = nil
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
+    var onDockOverCode: (@MainActor () -> Void)? = nil
     var onMoveQueueUp: (@MainActor () -> Void)? = nil
     var onMoveQueueDown: (@MainActor () -> Void)? = nil
     var onEditQueuedSession: (@MainActor (WorkSession) -> Void)? = nil
@@ -39,7 +42,6 @@ struct WorkSessionDetailView: View {
     @StateObject private var speech = SpeechDictationController()
 
     @State private var session: WorkSession
-    @State private var followUpText: String = ""
     @State private var selectedBackend: String = "agy"
     @State private var selectedModel: String = ""
     @State private var selectedEffort: String = ""
@@ -67,7 +69,9 @@ struct WorkSessionDetailView: View {
         syncedSession: WorkSession? = nil,
         api: RevueAPIClient,
         availableBackends: [AgentBackendInfo],
+        followUpText: Binding<String>,
         embeddedInSplitView: Bool = true,
+        isCompanionMode: Bool = false,
         isSidebarVisible: Bool = true,
         isVisibleInTab: Bool = true,
         queueBadgeCount: Int = 0,
@@ -77,6 +81,7 @@ struct WorkSessionDetailView: View {
         canMoveQueueDown: Bool = false,
         onToggleSidebar: (@MainActor () -> Void)? = nil,
         onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil,
+        onDockOverCode: (@MainActor () -> Void)? = nil,
         onMoveQueueUp: (@MainActor () -> Void)? = nil,
         onMoveQueueDown: (@MainActor () -> Void)? = nil,
         onEditQueuedSession: (@MainActor (WorkSession) -> Void)? = nil,
@@ -88,7 +93,9 @@ struct WorkSessionDetailView: View {
         self.syncedSession = syncedSession ?? initialSession
         self.api = api
         self.availableBackends = availableBackends
+        _followUpText = followUpText
         self.embeddedInSplitView = embeddedInSplitView
+        self.isCompanionMode = isCompanionMode
         self.isSidebarVisible = isSidebarVisible
         self.isVisibleInTab = isVisibleInTab
         self.queueBadgeCount = queueBadgeCount
@@ -98,6 +105,7 @@ struct WorkSessionDetailView: View {
         self.canMoveQueueDown = canMoveQueueDown
         self.onToggleSidebar = onToggleSidebar
         self.onSelectWorkspaceTab = onSelectWorkspaceTab
+        self.onDockOverCode = onDockOverCode
         self.onMoveQueueUp = onMoveQueueUp
         self.onMoveQueueDown = onMoveQueueDown
         self.onEditQueuedSession = onEditQueuedSession
@@ -154,7 +162,9 @@ struct WorkSessionDetailView: View {
         let lastNonQueuedID = nonQueued.last?.id
 
         return VStack(spacing: 0) {
-            topHeaderBar
+            if !isCompanionMode {
+                topHeaderBar
+            }
             timelineScrollView(nonQueued: nonQueued, lastNonQueuedID: lastNonQueuedID)
             bottomDock(queued: trayQueued)
         }
@@ -251,6 +261,32 @@ struct WorkSessionDetailView: View {
 
     private var headerActionCapsule: some View {
         HStack(spacing: 0) {
+            if let onDockOverCode {
+                Button {
+                    onDockOverCode()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "rectangle.righthalf.inset.filled")
+                            .font(.system(size: 13.5, weight: .medium))
+                        if !session.canOpenReview {
+                            Text("Code")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                    }
+                    .foregroundStyle(T3QueuePalette.textPrimary)
+                    .padding(.horizontal, session.canOpenReview ? 10 : 11)
+                    .frame(height: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dock Thread Alongside Code")
+                .accessibilityIdentifier("revue.session.dockOverCodeButton")
+
+                Rectangle()
+                    .fill(T3QueuePalette.hairline)
+                    .frame(width: 1, height: 18)
+            }
+
             if session.canOpenReview, let revID = session.reviewId {
                 Button {
                     onOpenReview(revID)

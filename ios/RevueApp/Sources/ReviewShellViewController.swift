@@ -87,12 +87,19 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private var onNextInQueue: (@MainActor () -> Void)?
     private var onMarkDoneAndNext: (@MainActor () -> Void)?
     private var onReviewMutated: (@MainActor () -> Void)?
+    private var companionThreadMode: CompanionThreadMode = .hidden
+    private var hasLinkedThread: Bool = false
+    private var hasUnsentThreadDraft: Bool = false
+    private var onToggleCompanionThread: (@MainActor () -> Void)?
+    private var onOpenNewCompanionThread: (@MainActor () -> Void)?
+    private var onQuoteInThread: (@MainActor (String) -> Void)?
     private var embeddedQueueItems: [EmbeddedQueueMenuItem] = []
     private var queueBadgeCount: Int = 0
     private var appliedPreferencesVersion: Int = 0
     private var appliedObservedServerSummaryVersion: Int = 0
     private var appliedManualRefreshVersion: Int = 0
     private var lastQueueMenuSignature: String = ""
+    private var lastTopThreadSignature: String = ""
 
     private var liveReviewID: String?
     private var liveDetail: ReviewDetail?
@@ -170,6 +177,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
     private let topPushButton = UIButton(type: .system)
     private let topRefreshButton = UIButton(type: .system)
     private let topRefreshSpinner = UIActivityIndicatorView(style: .medium)
+    private let topThreadButton = UIButton(type: .system)
     private let textSizeButton = UIButton(type: .system)
 
     // Contextual sub-bar (visible only in Dive / Whole-File or Compare Mode)
@@ -314,11 +322,17 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         isTabActive: Bool = true,
         queueItems: [EmbeddedQueueMenuItem] = [],
         queueBadgeCount: Int = 0,
+        companionThreadMode: CompanionThreadMode = .hidden,
+        hasLinkedThread: Bool = false,
+        hasUnsentThreadDraft: Bool = false,
         preferencesVersion: Int = 0,
         observedServerSummaryVersion: Int = 0,
         manualRefreshVersion: Int = 0,
         onToggleSplitSidebar: (@MainActor () -> Void)? = nil,
         onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil,
+        onToggleCompanionThread: (@MainActor () -> Void)? = nil,
+        onOpenNewCompanionThread: (@MainActor () -> Void)? = nil,
+        onQuoteInThread: (@MainActor (String) -> Void)? = nil,
         onSelectReviewById: (@MainActor (String) -> Void)? = nil,
         onNextInQueue: (@MainActor () -> Void)? = nil,
         onMarkDoneAndNext: (@MainActor () -> Void)? = nil,
@@ -336,11 +350,17 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         self.isEmbeddedTabActive = isTabActive
         self.embeddedQueueItems = queueItems
         self.queueBadgeCount = queueBadgeCount
+        self.companionThreadMode = companionThreadMode
+        self.hasLinkedThread = hasLinkedThread
+        self.hasUnsentThreadDraft = hasUnsentThreadDraft
         self.appliedPreferencesVersion = preferencesVersion
         self.appliedObservedServerSummaryVersion = observedServerSummaryVersion
         self.appliedManualRefreshVersion = manualRefreshVersion
         self.onToggleSplitSidebar = onToggleSplitSidebar
         self.onSelectWorkspaceTab = onSelectWorkspaceTab
+        self.onToggleCompanionThread = onToggleCompanionThread
+        self.onOpenNewCompanionThread = onOpenNewCompanionThread
+        self.onQuoteInThread = onQuoteInThread
         self.onSelectReviewById = onSelectReviewById
         self.onNextInQueue = onNextInQueue
         self.onMarkDoneAndNext = onMarkDoneAndNext
@@ -425,24 +445,42 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         isTabActive: Bool,
         queueItems: [EmbeddedQueueMenuItem],
         queueBadgeCount: Int = 0,
+        companionThreadMode: CompanionThreadMode = .hidden,
+        hasLinkedThread: Bool = false,
+        hasUnsentThreadDraft: Bool = false,
         preferencesVersion: Int,
         observedServerSummary: ReviewSummary? = nil,
         observedServerSummaryVersion: Int = 0,
         manualRefreshVersion: Int = 0,
         onToggleSidebar: (@MainActor () -> Void)?,
         onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil,
+        onToggleCompanionThread: (@MainActor () -> Void)? = nil,
+        onOpenNewCompanionThread: (@MainActor () -> Void)? = nil,
+        onQuoteInThread: (@MainActor (String) -> Void)? = nil,
         onSelectReviewById: (@MainActor (String) -> Void)?,
         onNextInQueue: (@MainActor () -> Void)?,
         onMarkDoneAndNext: (@MainActor () -> Void)?,
         onReviewMutated: (@MainActor () -> Void)?
     ) {
         let workspaceChanged = (self.onSelectWorkspaceTab == nil) != (onSelectWorkspaceTab == nil)
+        let companionChanged = (self.companionThreadMode != companionThreadMode)
+            || (self.hasLinkedThread != hasLinkedThread)
+            || (self.hasUnsentThreadDraft != hasUnsentThreadDraft)
+            || ((self.onToggleCompanionThread == nil) != (onToggleCompanionThread == nil))
+            || (self.queueBadgeCount != queueBadgeCount)
+        let quoteAvailabilityChanged = (self.onQuoteInThread == nil) != (onQuoteInThread == nil)
         self.onToggleSplitSidebar = onToggleSidebar
         self.onSelectWorkspaceTab = onSelectWorkspaceTab
+        self.onToggleCompanionThread = onToggleCompanionThread
+        self.onOpenNewCompanionThread = onOpenNewCompanionThread
+        self.onQuoteInThread = onQuoteInThread
         self.onSelectReviewById = onSelectReviewById
         self.onNextInQueue = onNextInQueue
         self.onMarkDoneAndNext = onMarkDoneAndNext
         self.onReviewMutated = onReviewMutated
+        self.companionThreadMode = companionThreadMode
+        self.hasLinkedThread = hasLinkedThread
+        self.hasUnsentThreadDraft = hasUnsentThreadDraft
 
         if self.isSplitSidebarVisible != isSidebarVisible {
             self.isSplitSidebarVisible = isSidebarVisible
@@ -484,6 +522,12 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         self.queueBadgeCount = queueBadgeCount
         if queueChanged || lastQueueMenuSignature.isEmpty {
             updateSplitSidebarQuickMenu()
+        }
+        if companionChanged || lastTopThreadSignature.isEmpty {
+            updateTopThreadButtonAppearance(allowRelayout: isViewLoaded)
+        }
+        if quoteAvailabilityChanged && isViewLoaded && state.pane != .closed {
+            updatePeekPane()
         }
         if preferencesVersion != appliedPreferencesVersion {
             appliedPreferencesVersion = preferencesVersion
@@ -1134,6 +1178,14 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         topRefreshSpinner.transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
         topRefreshButton.addSubview(topRefreshSpinner)
         topBar.addSubview(topRefreshButton)
+
+        topThreadButton.accessibilityIdentifier = "revue.topBar.companionThreadButton"
+        topThreadButton.showsMenuAsPrimaryAction = false
+        topThreadButton.layer.cornerRadius = 8
+        topThreadButton.addTarget(self, action: #selector(tapToggleCompanionThread), for: .touchUpInside)
+        topThreadButton.isHidden = (onToggleCompanionThread == nil)
+        topBar.addSubview(topThreadButton)
+        updateTopThreadButtonAppearance(allowRelayout: false)
 
         textSizeButton.setTitle("Aa", for: .normal)
         textSizeButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
@@ -1824,17 +1876,30 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         let rightEdge = topBar.bounds.width - padX - displayW
         textSizeButton.frame = CGRect(x: rightEdge, y: btnY, width: displayW, height: btnH)
 
-        var pillRightEdge = rightEdge - 8
+        var nextRightX = rightEdge
+        if onToggleCompanionThread != nil {
+            topThreadButton.isHidden = false
+            updateTopThreadButtonAppearance(allowRelayout: false)
+            let fittedThreadW = ceil(topThreadButton.sizeThatFits(CGSize(width: 72, height: btnH)).width)
+            let threadW = min(64, max(36, fittedThreadW))
+            let threadX = nextRightX - 6 - threadW
+            topThreadButton.frame = CGRect(x: threadX, y: btnY, width: threadW, height: btnH)
+            nextRightX = threadX
+        } else {
+            topThreadButton.isHidden = true
+        }
+
+        var pillRightEdge = nextRightX - 8
         if liveReviewID != nil {
             topRefreshButton.isHidden = false
             let refreshW: CGFloat = 34
-            let refreshX = rightEdge - 6 - refreshW
+            let refreshX = nextRightX - 6 - refreshW
             topRefreshButton.frame = CGRect(x: refreshX, y: btnY, width: refreshW, height: btnH)
             topRefreshSpinner.center = CGPoint(x: refreshW * 0.5, y: btnH * 0.5)
 
             topPushButton.isHidden = false
             updateTopPushButtonAppearance(allowRelayout: false)
-            let compactPush = topBar.bounds.width < 470
+            let compactPush = topBar.bounds.width < 520
             let fittedPushW = ceil(topPushButton.sizeThatFits(CGSize(width: 140, height: btnH)).width)
             let pushW = compactPush ? 36 : min(116, max(68, fittedPushW))
             let pushX = refreshX - 6 - pushW
@@ -3155,6 +3220,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 if liveReviewID != nil && canEditCurrentView() {
                     actions.append(("Fix Line", "sparkles", "revue.peek.fixToken", #selector(tapFixSelectedLine), true, nil))
                 }
+                if onQuoteInThread != nil {
+                    actions.append(("Quote", "text.quote", "revue.peek.quoteInThread", #selector(tapQuoteInThread), false, nil))
+                }
                 actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false, nil))
                 if let alt = pick.secondary {
                     actions.append(("or: \(alt.text)", nil, "revue.peek.orChip", #selector(tapOrChip), false, nil))
@@ -3197,6 +3265,9 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
                 }
                 if let commit = activeDisplayCommit(), !commit.files.isEmpty, !activeCommitSHA().isEmpty {
                     actions.append(("Whole File", "doc.plaintext", "revue.peek.wholeFile", #selector(tapOpenWholeFile), false, nil))
+                }
+                if onQuoteInThread != nil {
+                    actions.append(("Quote", "text.quote", "revue.peek.quoteInThread", #selector(tapQuoteInThread), false, nil))
                 }
                 actions.append(("Copy", "doc.on.doc", "revue.peek.copy", #selector(tapCopy), false, nil))
             }
@@ -4067,6 +4138,103 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
 
     @objc private func tapToggleSplitSidebar() {
         onToggleSplitSidebar?()
+    }
+
+    @objc private func tapToggleCompanionThread() {
+        onToggleCompanionThread?()
+    }
+
+    private func updateTopThreadButtonAppearance(allowRelayout: Bool = true) {
+        let isAvailable = (onToggleCompanionThread != nil)
+        let isOpen = companionThreadMode.isExpandedSurface
+        let isMinimized = (companionThreadMode == .minimized)
+        let sig = "\(tunables.theme)|avail=\(isAvailable)|mode=\(companionThreadMode.rawValue)|badge=\(queueBadgeCount)|linked=\(hasLinkedThread)|draft=\(hasUnsentThreadDraft)|ws=\(onSelectWorkspaceTab != nil)|new=\(onOpenNewCompanionThread != nil)"
+        guard sig != lastTopThreadSignature else { return }
+        let previousTitle = topThreadButton.configuration?.title
+        lastTopThreadSignature = sig
+
+        guard isAvailable else {
+            topThreadButton.isHidden = true
+            topThreadButton.menu = nil
+            return
+        }
+
+        let pal = ThemePalette.forName(tunables.theme)
+        let symbolName = isOpen
+            ? "bubble.left.and.text.bubble.right.fill"
+            : "bubble.left.and.text.bubble.right"
+        let accentColor: UIColor = hasUnsentThreadDraft && !isOpen
+            ? UIColor(red: 0.96, green: 0.68, blue: 0.20, alpha: 1.0)
+            : pal.typeColor
+        let highlighted = isOpen || hasLinkedThread || hasUnsentThreadDraft || queueBadgeCount > 0 || isMinimized
+
+        var cfg = UIButton.Configuration.plain()
+        cfg.image = UIImage(
+            systemName: symbolName,
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        )
+        let nextTitle: String? = queueBadgeCount > 0 ? "\(queueBadgeCount)" : nil
+        cfg.title = nextTitle
+        cfg.imagePadding = nextTitle == nil ? 0 : 4
+        cfg.contentInsets = NSDirectionalEdgeInsets(
+            top: 4,
+            leading: nextTitle == nil ? 6 : 8,
+            bottom: 4,
+            trailing: nextTitle == nil ? 6 : 8
+        )
+        cfg.baseForegroundColor = highlighted ? accentColor : pal.textPrimary
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = UIFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .bold)
+            return out
+        }
+        topThreadButton.configuration = cfg
+        topThreadButton.updateConfiguration()
+        topThreadButton.accessibilityLabel = isOpen ? "Hide Thread Drawer" : "Open Thread Drawer"
+
+        if isOpen {
+            topThreadButton.backgroundColor = pal.typeColor.withAlphaComponent(0.20)
+            topThreadButton.layer.borderWidth = 1
+            topThreadButton.layer.borderColor = pal.typeColor.withAlphaComponent(0.50).cgColor
+        } else if hasUnsentThreadDraft || hasLinkedThread || isMinimized {
+            topThreadButton.backgroundColor = accentColor.withAlphaComponent(0.14)
+            topThreadButton.layer.borderWidth = 1
+            topThreadButton.layer.borderColor = accentColor.withAlphaComponent(0.42).cgColor
+        } else {
+            topThreadButton.backgroundColor = pal.railButtonBackground
+            topThreadButton.layer.borderWidth = 0
+            topThreadButton.layer.borderColor = nil
+        }
+
+        var menuItems: [UIAction] = [
+            UIAction(
+                title: isOpen ? "Hide Thread Drawer" : "Open Thread Drawer",
+                image: UIImage(systemName: isOpen ? "chevron.down.circle" : "rectangle.righthalf.inset.filled")
+            ) { [weak self] _ in
+                self?.onToggleCompanionThread?()
+            }
+        ]
+        if onOpenNewCompanionThread != nil {
+            menuItems.append(UIAction(
+                title: "New Thread Here",
+                image: UIImage(systemName: "square.and.pencil")
+            ) { [weak self] _ in
+                self?.onOpenNewCompanionThread?()
+            })
+        }
+        if onSelectWorkspaceTab != nil {
+            menuItems.append(UIAction(
+                title: "Open Full Threads",
+                image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")
+            ) { [weak self] _ in
+                self?.onSelectWorkspaceTab?(.threads)
+            })
+        }
+        topThreadButton.menu = UIMenu(title: "Threads", children: menuItems)
+
+        if allowRelayout && previousTitle != nextTitle {
+            requestFrameRelayout()
+        }
     }
 
     private func updateSplitSidebarButtonAppearance() {
@@ -5160,6 +5328,55 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         exitCompareMode()
     }
 
+    @objc private func tapQuoteInThread() {
+        let quote: String
+        if let anchor = activeSelectionAnchor() {
+            quote = ThreadReviewLinker.formatCodeQuote(
+                filePath: anchor.filePath,
+                line: anchor.line > 0 ? anchor.line : nil,
+                symbol: anchor.tokenText
+            )
+        } else {
+            switch state.pane {
+            case let .token(pick):
+                let row: DisplayRow? = (displayMap != nil && pick.primary.rowIndex >= 0 && pick.primary.rowIndex < displayMap!.rows.count)
+                    ? displayMap!.rows[pick.primary.rowIndex]
+                    : nil
+                let path = diveStack.last?.filePath
+                    ?? displayMap.flatMap { map in
+                        map.fileIndex(forRowIndex: pick.primary.rowIndex)
+                            .flatMap { fi in map.fileSections.first(where: { $0.fileIndex == fi })?.path }
+                    }
+                    ?? ""
+                quote = ThreadReviewLinker.formatCodeQuote(
+                    filePath: path,
+                    line: row?.newNo ?? row?.oldNo,
+                    symbol: pick.primary.text
+                )
+            case let .line(rowIdx, _):
+                let row: DisplayRow? = (displayMap != nil && rowIdx >= 0 && rowIdx < displayMap!.rows.count)
+                    ? displayMap!.rows[rowIdx]
+                    : nil
+                let path = diveStack.last?.filePath
+                    ?? displayMap.flatMap { map in
+                        map.fileIndex(forRowIndex: rowIdx)
+                            .flatMap { fi in map.fileSections.first(where: { $0.fileIndex == fi })?.path }
+                    }
+                    ?? ""
+                quote = ThreadReviewLinker.formatCodeQuote(
+                    filePath: path,
+                    line: row?.newNo ?? row?.oldNo,
+                    symbol: nil
+                )
+            case .closed:
+                quote = ""
+            }
+        }
+        guard !quote.isEmpty else { return }
+        tapClosePeek()
+        onQuoteInThread?(quote)
+    }
+
     @objc private func tapCopy() {
         let text: String?
         switch state.pane {
@@ -5189,6 +5406,7 @@ final class ReviewShellViewController: UIViewController, CodeCanvasDelegate, UIG
         topBarDivider.backgroundColor = pal.border.withAlphaComponent(0.55)
         inboxButton.tintColor = pal.typeColor
         updateSplitSidebarButtonAppearance()
+        updateTopThreadButtonAppearance(allowRelayout: false)
         navigatorButton.tintColor = pal.textPrimary
         navigatorButton.backgroundColor = pal.railButtonBackground
         commitTitleControl.backgroundColor = pal.railButtonBackground.withAlphaComponent(0.85)
