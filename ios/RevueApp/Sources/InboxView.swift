@@ -39,14 +39,19 @@ struct InboxView: View {
     @Binding var isSidebarVisible: Bool
     var queueBadgeCount: Int = 0
     var companionMode: CompanionThreadMode = .hidden
+    var canLandscapeSplit: Bool = false
+    var isCompactFlipToggle: Bool = false
     var hasLinkedThreadForActiveReview: Bool = false
     var hasUnsentThreadDraft: Bool = false
-    let onSelectTab: @MainActor (RevueWorkspaceTab) -> Void
-    var onToggleCompanionThread: (@MainActor () -> Void)? = nil
-    var onOpenNewCompanionThread: (@MainActor () -> Void)? = nil
+    let onSelectTabFromSidebar: @MainActor (RevueWorkspaceTab) -> Void
+    var onFlipToCode: (@MainActor () -> Void)? = nil
+    var onFlipToThreads: (@MainActor () -> Void)? = nil
+    var onToggleLandscapeSplit: (@MainActor () -> Void)? = nil
+    var onOpenNewThreadHere: (@MainActor () -> Void)? = nil
     var onQuoteInThread: (@MainActor (String) -> Void)? = nil
     var onActiveReviewContextChanged: (@MainActor (ReviewContextSnapshot?, Bool) -> Void)? = nil
     var isTabActive: Bool = true
+    var isVisibleOnScreen: Bool = true
     var refreshTick: Int = 0
 
     // Server & persistent queue state
@@ -69,14 +74,19 @@ struct InboxView: View {
         isSidebarVisible: Binding<Bool>,
         queueBadgeCount: Int = 0,
         companionMode: CompanionThreadMode = .hidden,
+        canLandscapeSplit: Bool = false,
+        isCompactFlipToggle: Bool = false,
         hasLinkedThreadForActiveReview: Bool = false,
         hasUnsentThreadDraft: Bool = false,
-        onSelectTab: @escaping @MainActor (RevueWorkspaceTab) -> Void,
-        onToggleCompanionThread: (@MainActor () -> Void)? = nil,
-        onOpenNewCompanionThread: (@MainActor () -> Void)? = nil,
+        onSelectTabFromSidebar: @escaping @MainActor (RevueWorkspaceTab) -> Void,
+        onFlipToCode: (@MainActor () -> Void)? = nil,
+        onFlipToThreads: (@MainActor () -> Void)? = nil,
+        onToggleLandscapeSplit: (@MainActor () -> Void)? = nil,
+        onOpenNewThreadHere: (@MainActor () -> Void)? = nil,
         onQuoteInThread: (@MainActor (String) -> Void)? = nil,
         onActiveReviewContextChanged: (@MainActor (ReviewContextSnapshot?, Bool) -> Void)? = nil,
         isTabActive: Bool = true,
+        isVisibleOnScreen: Bool = true,
         refreshTick: Int = 0
     ) {
         _serverURL = serverURL
@@ -84,14 +94,19 @@ struct InboxView: View {
         _isSidebarVisible = isSidebarVisible
         self.queueBadgeCount = queueBadgeCount
         self.companionMode = companionMode
+        self.canLandscapeSplit = canLandscapeSplit
+        self.isCompactFlipToggle = isCompactFlipToggle
         self.hasLinkedThreadForActiveReview = hasLinkedThreadForActiveReview
         self.hasUnsentThreadDraft = hasUnsentThreadDraft
-        self.onSelectTab = onSelectTab
-        self.onToggleCompanionThread = onToggleCompanionThread
-        self.onOpenNewCompanionThread = onOpenNewCompanionThread
+        self.onSelectTabFromSidebar = onSelectTabFromSidebar
+        self.onFlipToCode = onFlipToCode
+        self.onFlipToThreads = onFlipToThreads
+        self.onToggleLandscapeSplit = onToggleLandscapeSplit
+        self.onOpenNewThreadHere = onOpenNewThreadHere
         self.onQuoteInThread = onQuoteInThread
         self.onActiveReviewContextChanged = onActiveReviewContextChanged
         self.isTabActive = isTabActive
+        self.isVisibleOnScreen = isVisibleOnScreen
         self.refreshTick = refreshTick
         let initialURL = serverURL.wrappedValue
         _reviews = State(initialValue: LocalSnapshotCache.shared.loadReviews(for: initialURL) ?? [])
@@ -413,23 +428,18 @@ struct InboxView: View {
 
     private func sidebarPane(collapseAfterSelect: Bool) -> some View {
         VStack(spacing: 0) {
-            T3CodeSidebarTopBar(
+            T3UnifiedSidebarHeader(
+                selectedTab: .reviews,
                 isLoading: isLoading && !reviews.isEmpty,
                 threadsBadgeCount: queueBadgeCount,
+                hasUnsentThreadDraft: hasUnsentThreadDraft,
                 onTapBrand: {
                     hasAttemptedSessionRestore = true
                     ReviewSessionStore.clear()
                     activeTarget = nil
                     latestServerActiveSummary = nil
                 },
-                onOpenThreads: {
-                    onSelectTab(.threads)
-                }
-            )
-
-            T3CodeSectionBar(
-                selectedTab: .reviews,
-                onSelectTab: onSelectTab
+                onSelectTab: onSelectTabFromSidebar
             ) {
                 T3CircleIconButton(
                     systemImage: isSearchVisible ? "xmark" : "magnifyingglass",
@@ -468,6 +478,9 @@ struct InboxView: View {
                 .accessibilityLabel("Settings")
                 .accessibilityIdentifier("revue.inbox.settingsButton")
             }
+
+            Spacer()
+                .frame(height: 8)
 
             if isSearchVisible || !searchText.isEmpty {
                 sidebarSearchBar
@@ -1380,9 +1393,11 @@ struct InboxView: View {
                 embeddedInSplitView: true,
                 isSidebarVisible: isSidebarVisible,
                 isTabActive: isTabActive,
+                isVisibleOnScreen: isVisibleOnScreen,
                 queueItems: embeddedQueueMenuItems,
                 queueBadgeCount: queueBadgeCount,
                 companionThreadMode: companionMode,
+                canLandscapeSplit: canLandscapeSplit,
                 hasLinkedThread: hasLinkedThreadForActiveReview,
                 hasUnsentThreadDraft: hasUnsentThreadDraft,
                 preferencesVersion: preferencesVersion,
@@ -1394,9 +1409,11 @@ struct InboxView: View {
                         isSidebarVisible.toggle()
                     }
                 },
-                onSelectWorkspaceTab: onSelectTab,
-                onToggleCompanionThread: onToggleCompanionThread,
-                onOpenNewCompanionThread: onOpenNewCompanionThread,
+                onSelectWorkspaceTab: onSelectTabFromSidebar,
+                onFlipToCode: onFlipToCode,
+                onFlipToThreads: onFlipToThreads,
+                onToggleLandscapeSplit: onToggleLandscapeSplit,
+                onOpenNewThreadHere: onOpenNewThreadHere,
                 onQuoteInThread: onQuoteInThread,
                 onSelectReviewById: { revID in
                     if let match = reviews.first(where: { $0.id == revID }) {
@@ -1437,15 +1454,19 @@ struct InboxView: View {
                 totalReviewCount: reviews.count,
                 queueBadgeCount: queueBadgeCount,
                 companionMode: companionMode,
+                canLandscapeSplit: canLandscapeSplit,
+                isCompactFlipToggle: isCompactFlipToggle,
                 hasUnsentThreadDraft: hasUnsentThreadDraft,
                 onToggleSidebar: {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         isSidebarVisible.toggle()
                     }
                 },
-                onSelectWorkspaceTab: onSelectTab,
-                onToggleCompanionThread: onToggleCompanionThread,
-                onOpenNewCompanionThread: onOpenNewCompanionThread,
+                onSelectWorkspaceTab: onSelectTabFromSidebar,
+                onFlipToCode: onFlipToCode,
+                onFlipToThreads: onFlipToThreads,
+                onToggleLandscapeSplit: onToggleLandscapeSplit,
+                onOpenNewThreadHere: onOpenNewThreadHere,
                 onSelectReview: { rev in
                     selectReview(rev, collapseAfterSelect: false)
                 },
@@ -2379,9 +2400,11 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
     var embeddedInSplitView: Bool = false
     var isSidebarVisible: Bool = false
     var isTabActive: Bool = true
+    var isVisibleOnScreen: Bool = true
     var queueItems: [EmbeddedQueueMenuItem] = []
     var queueBadgeCount: Int = 0
     var companionThreadMode: CompanionThreadMode = .hidden
+    var canLandscapeSplit: Bool = false
     var hasLinkedThread: Bool = false
     var hasUnsentThreadDraft: Bool = false
     var preferencesVersion: Int = 0
@@ -2390,8 +2413,10 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
     var manualRefreshVersion: Int = 0
     var onToggleSidebar: (@MainActor () -> Void)? = nil
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
-    var onToggleCompanionThread: (@MainActor () -> Void)? = nil
-    var onOpenNewCompanionThread: (@MainActor () -> Void)? = nil
+    var onFlipToCode: (@MainActor () -> Void)? = nil
+    var onFlipToThreads: (@MainActor () -> Void)? = nil
+    var onToggleLandscapeSplit: (@MainActor () -> Void)? = nil
+    var onOpenNewThreadHere: (@MainActor () -> Void)? = nil
     var onQuoteInThread: (@MainActor (String) -> Void)? = nil
     var onSelectReviewById: (@MainActor (String) -> Void)? = nil
     var onNextInQueue: (@MainActor () -> Void)? = nil
@@ -2408,9 +2433,11 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
             embeddedInSplitView: embeddedInSplitView,
             isSplitSidebarVisible: isSidebarVisible,
             isTabActive: isTabActive,
+            isVisibleOnScreen: isVisibleOnScreen,
             queueItems: queueItems,
             queueBadgeCount: queueBadgeCount,
             companionThreadMode: companionThreadMode,
+            canLandscapeSplit: canLandscapeSplit,
             hasLinkedThread: hasLinkedThread,
             hasUnsentThreadDraft: hasUnsentThreadDraft,
             preferencesVersion: preferencesVersion,
@@ -2418,8 +2445,10 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
             manualRefreshVersion: manualRefreshVersion,
             onToggleSplitSidebar: onToggleSidebar,
             onSelectWorkspaceTab: onSelectWorkspaceTab,
-            onToggleCompanionThread: onToggleCompanionThread,
-            onOpenNewCompanionThread: onOpenNewCompanionThread,
+            onFlipToCode: onFlipToCode,
+            onFlipToThreads: onFlipToThreads,
+            onToggleLandscapeSplit: onToggleLandscapeSplit,
+            onOpenNewThreadHere: onOpenNewThreadHere,
             onQuoteInThread: onQuoteInThread,
             onSelectReviewById: onSelectReviewById,
             onNextInQueue: onNextInQueue,
@@ -2433,9 +2462,11 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
         uiViewController.syncEmbeddedSplitState(
             isSidebarVisible: isSidebarVisible,
             isTabActive: isTabActive,
+            isVisibleOnScreen: isVisibleOnScreen,
             queueItems: queueItems,
             queueBadgeCount: queueBadgeCount,
             companionThreadMode: companionThreadMode,
+            canLandscapeSplit: canLandscapeSplit,
             hasLinkedThread: hasLinkedThread,
             hasUnsentThreadDraft: hasUnsentThreadDraft,
             preferencesVersion: preferencesVersion,
@@ -2444,8 +2475,10 @@ struct ReviewReaderCover: UIViewControllerRepresentable {
             manualRefreshVersion: manualRefreshVersion,
             onToggleSidebar: onToggleSidebar,
             onSelectWorkspaceTab: onSelectWorkspaceTab,
-            onToggleCompanionThread: onToggleCompanionThread,
-            onOpenNewCompanionThread: onOpenNewCompanionThread,
+            onFlipToCode: onFlipToCode,
+            onFlipToThreads: onFlipToThreads,
+            onToggleLandscapeSplit: onToggleLandscapeSplit,
+            onOpenNewThreadHere: onOpenNewThreadHere,
             onQuoteInThread: onQuoteInThread,
             onSelectReviewById: onSelectReviewById,
             onNextInQueue: onNextInQueue,

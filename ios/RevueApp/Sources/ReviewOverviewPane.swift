@@ -15,12 +15,16 @@ struct ReviewOverviewPane: View {
     let totalReviewCount: Int
     var queueBadgeCount: Int = 0
     var companionMode: CompanionThreadMode = .hidden
+    var canLandscapeSplit: Bool = false
+    var isCompactFlipToggle: Bool = false
     var hasUnsentThreadDraft: Bool = false
 
     let onToggleSidebar: @MainActor () -> Void
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
-    var onToggleCompanionThread: (@MainActor () -> Void)? = nil
-    var onOpenNewCompanionThread: (@MainActor () -> Void)? = nil
+    var onFlipToCode: (@MainActor () -> Void)? = nil
+    var onFlipToThreads: (@MainActor () -> Void)? = nil
+    var onToggleLandscapeSplit: (@MainActor () -> Void)? = nil
+    var onOpenNewThreadHere: (@MainActor () -> Void)? = nil
     let onSelectReview: @MainActor (ReviewSummary) -> Void
     let onOpenBundledBTCD: @MainActor () -> Void
     let onOpenAddBranch: @MainActor () -> Void
@@ -63,7 +67,7 @@ struct ReviewOverviewPane: View {
     // MARK: - Top Header Bar
 
     private var topHeaderBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             T3SidebarToggleButton(
                 isSidebarVisible: isSidebarVisible,
                 showActiveHighlight: true,
@@ -74,6 +78,23 @@ struct ReviewOverviewPane: View {
                 onSelectWorkspaceTab: onSelectWorkspaceTab
             )
             .accessibilityIdentifier("revue.overview.sidebarButton")
+
+            if let onFlipToCode, let onFlipToThreads {
+                T3WorkspaceFlipToggle(
+                    activeTab: .reviews,
+                    codeTab: .reviews,
+                    isLandscapeSplit: companionMode.isSplit,
+                    canLandscapeSplit: canLandscapeSplit,
+                    compact: isCompactFlipToggle,
+                    threadsBadgeCount: queueBadgeCount,
+                    hasLinkedThread: false,
+                    hasUnsentThreadDraft: hasUnsentThreadDraft,
+                    onSelectCode: onFlipToCode,
+                    onSelectThreads: onFlipToThreads,
+                    onNewThread: onOpenNewThreadHere,
+                    onToggleLandscapeSplit: onToggleLandscapeSplit
+                )
+            }
 
             HStack(spacing: 6) {
                 Circle()
@@ -93,21 +114,12 @@ struct ReviewOverviewPane: View {
                     .stroke(T3QueuePalette.border, lineWidth: 1)
             )
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            if let onToggleCompanionThread {
-                let openFullThreads: (@MainActor () -> Void)? = {
-                    guard let selectTab = onSelectWorkspaceTab else { return nil }
-                    return { @MainActor in selectTab(.threads) }
-                }()
-                T3CompanionThreadToggleButton(
-                    companionMode: companionMode,
-                    badgeCount: queueBadgeCount,
-                    hasLinkedThread: false,
-                    hasUnsentDraft: hasUnsentThreadDraft,
-                    onTap: onToggleCompanionThread,
-                    onOpenFullThreads: openFullThreads,
-                    onNewThread: onOpenNewCompanionThread
+            if canLandscapeSplit, let onToggleLandscapeSplit {
+                T3LandscapeSplitButton(
+                    isSplit: companionMode.isSplit,
+                    onTap: onToggleLandscapeSplit
                 )
             }
 
@@ -140,7 +152,7 @@ struct ReviewOverviewPane: View {
             }
             .accessibilityLabel("Settings")
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .frame(height: 52)
         .overlay(alignment: .bottom) {
             Rectangle()

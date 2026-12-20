@@ -2,133 +2,19 @@ import RevueCore
 import SwiftUI
 import UIKit
 
-/// Reusable compact top-bar button for toggling the Option 1 Companion Thread Drawer / Split Pane
-/// from Reviews Overview, Files Overview, and File Reader top bars.
-@MainActor
-struct T3CompanionThreadToggleButton: View {
-    let companionMode: CompanionThreadMode
-    let badgeCount: Int
-    let hasLinkedThread: Bool
-    let hasUnsentDraft: Bool
-    let onTap: @MainActor () -> Void
-    var onOpenFullThreads: (@MainActor () -> Void)? = nil
-    var onNewThread: (@MainActor () -> Void)? = nil
-
-    private var isOpen: Bool {
-        companionMode.isExpandedSurface
-    }
-
-    private var isMinimized: Bool {
-        companionMode == .minimized
-    }
-
-    private var showAccentDot: Bool {
-        badgeCount == 0 && (hasLinkedThread || hasUnsentDraft || isMinimized)
-    }
-
-    var body: some View {
-        let button = Button {
-            onTap()
-        } label: {
-            HStack(spacing: 4.5) {
-                Image(systemName: isOpen
-                    ? "bubble.left.and.text.bubble.right.fill"
-                    : "bubble.left.and.text.bubble.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(
-                        (isOpen || hasLinkedThread || badgeCount > 0)
-                            ? T3QueuePalette.accentBlue
-                            : T3QueuePalette.textPrimary
-                    )
-
-                if badgeCount > 0 {
-                    Text("\(badgeCount)")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.black.opacity(0.92))
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1)
-                        .background(T3QueuePalette.accentBlue)
-                        .clipShape(Capsule())
-                } else if showAccentDot {
-                    Circle()
-                        .fill(hasUnsentDraft ? T3QueuePalette.queuedAmber : T3QueuePalette.accentBlue)
-                        .frame(width: 6, height: 6)
-                }
-            }
-            .padding(.horizontal, (badgeCount > 0 || showAccentDot) ? 9 : 0)
-            .frame(minWidth: 34, minHeight: 34)
-            .background(
-                isOpen
-                    ? T3QueuePalette.accentBlue.opacity(0.18)
-                    : T3QueuePalette.elevatedSurface
-            )
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(
-                        isOpen
-                            ? T3QueuePalette.accentBlue.opacity(0.45)
-                            : T3QueuePalette.border,
-                        lineWidth: 1
-                    )
-            )
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(isOpen ? "Hide Thread Drawer" : "Open Thread Drawer")
-        .accessibilityIdentifier("revue.topBar.companionThreadButton")
-
-        if onOpenFullThreads != nil || onNewThread != nil {
-            button.contextMenu {
-                Button {
-                    onTap()
-                } label: {
-                    Label(
-                        isOpen ? "Hide Thread Drawer" : "Show Thread Drawer",
-                        systemImage: isOpen ? "chevron.down.circle" : "rectangle.righthalf.inset.filled"
-                    )
-                }
-                if let onNewThread {
-                    Button {
-                        onNewThread()
-                    } label: {
-                        Label("New Thread Here", systemImage: "square.and.pencil")
-                    }
-                }
-                if let onOpenFullThreads {
-                    Button {
-                        onOpenFullThreads()
-                    } label: {
-                        Label("Open Full Threads", systemImage: "arrow.up.left.and.arrow.down.right")
-                    }
-                }
-            }
-        } else {
-            button
-        }
-    }
-}
-
-/// Hosts the Code workspace (`Reviews` / `Files`) with an always-available Option 1
-/// Companion Thread surface:
-/// - **Landscape / wide (`>= 900 pt`)**: Resizable side-by-side Split Pane alongside live code.
-/// - **Portrait (`< 900 pt`)**: Draggable bottom Split Sheet (`.half` keeps top ~45% of code
-///   live and scrollable; `.expanded` gives near-full reading height; `.minimized` collapses
-///   to an unobtrusive floating pill above the bottom toolbar).
-/// - **Right-edge swipe**: Pulls the Companion Thread open from anywhere in Code without
-///   interfering with left-edge Sidebar or Navigator swipes.
+/// Hosts the Code workspace (`Reviews` / `Files`) with an optional landscape-only (`>= 900 pt`)
+/// resizable side-by-side Thread Split Pane.
 ///
-/// Structural identity of `codeContent` is strictly invariant across all modes and rotations,
-/// so `ReviewShellViewController` never remounts or loses scroll/dive/peek state.
+/// Portrait and narrow screens always use clean full-screen flipping (`[ Review | Threads ]`
+/// top-bar toggle, top-bar swipe, or 2-finger swipe) with zero portrait bottom half-sheets
+/// or floating mini-pills. Structural identity of `codeContent` is strictly invariant across
+/// split toggles and rotations so `ReviewShellViewController` never remounts or loses state.
 @MainActor
 struct CompanionThreadHost<CodeContent: View>: View {
     @ObservedObject var store: WorkQueueStore
     @Binding var mode: CompanionThreadMode
     @Binding var preferredSplitWidth: CGFloat?
     let isCodeTabActive: Bool
-    let isCodeSidebarVisible: Bool
-    let isReviewReaderVisible: Bool
     let activeReviewContext: ReviewContextSnapshot?
     let onOpenFullThreads: @MainActor () -> Void
     let onOpenReviewById: @MainActor (String) -> Void
@@ -137,12 +23,9 @@ struct CompanionThreadHost<CodeContent: View>: View {
 
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var sheetDragTranslationY: CGFloat = 0
-    @State private var isDraggingSheet: Bool = false
     @State private var splitDividerStartWidth: CGFloat? = nil
-    @State private var lastContainerWidth: CGFloat = 0
 
-    // Sheets for New Thread & queued edits directly inside Companion Drawer
+    // Sheets for New Thread & queued edits directly inside the landscape split pane
     @State private var showRepoPickerSheet: Bool = false
     @State private var showBranchOptionsSheet: Bool = false
     @State private var editingQueuedSession: WorkSession? = nil
@@ -152,8 +35,6 @@ struct CompanionThreadHost<CodeContent: View>: View {
         mode: Binding<CompanionThreadMode>,
         preferredSplitWidth: Binding<CGFloat?>,
         isCodeTabActive: Bool,
-        isCodeSidebarVisible: Bool,
-        isReviewReaderVisible: Bool,
         activeReviewContext: ReviewContextSnapshot?,
         onOpenFullThreads: @escaping @MainActor () -> Void,
         onOpenReviewById: @escaping @MainActor (String) -> Void,
@@ -164,8 +45,6 @@ struct CompanionThreadHost<CodeContent: View>: View {
         _mode = mode
         _preferredSplitWidth = preferredSplitWidth
         self.isCodeTabActive = isCodeTabActive
-        self.isCodeSidebarVisible = isCodeSidebarVisible
-        self.isReviewReaderVisible = isReviewReaderVisible
         self.activeReviewContext = activeReviewContext
         self.onOpenFullThreads = onOpenFullThreads
         self.onOpenReviewById = onOpenReviewById
@@ -176,11 +55,8 @@ struct CompanionThreadHost<CodeContent: View>: View {
     var body: some View {
         GeometryReader { geo in
             let totalWidth = geo.size.width
-            let totalHeight = geo.size.height
             let canSplit = CompanionThreadLayout.isSplitLayout(forWidth: Double(totalWidth))
             let isSplitActive = isCodeTabActive && canSplit && mode == .split
-            let isPortraitSheetActive = isCodeTabActive && !canSplit && mode.isOverlaySheet
-            let isMiniPillActive = isCodeTabActive && mode == .minimized
             let splitWidth = CGFloat(
                 CompanionThreadLayout.splitPaneWidth(
                     forTotalWidth: Double(totalWidth),
@@ -188,122 +64,22 @@ struct CompanionThreadHost<CodeContent: View>: View {
                 )
             )
 
-            ZStack(alignment: .bottom) {
-                HStack(spacing: 0) {
-                    codeContent
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .ignoresSafeArea(.keyboard, edges: isPortraitSheetActive ? .bottom : [])
+            HStack(spacing: 0) {
+                codeContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    if isSplitActive {
-                        splitResizeDivider(totalWidth: totalWidth, currentWidth: splitWidth)
+                if isSplitActive {
+                    splitResizeDivider(totalWidth: totalWidth, currentWidth: splitWidth)
 
-                        companionPanel(
-                            isSplit: true,
-                            containerHeight: totalHeight
-                        )
+                    splitThreadPanel
                         .frame(width: splitWidth)
                         .frame(maxHeight: .infinity)
                         .transition(.move(edge: .trailing))
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                if isPortraitSheetActive {
-                    if mode == .expanded {
-                        Color.black.opacity(0.32)
-                            .ignoresSafeArea()
-                            .onTapGesture {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                    mode = .half
-                                }
-                            }
-                            .transition(.opacity)
-                    }
-
-                    let baseH = CGFloat(
-                        CompanionThreadLayout.sheetHeight(
-                            forContainerHeight: Double(totalHeight),
-                            mode: mode
-                        )
-                    )
-                    let activeHeight: CGFloat = isDraggingSheet
-                        ? CGFloat(
-                            CompanionThreadLayout.clampedInteractiveSheetHeight(
-                                baseHeight: Double(baseH),
-                                dragTranslationY: Double(sheetDragTranslationY),
-                                containerHeight: Double(totalHeight)
-                            )
-                        )
-                        : baseH
-
-                    companionPanel(
-                        isSplit: false,
-                        containerHeight: totalHeight
-                    )
-                    .frame(maxWidth: .infinity)
-                    .frame(height: activeHeight)
-                    .clipShape(
-                        UnevenRoundedRectangle(
-                            topLeadingRadius: 20,
-                            bottomLeadingRadius: 0,
-                            bottomTrailingRadius: 0,
-                            topTrailingRadius: 20,
-                            style: .continuous
-                        )
-                    )
-                    .background {
-                        UnevenRoundedRectangle(
-                            topLeadingRadius: 20,
-                            bottomLeadingRadius: 0,
-                            bottomTrailingRadius: 0,
-                            topTrailingRadius: 20,
-                            style: .continuous
-                        )
-                        .fill(T3QueuePalette.canvasBackground)
-                        .ignoresSafeArea(.container, edges: .bottom)
-                    }
-                    .overlay(alignment: .top) {
-                        UnevenRoundedRectangle(
-                            topLeadingRadius: 20,
-                            bottomLeadingRadius: 0,
-                            bottomTrailingRadius: 0,
-                            topTrailingRadius: 20,
-                            style: .continuous
-                        )
-                        .stroke(T3QueuePalette.border, lineWidth: 1)
-                        .ignoresSafeArea(.container, edges: .bottom)
-                        .allowsHitTesting(false)
-                    }
-                    .shadow(color: Color.black.opacity(0.55), radius: 22, x: 0, y: -6)
-                    .transition(.move(edge: .bottom))
-                }
-
-                if isMiniPillActive {
-                    HStack {
-                        Spacer(minLength: 0)
-                        companionMiniPill(containerWidth: totalWidth)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, isReviewReaderVisible ? 64 : 18)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(
-                RightEdgeSwipeOpenBridge(
-                    isEnabled: isCodeTabActive && !isCodeSidebarVisible && !mode.isExpandedSurface,
-                    onEdgeOpen: {
-                        openDrawerForWidth(totalWidth)
-                    }
-                )
-                .ignoresSafeArea()
-            )
-            .animation(.spring(response: 0.28, dampingFraction: 0.88), value: mode)
-            .onAppear {
-                lastContainerWidth = totalWidth
-            }
+            .animation(.spring(response: 0.26, dampingFraction: 0.90), value: isSplitActive)
             .onChange(of: totalWidth) { _, newWidth in
-                lastContainerWidth = newWidth
                 let adapted = CompanionThreadLayout.resolveModeForWidthChange(
                     currentMode: mode,
                     newWidth: Double(newWidth)
@@ -316,17 +92,13 @@ struct CompanionThreadHost<CodeContent: View>: View {
                 if newMode == .split && oldMode != .split {
                     onSplitOpened()
                 }
-                if oldMode.isExpandedSurface && !newMode.isExpandedSurface {
+                if oldMode == .split && newMode != .split {
                     UIApplication.shared.sendAction(
                         #selector(UIResponder.resignFirstResponder),
                         to: nil,
                         from: nil,
                         for: nil
                     )
-                }
-                if !newMode.isOverlaySheet {
-                    isDraggingSheet = false
-                    sheetDragTranslationY = 0
                 }
             }
         }
@@ -371,22 +143,9 @@ struct CompanionThreadHost<CodeContent: View>: View {
                 )
             }
         }
-        .task(id: "\(store.serverURL):\(isCodeTabActive && mode.isExpandedSurface && scenePhase == .active)") {
-            guard isCodeTabActive && mode.isExpandedSurface && scenePhase == .active else { return }
+        .task(id: "\(store.serverURL):\(isCodeTabActive && mode == .split && scenePhase == .active)") {
+            guard isCodeTabActive && mode == .split && scenePhase == .active else { return }
             await store.refreshAll(silent: store.hasLoadedInitialData)
-        }
-    }
-
-    // MARK: - Open / Dismiss Helpers
-
-    private func openDrawerForWidth(_ width: CGFloat) {
-        let targetWidth = width > 0 ? width : lastContainerWidth
-        if !mode.isPresented {
-            store.selectForCompanionOpen(activeReview: activeReviewContext)
-        }
-        let nextMode = CompanionThreadLayout.defaultOpenMode(forWidth: Double(targetWidth))
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-            mode = nextMode
         }
     }
 
@@ -428,9 +187,9 @@ struct CompanionThreadHost<CodeContent: View>: View {
         .accessibilityLabel("Resize Thread Split Pane")
     }
 
-    // MARK: - Companion Panel
+    // MARK: - Landscape Split Thread Panel
 
-    private func companionPanel(isSplit: Bool, containerHeight: CGFloat) -> some View {
+    private var splitThreadPanel: some View {
         let linkedSessions = store.linkedSessions(for: activeReviewContext)
         let preferredLinked = linkedSessions.first
         let activeSession = store.selectedSession
@@ -445,9 +204,7 @@ struct CompanionThreadHost<CodeContent: View>: View {
         }()
 
         return VStack(spacing: 0) {
-            companionHeader(
-                isSplit: isSplit,
-                containerHeight: containerHeight,
+            splitHeader(
                 linkedSessions: linkedSessions,
                 isShowingLinked: isShowingLinked
             )
@@ -457,20 +214,17 @@ struct CompanionThreadHost<CodeContent: View>: View {
             }
 
             if let activeSession {
-                companionDetailBody(for: activeSession)
+                splitDetailBody(for: activeSession)
             } else {
-                companionNewThreadBody
+                splitNewThreadBody
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(T3QueuePalette.canvasBackground)
-        .accessibilityIdentifier("revue.companion.panel")
+        .accessibilityIdentifier("revue.splitThread.panel")
     }
 
-    @ViewBuilder
-    private func companionHeader(
-        isSplit: Bool,
-        containerHeight: CGFloat,
+    private func splitHeader(
         linkedSessions: [WorkSession],
         isShowingLinked: Bool
     ) -> some View {
@@ -479,247 +233,176 @@ struct CompanionThreadHost<CodeContent: View>: View {
         let recentSessions = store.recentSessionsForSwitcher(excludingLinked: linkedIDs, limit: 12)
         let activeReviewID = activeReviewContext?.reviewId
 
-        VStack(spacing: 0) {
-            if !isSplit {
-                HStack {
-                    Spacer(minLength: 0)
-                    Capsule()
-                        .fill(Color.white.opacity(0.30))
-                        .frame(width: 40, height: 4.5)
-                    Spacer(minLength: 0)
+        return HStack(spacing: 8) {
+            Menu {
+                if !linkedSessions.isEmpty {
+                    Section("Linked to This Review") {
+                        ForEach(linkedSessions) { sess in
+                            threadSwitcherMenuItem(sess, isLinked: true, activeReviewID: activeReviewID)
+                        }
+                    }
                 }
-                .padding(.top, 8)
-                .padding(.bottom, 6)
-                .contentShape(Rectangle())
-                .gesture(sheetDragGesture(containerHeight: containerHeight, minimumDistance: 4))
-            }
 
-            HStack(spacing: 8) {
-                Menu {
-                    if !linkedSessions.isEmpty {
-                        Section("Linked to This Review") {
-                            ForEach(linkedSessions) { sess in
-                                threadSwitcherMenuItem(sess, isLinked: true, activeReviewID: activeReviewID)
-                            }
+                if !recentSessions.isEmpty {
+                    Section(linkedSessions.isEmpty ? "Threads" : "Other Threads") {
+                        ForEach(recentSessions) { sess in
+                            threadSwitcherMenuItem(sess, isLinked: false, activeReviewID: activeReviewID)
                         }
                     }
+                }
 
-                    if !recentSessions.isEmpty {
-                        Section(linkedSessions.isEmpty ? "Threads" : "Other Threads") {
-                            ForEach(recentSessions) { sess in
-                                threadSwitcherMenuItem(sess, isLinked: false, activeReviewID: activeReviewID)
-                            }
-                        }
-                    }
+                Divider()
 
-                    Divider()
-
-                    Button {
-                        store.prepareNewThread(for: activeReviewContext)
-                    } label: {
-                        let repoSuffix = activeReviewContext.map { " (\($0.repoName))" } ?? ""
-                        if store.selection == .newThread {
-                            Label("New Thread\(repoSuffix)", systemImage: "checkmark")
-                        } else {
-                            Label("New Thread\(repoSuffix)", systemImage: "square.and.pencil")
-                        }
-                    }
-
-                    Button {
-                        onOpenFullThreads()
-                    } label: {
-                        Label("Open Full Threads", systemImage: "arrow.up.left.and.arrow.down.right")
-                    }
+                Button {
+                    store.prepareNewThread(for: activeReviewContext)
                 } label: {
-                    HStack(spacing: 7) {
-                        if let activeSession {
-                            if activeSession.isActivelyRunning {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(T3QueuePalette.accentBlue)
-                                    .frame(width: 18, height: 18)
-                            } else {
-                                T3RepoMonogramBadge(
-                                    name: activeSession.repoDisplayName,
-                                    colorKey: activeSession.repoPath,
-                                    size: 19
-                                )
-                            }
+                    let repoSuffix = activeReviewContext.map { " (\($0.repoName))" } ?? ""
+                    if store.selection == .newThread {
+                        Label("New Thread\(repoSuffix)", systemImage: "checkmark")
+                    } else {
+                        Label("New Thread\(repoSuffix)", systemImage: "square.and.pencil")
+                    }
+                }
 
-                            VStack(alignment: .leading, spacing: 1) {
-                                HStack(spacing: 5) {
-                                    Text(activeSession.title)
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(T3QueuePalette.textPrimary)
-                                        .lineLimit(1)
-
-                                    if isShowingLinked {
-                                        Image(systemName: "link")
-                                            .font(.system(size: 9.5, weight: .bold))
-                                            .foregroundStyle(T3QueuePalette.accentBlue)
-                                    }
-                                }
-
-                                Text("\(activeSession.repoDisplayName) · \(activeSession.branchDisplayLabel)")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(T3QueuePalette.textSecondary)
-                                    .lineLimit(1)
-                            }
+                Button {
+                    onOpenFullThreads()
+                } label: {
+                    Label("Open Full Threads", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    if let activeSession {
+                        if activeSession.isActivelyRunning {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(T3QueuePalette.accentBlue)
+                                .frame(width: 18, height: 18)
                         } else {
                             T3RepoMonogramBadge(
-                                name: store.draftSelectedRepo?.displayName ?? "Revue",
-                                colorKey: store.draftSelectedRepo?.path ?? "new-thread",
+                                name: activeSession.repoDisplayName,
+                                colorKey: activeSession.repoPath,
                                 size: 19
                             )
+                        }
 
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("New thread")
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 5) {
+                                Text(activeSession.title)
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(T3QueuePalette.textPrimary)
                                     .lineLimit(1)
 
-                                Text(store.draftSelectedRepo?.displayName ?? "Choose repository")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(T3QueuePalette.textSecondary)
-                                    .lineLimit(1)
+                                if isShowingLinked {
+                                    Image(systemName: "link")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundStyle(T3QueuePalette.accentBlue)
+                                }
                             }
-                        }
 
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(T3QueuePalette.textTertiary)
+                            Text("\(activeSession.repoDisplayName) · \(activeSession.branchDisplayLabel)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(T3QueuePalette.textSecondary)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        T3RepoMonogramBadge(
+                            name: store.draftSelectedRepo?.displayName ?? "Revue",
+                            colorKey: store.draftSelectedRepo?.path ?? "new-thread",
+                            size: 19
+                        )
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("New thread")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(T3QueuePalette.textPrimary)
+                                .lineLimit(1)
+
+                            Text(store.draftSelectedRepo?.displayName ?? "Choose repository")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(T3QueuePalette.textSecondary)
+                                .lineLimit(1)
+                        }
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(T3QueuePalette.elevatedSurface)
-                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(T3QueuePalette.textTertiary)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(T3QueuePalette.elevatedSurface)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(T3QueuePalette.border, lineWidth: 1)
+                )
+            }
+            .accessibilityIdentifier("revue.splitThread.threadPicker")
+
+            Spacer(minLength: 4)
+
+            if let activeSession,
+               activeSession.canOpenReview,
+               let revID = activeSession.reviewId,
+               revID != activeReviewContext?.reviewId {
+                Button {
+                    onOpenReviewById(revID)
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.system(size: 12, weight: .semibold))
+                        if activeSession.commitCount > 0 {
+                            Text("\(activeSession.commitCount)")
+                                .font(.system(size: 11, weight: .bold, design: .rounded))
+                        }
+                    }
+                    .foregroundStyle(T3QueuePalette.accentBlue)
+                    .padding(.horizontal, 8)
+                    .frame(height: 30)
+                    .background(T3QueuePalette.accentBlue.opacity(0.14))
+                    .clipShape(Capsule())
                     .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .stroke(T3QueuePalette.border, lineWidth: 1)
+                        Capsule()
+                            .stroke(T3QueuePalette.accentBlue.opacity(0.35), lineWidth: 1)
                     )
                 }
-                .accessibilityIdentifier("revue.companion.threadPicker")
-
-                Spacer(minLength: 4)
-
-                // If the active thread has commits for a *different* review than what's open behind us,
-                // offer a 1-tap button to switch the code pane straight to this thread's diff.
-                if let activeSession,
-                   activeSession.canOpenReview,
-                   let revID = activeSession.reviewId,
-                   revID != activeReviewContext?.reviewId {
-                    Button {
-                        onOpenReviewById(revID)
-                    } label: {
-                        HStack(spacing: 3.5) {
-                            Image(systemName: "doc.text.magnifyingglass")
-                                .font(.system(size: 12, weight: .semibold))
-                            if activeSession.commitCount > 0 {
-                                Text("\(activeSession.commitCount)")
-                                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                            }
-                        }
-                        .foregroundStyle(T3QueuePalette.accentBlue)
-                        .padding(.horizontal, 8)
-                        .frame(height: 30)
-                        .background(T3QueuePalette.accentBlue.opacity(0.14))
-                        .clipShape(Capsule())
-                        .overlay(
-                            Capsule()
-                                .stroke(T3QueuePalette.accentBlue.opacity(0.35), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Open Thread's Branch in Review")
-                    .accessibilityIdentifier("revue.companion.openLinkedReviewButton")
-                }
-
-                if isSplit {
-                    T3CircleIconButton(
-                        systemImage: "arrow.up.left.and.arrow.down.right",
-                        size: 30
-                    ) {
-                        onOpenFullThreads()
-                    }
-                    .accessibilityLabel("Expand to Full Threads")
-                    .accessibilityIdentifier("revue.companion.expandFullButton")
-                } else {
-                    T3CircleIconButton(
-                        systemImage: mode == .expanded
-                            ? "arrow.down.right.and.arrow.up.left"
-                            : "arrow.up.left.and.arrow.down.right",
-                        size: 30
-                    ) {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                            mode = (mode == .expanded) ? .half : .expanded
-                        }
-                    }
-                    .accessibilityLabel(mode == .expanded ? "Half-Height Sheet" : "Expand Sheet")
-                    .accessibilityIdentifier("revue.companion.detentButton")
-                }
-
-                T3CircleIconButton(
-                    systemImage: isSplit ? "minus" : "chevron.down",
-                    size: 30
-                ) {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                        mode = .minimized
-                    }
-                }
-                .accessibilityLabel("Minimize Thread to Floating Pill")
-                .accessibilityIdentifier("revue.companion.minimizeButton")
-
-                T3CircleIconButton(
-                    systemImage: "xmark",
-                    size: 30
-                ) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        mode = .hidden
-                    }
-                }
-                .accessibilityLabel("Close Thread Drawer")
-                .accessibilityIdentifier("revue.companion.closeButton")
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Thread's Branch in Review")
+                .accessibilityIdentifier("revue.splitThread.openLinkedReviewButton")
             }
-            .padding(.horizontal, 12)
-            .padding(.top, isSplit ? 10 : 2)
-            .padding(.bottom, 8)
-            .contentShape(Rectangle())
-            .gesture(
-                sheetDragGesture(containerHeight: containerHeight, minimumDistance: 12),
-                including: isSplit ? .subviews : .all
-            )
+
+            T3CircleIconButton(
+                systemImage: "arrow.up.left.and.arrow.down.right",
+                size: 30
+            ) {
+                onOpenFullThreads()
+            }
+            .accessibilityLabel("Expand to Full Threads")
+            .accessibilityIdentifier("revue.splitThread.expandFullButton")
+
+            T3CircleIconButton(
+                systemImage: "xmark",
+                size: 30
+            ) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    mode = .hidden
+                }
+            }
+            .accessibilityLabel("Close Split Pane")
+            .accessibilityIdentifier("revue.splitThread.closeButton")
         }
+        .padding(.horizontal, 12)
+        .padding(.top, 9)
+        .padding(.bottom, 8)
         .background {
             T3QueuePalette.sidebarBackground.opacity(0.92)
-                .ignoresSafeArea(.container, edges: isSplit ? .top : [])
+                .ignoresSafeArea(.container, edges: .top)
         }
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(T3QueuePalette.hairline)
                 .frame(height: 0.5)
         }
-    }
-
-    private func sheetDragGesture(containerHeight: CGFloat, minimumDistance: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: minimumDistance)
-            .onChanged { value in
-                isDraggingSheet = true
-                sheetDragTranslationY = value.translation.height
-            }
-            .onEnded { value in
-                let velocityY = value.velocity.height
-                let next = CompanionThreadLayout.resolveSheetDragEnd(
-                    currentMode: mode,
-                    dragTranslationY: Double(value.translation.height),
-                    velocityY: Double(velocityY),
-                    containerHeight: Double(containerHeight)
-                )
-                isDraggingSheet = false
-                sheetDragTranslationY = 0
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                    mode = next
-                }
-            }
     }
 
     private func threadSwitcherMenuItem(
@@ -776,7 +459,7 @@ struct CompanionThreadHost<CodeContent: View>: View {
                     .clipShape(Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityIdentifier("revue.companion.switchLinkedButton")
+            .accessibilityIdentifier("revue.splitThread.switchLinkedButton")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -788,7 +471,7 @@ struct CompanionThreadHost<CodeContent: View>: View {
         }
     }
 
-    private var companionNewThreadBody: some View {
+    private var splitNewThreadBody: some View {
         T3NewThreadPane(
             api: store.api,
             serverURL: store.serverURL,
@@ -800,7 +483,7 @@ struct CompanionThreadHost<CodeContent: View>: View {
             queuedCount: store.totalQueuedCount,
             isSidebarVisible: false,
             isCompanionMode: true,
-            isVisibleInTab: isCodeTabActive && mode.isExpandedSurface,
+            isVisibleInTab: isCodeTabActive && mode == .split,
             queueBadgeCount: store.activeBadgeCount,
             selectedRepo: $store.draftSelectedRepo,
             workspaceMode: $store.draftWorkspaceMode,
@@ -818,7 +501,6 @@ struct CompanionThreadHost<CodeContent: View>: View {
             submitError: store.draftSubmitError,
             onToggleSidebar: {},
             onSelectWorkspaceTab: nil,
-            onDockOverCode: nil,
             onModelSelectionChanged: { backend, model, effort in
                 store.persistDraftModelSelection(backend: backend, model: model, effort: effort)
             },
@@ -837,7 +519,7 @@ struct CompanionThreadHost<CodeContent: View>: View {
         )
     }
 
-    private func companionDetailBody(for sess: WorkSession) -> some View {
+    private func splitDetailBody(for sess: WorkSession) -> some View {
         let queueIdx = store.allOrderedQueuedSessions.firstIndex(where: { $0.id == sess.id })
         let canUp = (queueIdx ?? 0) > 0
         let canDown: Bool = {
@@ -874,7 +556,7 @@ struct CompanionThreadHost<CodeContent: View>: View {
             embeddedInSplitView: true,
             isCompanionMode: true,
             isSidebarVisible: false,
-            isVisibleInTab: isCodeTabActive && mode.isExpandedSurface,
+            isVisibleInTab: isCodeTabActive && mode == .split,
             queueBadgeCount: store.activeBadgeCount,
             isQueuePaused: store.queuePaused,
             isQueueActionBusy: store.busySessionID != nil,
@@ -882,7 +564,6 @@ struct CompanionThreadHost<CodeContent: View>: View {
             canMoveQueueDown: canDown,
             onToggleSidebar: nil,
             onSelectWorkspaceTab: nil,
-            onDockOverCode: nil,
             onMoveQueueUp: moveUpHandler,
             onMoveQueueDown: moveDownHandler,
             onEditQueuedSession: { target in
@@ -900,163 +581,125 @@ struct CompanionThreadHost<CodeContent: View>: View {
         )
         .id(sess.id)
     }
-
-    // MARK: - Floating Mini-Pill (Minimized State)
-
-    private func companionMiniPill(containerWidth: CGFloat) -> some View {
-        let activeSession = store.selectedSession
-        let hasDraft = store.hasUnsentDraftForCurrentSelection
-        let title: String = {
-            if let activeSession {
-                return activeSession.title
-            }
-            if !store.trimmedDraftPrompt.isEmpty {
-                return "Draft: \(store.trimmedDraftPrompt)"
-            }
-            if let repo = store.draftSelectedRepo {
-                return "New thread · \(repo.displayName)"
-            }
-            return "Threads"
-        }()
-
-        return HStack(spacing: 0) {
-            Button {
-                let nextMode = CompanionThreadLayout.defaultOpenMode(forWidth: Double(containerWidth))
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                    mode = nextMode
-                }
-            } label: {
-                HStack(spacing: 7) {
-                    if let activeSession, activeSession.isActivelyRunning {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(T3QueuePalette.accentBlue)
-                            .frame(width: 16, height: 16)
-                    } else if hasDraft {
-                        Circle()
-                            .fill(T3QueuePalette.queuedAmber)
-                            .frame(width: 7, height: 7)
-                    } else if let activeSession {
-                        T3RepoMonogramBadge(
-                            name: activeSession.repoDisplayName,
-                            colorKey: activeSession.repoPath,
-                            size: 18
-                        )
-                    } else {
-                        Image(systemName: "bubble.left.and.text.bubble.right.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(T3QueuePalette.accentBlue)
-                    }
-
-                    Text(title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(T3QueuePalette.textPrimary)
-                        .lineLimit(1)
-                        .frame(maxWidth: 195, alignment: .leading)
-
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(T3QueuePalette.textSecondary)
-                }
-                .padding(.leading, 12)
-                .padding(.trailing, 8)
-                .frame(height: 38)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Restore Thread Drawer")
-            .accessibilityIdentifier("revue.companion.miniPill")
-
-            Rectangle()
-                .fill(T3QueuePalette.hairline)
-                .frame(width: 1, height: 18)
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    mode = .hidden
-                }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(T3QueuePalette.textSecondary)
-                    .frame(width: 34, height: 38)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Dismiss Thread Pill")
-            .accessibilityIdentifier("revue.companion.miniPillClose")
-        }
-        .background(T3QueuePalette.elevatedSurface.opacity(0.96))
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .stroke(
-                    hasDraft
-                        ? T3QueuePalette.queuedAmber.opacity(0.45)
-                        : T3QueuePalette.accentBlue.opacity(0.40),
-                    lineWidth: 1
-                )
-        )
-        .shadow(color: Color.black.opacity(0.45), radius: 14, x: 0, y: 4)
-    }
 }
 
-// MARK: - UIKit Right-Edge Swipe-to-Open Bridge
+// MARK: - Interactive Workspace Flip Gesture Bridge (Top-Bar Swipe + 2-Finger Swipe Anywhere)
 
+/// Attaches two non-conflicting UIKit pan gestures to the root workspace host view so users can
+/// glide 1:1 between Code (Reviews/Files) and Full Threads without fighting 1-finger scrolling,
+/// pinch-to-zoom, left-edge Navigator/Sidebar swipes, or iPadOS right-edge system gestures:
+/// 1. **Top-Bar Horizontal Swipe (1 finger)**: Drag left/right anywhere along the 52pt detail top bar.
+/// 2. **2-Finger Horizontal Swipe Anywhere**: Parallel 2-finger flick left/right anywhere on screen.
 @MainActor
-private struct RightEdgeSwipeOpenBridge: UIViewRepresentable {
-    let isEnabled: Bool
-    let onEdgeOpen: @MainActor () -> Void
+struct WorkspaceFlipGestureBridge: UIViewRepresentable {
+    let origin: WorkspaceFlipPhysics.FlipOrigin
+    let isSplit: Bool
+    let isSidebarVisible: Bool
+    let containerWidth: CGFloat
+    let onFlipBegan: @MainActor (WorkspaceFlipPhysics.FlipOrigin, Bool) -> Void
+    let onFlipChanged: @MainActor (CGFloat) -> Void
+    let onFlipEnded: @MainActor (CGFloat, CGFloat, WorkspaceFlipPhysics.FlipOrigin, Bool) -> Void
+    let onFlipCancelled: @MainActor () -> Void
 
-    func makeUIView(context: Context) -> RightEdgeSwipeAnchorView {
-        let view = RightEdgeSwipeAnchorView(frame: .zero)
+    func makeUIView(context: Context) -> WorkspaceFlipAnchorView {
+        let view = WorkspaceFlipAnchorView(frame: .zero)
         view.backgroundColor = .clear
         view.isUserInteractionEnabled = false
         sync(view)
         return view
     }
 
-    func updateUIView(_ uiView: RightEdgeSwipeAnchorView, context: Context) {
+    func updateUIView(_ uiView: WorkspaceFlipAnchorView, context: Context) {
         sync(uiView)
     }
 
-    static func dismantleUIView(_ uiView: RightEdgeSwipeAnchorView, coordinator: ()) {
-        uiView.detachGesture()
+    static func dismantleUIView(_ uiView: WorkspaceFlipAnchorView, coordinator: ()) {
+        uiView.detachGestures()
     }
 
-    private func sync(_ view: RightEdgeSwipeAnchorView) {
-        view.isEdgeOpenEnabled = isEnabled
-        view.onEdgeOpen = onEdgeOpen
-        view.attachGestureIfNeeded()
+    private func sync(_ view: WorkspaceFlipAnchorView) {
+        view.currentOrigin = origin
+        view.isSplit = isSplit
+        view.isSidebarVisible = isSidebarVisible
+        view.containerWidth = containerWidth
+        view.onFlipBegan = onFlipBegan
+        view.onFlipChanged = onFlipChanged
+        view.onFlipEnded = onFlipEnded
+        view.onFlipCancelled = onFlipCancelled
+        view.attachGesturesIfNeeded()
         view.syncEnabledState()
     }
 }
 
 @MainActor
-private final class RightEdgeSwipeAnchorView: UIView {
-    var isEdgeOpenEnabled: Bool = false
-    var onEdgeOpen: (@MainActor () -> Void)?
+final class WorkspaceFlipAnchorView: UIView {
+    struct TrackedTouch {
+        let id: ObjectIdentifier
+        weak var touch: UITouch?
+        let startPoint: CGPoint
+    }
+
+    var currentOrigin: WorkspaceFlipPhysics.FlipOrigin = .code
+    var isSplit: Bool = false
+    var isSidebarVisible: Bool = false
+    var containerWidth: CGFloat = 744
+
+    var onFlipBegan: (@MainActor (WorkspaceFlipPhysics.FlipOrigin, Bool) -> Void)?
+    var onFlipChanged: (@MainActor (CGFloat) -> Void)?
+    var onFlipEnded: (@MainActor (CGFloat, CGFloat, WorkspaceFlipPhysics.FlipOrigin, Bool) -> Void)?
+    var onFlipCancelled: (@MainActor () -> Void)?
 
     private weak var attachedHostView: UIView?
-    private var gestureDelegate: RightEdgeSwipeDelegate?
-    fileprivate weak var lastEdgeTouchView: UIView?
-    fileprivate let rightEdgeGesture: UIScreenEdgePanGestureRecognizer
+    private var gestureDelegate: WorkspaceFlipGestureDelegate?
+
+    fileprivate let topBarFlipGesture: UIPanGestureRecognizer
+    fileprivate let twoFingerFlipGesture: UIPanGestureRecognizer
+
+    // Tracking state for active flip drag
+    private var isTrackingTopBarFlip: Bool = false
+    private var isTrackingTwoFingerFlip: Bool = false
+    private var dragOriginSnapshot: WorkspaceFlipPhysics.FlipOrigin = .code
+    private var dragSplitSnapshot: Bool = false
+
+    fileprivate weak var lastTopBarTouchView: UIView?
+    fileprivate var topBarStartX: CGFloat?
+
+    fileprivate var trackedTwoFingerTouches: [TrackedTouch] = []
+    fileprivate var twoFingerTouchViews: [WeakViewBox] = []
+    private var lastTwoFingerTranslationX: CGFloat = 0
+    private var lastTwoFingerVelocityX: CGFloat = 0
+
+    struct WeakViewBox {
+        weak var view: UIView?
+    }
 
     override init(frame: CGRect) {
-        rightEdgeGesture = UIScreenEdgePanGestureRecognizer()
+        topBarFlipGesture = UIPanGestureRecognizer()
+        twoFingerFlipGesture = UIPanGestureRecognizer()
         super.init(frame: frame)
         backgroundColor = .clear
         isUserInteractionEnabled = false
 
-        let delegate = RightEdgeSwipeDelegate(anchorView: self)
+        let delegate = WorkspaceFlipGestureDelegate(anchorView: self)
         gestureDelegate = delegate
 
-        rightEdgeGesture.addTarget(self, action: #selector(handleRightEdgePan(_:)))
-        rightEdgeGesture.edges = .right
-        rightEdgeGesture.cancelsTouchesInView = true
-        rightEdgeGesture.delaysTouchesBegan = false
-        rightEdgeGesture.delegate = delegate
-        rightEdgeGesture.isEnabled = false
+        topBarFlipGesture.name = "revue.workspaceFlip.topBar"
+        topBarFlipGesture.addTarget(self, action: #selector(handleTopBarFlip(_:)))
+        topBarFlipGesture.minimumNumberOfTouches = 1
+        topBarFlipGesture.maximumNumberOfTouches = 1
+        topBarFlipGesture.cancelsTouchesInView = true
+        topBarFlipGesture.delaysTouchesBegan = false
+        topBarFlipGesture.delegate = delegate
+        topBarFlipGesture.isEnabled = false
+
+        twoFingerFlipGesture.name = "revue.workspaceFlip.twoFinger"
+        twoFingerFlipGesture.addTarget(self, action: #selector(handleTwoFingerFlip(_:)))
+        twoFingerFlipGesture.minimumNumberOfTouches = 2
+        twoFingerFlipGesture.maximumNumberOfTouches = 2
+        twoFingerFlipGesture.cancelsTouchesInView = true
+        twoFingerFlipGesture.delaysTouchesBegan = false
+        twoFingerFlipGesture.delegate = delegate
+        twoFingerFlipGesture.isEnabled = false
     }
 
     required init?(coder: NSCoder) {
@@ -1065,56 +708,123 @@ private final class RightEdgeSwipeAnchorView: UIView {
 
     override func didMoveToSuperview() {
         super.didMoveToSuperview()
-        attachGestureIfNeeded()
+        attachGesturesIfNeeded()
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window == nil {
-            detachGesture()
+            detachGestures()
         } else {
-            attachGestureIfNeeded()
+            attachGesturesIfNeeded()
         }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         if attachedHostView == nil, window != nil {
-            attachGestureIfNeeded()
+            attachGesturesIfNeeded()
         }
     }
 
-    func attachGestureIfNeeded() {
+    func attachGesturesIfNeeded() {
         guard window != nil else { return }
         guard let targetHost = findHostView() else { return }
         if attachedHostView === targetHost {
             syncEnabledState()
             return
         }
-        detachGesture()
-        targetHost.addGestureRecognizer(rightEdgeGesture)
+        detachGestures()
+        targetHost.addGestureRecognizer(topBarFlipGesture)
+        targetHost.addGestureRecognizer(twoFingerFlipGesture)
         attachedHostView = targetHost
         syncEnabledState()
     }
 
-    func detachGesture() {
-        lastEdgeTouchView = nil
+    func detachGestures() {
+        resetTopBarTracking()
+        resetTwoFingerTracking()
         if let host = attachedHostView {
-            host.removeGestureRecognizer(rightEdgeGesture)
+            host.removeGestureRecognizer(topBarFlipGesture)
+            host.removeGestureRecognizer(twoFingerFlipGesture)
         }
         attachedHostView = nil
         syncEnabledState()
     }
 
     func syncEnabledState() {
-        let shouldEnable = (attachedHostView != nil) && isEdgeOpenEnabled
-        if rightEdgeGesture.isEnabled != shouldEnable {
-            rightEdgeGesture.isEnabled = shouldEnable
+        let hasHost = (attachedHostView != nil)
+        // Top-bar flip yields when sidebar is open so left-drag cleanly closes sidebar.
+        let enableTopBar = hasHost && !isSidebarVisible
+        if topBarFlipGesture.isEnabled != enableTopBar {
+            topBarFlipGesture.isEnabled = enableTopBar
+        }
+        let enableTwoFinger = hasHost
+        if twoFingerFlipGesture.isEnabled != enableTwoFinger {
+            twoFingerFlipGesture.isEnabled = enableTwoFinger
         }
     }
 
     fileprivate var hostView: UIView? {
         attachedHostView
+    }
+
+    fileprivate func pruneEndedTwoFingerTouches() {
+        trackedTwoFingerTouches.removeAll { entry in
+            guard let touch = entry.touch else { return true }
+            return touch.phase == .ended || touch.phase == .cancelled
+        }
+        twoFingerTouchViews.removeAll { $0.view == nil }
+    }
+
+    fileprivate func recordTwoFingerTouch(_ touch: UITouch, in hostView: UIView) {
+        pruneEndedTwoFingerTouches()
+        let id = ObjectIdentifier(touch)
+        if !trackedTwoFingerTouches.contains(where: { $0.id == id }) {
+            // Re-base any already-active first finger to its current position at the instant
+            // the second finger lands so prior 1-finger scrolling never pollutes 2-finger deltas
+            // or initial pinch span.
+            trackedTwoFingerTouches = trackedTwoFingerTouches.compactMap { entry in
+                guard let existing = entry.touch,
+                      existing.phase != .ended,
+                      existing.phase != .cancelled else {
+                    return nil
+                }
+                return TrackedTouch(
+                    id: entry.id,
+                    touch: existing,
+                    startPoint: existing.location(in: hostView)
+                )
+            }
+            if trackedTwoFingerTouches.count >= 4 {
+                trackedTwoFingerTouches.removeFirst()
+            }
+            trackedTwoFingerTouches.append(
+                TrackedTouch(id: id, touch: touch, startPoint: touch.location(in: hostView))
+            )
+        }
+        if let v = touch.view {
+            if twoFingerTouchViews.count >= 4 {
+                twoFingerTouchViews.removeFirst()
+            }
+            twoFingerTouchViews.append(WeakViewBox(view: v))
+        }
+    }
+
+    fileprivate func activeTwoFingerTouchPair(in hostView: UIView) -> (
+        f0Start: CGPoint, f0Cur: CGPoint, f1Start: CGPoint, f1Cur: CGPoint
+    )? {
+        pruneEndedTwoFingerTouches()
+        let active: [(start: CGPoint, cur: CGPoint)] = trackedTwoFingerTouches.compactMap { entry in
+            guard let touch = entry.touch,
+                  touch.phase != .ended,
+                  touch.phase != .cancelled else {
+                return nil
+            }
+            return (entry.startPoint, touch.location(in: hostView))
+        }
+        guard active.count >= 2 else { return nil }
+        return (active[0].start, active[0].cur, active[1].start, active[1].cur)
     }
 
     fileprivate func hasActiveModalPresentation() -> Bool {
@@ -1133,33 +843,91 @@ private final class RightEdgeSwipeAnchorView: UIView {
         return false
     }
 
-    private func cancelCompetingNonPanGestures(
-        startingFrom startView: UIView?,
-        upTo rootView: UIView,
-        excluding activeRecognizer: UIGestureRecognizer
-    ) {
-        var visited = Set<ObjectIdentifier>()
+    fileprivate func shouldYieldTopBarTouch(_ startView: UIView?) -> Bool {
         var cursor = startView
-        while let view = cursor {
-            cancelNonPanGestures(on: view, excluding: activeRecognizer, visited: &visited)
-            if view === rootView {
-                break
+        while let view = cursor, view !== attachedHostView {
+            if view is UISlider || view is UISwitch || view is UISegmentedControl {
+                return true
+            }
+            if (view is UITextField || view is UITextView) && view.isFirstResponder {
+                return true
             }
             cursor = view.superview
         }
-        cancelNonPanGestures(on: rootView, excluding: activeRecognizer, visited: &visited)
+        return false
     }
 
-    private func cancelNonPanGestures(
+    private func cancelCompetingGestures(
+        startingFrom startViews: [UIView?],
+        upTo rootView: UIView,
+        excluding activeRecognizer: UIGestureRecognizer,
+        includeScrollAndPinch: Bool
+    ) {
+        var visited = Set<ObjectIdentifier>()
+        for startView in startViews {
+            var cursor = startView
+            while let view = cursor {
+                cancelGestures(
+                    on: view,
+                    excluding: activeRecognizer,
+                    includeScrollAndPinch: includeScrollAndPinch,
+                    visited: &visited
+                )
+                if view === rootView {
+                    break
+                }
+                cursor = view.superview
+            }
+        }
+        cancelGestures(
+            on: rootView,
+            excluding: activeRecognizer,
+            includeScrollAndPinch: includeScrollAndPinch,
+            visited: &visited
+        )
+    }
+
+    private func cancelGestures(
         on view: UIView,
         excluding activeRecognizer: UIGestureRecognizer,
+        includeScrollAndPinch: Bool,
         visited: inout Set<ObjectIdentifier>
     ) {
         guard let recognizers = view.gestureRecognizers else { return }
         for recognizer in recognizers {
             let id = ObjectIdentifier(recognizer)
             guard visited.insert(id).inserted else { continue }
-            guard recognizer !== activeRecognizer, recognizer.isEnabled else { continue }
+            guard recognizer !== activeRecognizer,
+                  recognizer !== topBarFlipGesture,
+                  recognizer !== twoFingerFlipGesture,
+                  recognizer.isEnabled else {
+                continue
+            }
+
+            if includeScrollAndPinch {
+                if let scrollView = recognizer.view as? UIScrollView,
+                   recognizer === scrollView.panGestureRecognizer {
+                    let isParticipating = recognizer.numberOfTouches > 0
+                        || recognizer.state == .began
+                        || recognizer.state == .changed
+                    if isParticipating {
+                        recognizer.isEnabled = false
+                        recognizer.isEnabled = true
+                    }
+                    continue
+                }
+                if recognizer is UIPinchGestureRecognizer {
+                    let isParticipating = recognizer.numberOfTouches > 0
+                        || recognizer.state == .began
+                        || recognizer.state == .changed
+                    if isParticipating {
+                        recognizer.isEnabled = false
+                        recognizer.isEnabled = true
+                    }
+                    continue
+                }
+            }
+
             guard !(recognizer is UIPanGestureRecognizer),
                   !(recognizer is UITapGestureRecognizer),
                   !(recognizer is UISwipeGestureRecognizer),
@@ -1225,25 +993,159 @@ private final class RightEdgeSwipeAnchorView: UIView {
         return hostingFallback
     }
 
-    @objc private func handleRightEdgePan(_ gr: UIScreenEdgePanGestureRecognizer) {
+    private func resetTopBarTracking() {
+        isTrackingTopBarFlip = false
+        lastTopBarTouchView = nil
+        topBarStartX = nil
+    }
+
+    private func resetTwoFingerTracking() {
+        isTrackingTwoFingerFlip = false
+        trackedTwoFingerTouches.removeAll()
+        twoFingerTouchViews.removeAll()
+        lastTwoFingerTranslationX = 0
+        lastTwoFingerVelocityX = 0
+    }
+
+    // MARK: - Gesture Handlers
+
+    @objc private func handleTopBarFlip(_ gr: UIPanGestureRecognizer) {
+        guard let host = attachedHostView else { return }
+        var translation = gr.translation(in: host)
+        let velocity = gr.velocity(in: host)
+        let width = max(1, containerWidth > 1 ? containerWidth : host.bounds.width)
+
         switch gr.state {
         case .began:
-            guard isEdgeOpenEnabled else {
-                lastEdgeTouchView = nil
-                return
+            isTrackingTopBarFlip = true
+            dragOriginSnapshot = currentOrigin
+            dragSplitSnapshot = isSplit
+            if gr.numberOfTouches > 0, let startX = topBarStartX {
+                let rawX = gr.location(in: host).x - startX
+                if abs(translation.x) < 1 && abs(rawX) > 1 {
+                    translation.x = rawX
+                    gr.setTranslation(translation, in: host)
+                }
             }
-            if let host = attachedHostView {
-                cancelCompetingNonPanGestures(
-                    startingFrom: lastEdgeTouchView,
-                    upTo: host,
-                    excluding: gr
+            cancelCompetingGestures(
+                startingFrom: [lastTopBarTouchView],
+                upTo: host,
+                excluding: gr,
+                includeScrollAndPinch: false
+            )
+            onFlipBegan?(dragOriginSnapshot, dragSplitSnapshot)
+            let clamped = CGFloat(
+                WorkspaceFlipPhysics.clampedFlipOffset(
+                    translationX: Double(translation.x),
+                    containerWidth: Double(width),
+                    origin: dragOriginSnapshot,
+                    isSplit: dragSplitSnapshot
                 )
-            }
-            lastEdgeTouchView = nil
-            onEdgeOpen?()
+            )
+            onFlipChanged?(clamped)
 
-        case .ended, .cancelled, .failed:
-            lastEdgeTouchView = nil
+        case .changed:
+            guard isTrackingTopBarFlip else { return }
+            let clamped = CGFloat(
+                WorkspaceFlipPhysics.clampedFlipOffset(
+                    translationX: Double(translation.x),
+                    containerWidth: Double(width),
+                    origin: dragOriginSnapshot,
+                    isSplit: dragSplitSnapshot
+                )
+            )
+            onFlipChanged?(clamped)
+
+        case .ended:
+            let wasTracking = isTrackingTopBarFlip
+            let originSnap = dragOriginSnapshot
+            let splitSnap = dragSplitSnapshot
+            resetTopBarTracking()
+            guard wasTracking else { return }
+            onFlipEnded?(translation.x, velocity.x, originSnap, splitSnap)
+
+        case .cancelled, .failed:
+            let wasTracking = isTrackingTopBarFlip
+            resetTopBarTracking()
+            guard wasTracking else { return }
+            onFlipCancelled?()
+
+        default:
+            break
+        }
+    }
+
+    @objc private func handleTwoFingerFlip(_ gr: UIPanGestureRecognizer) {
+        guard let host = attachedHostView else { return }
+        var translation = gr.translation(in: host)
+        let velocity = gr.velocity(in: host)
+        let width = max(1, containerWidth > 1 ? containerWidth : host.bounds.width)
+
+        switch gr.state {
+        case .began:
+            isTrackingTwoFingerFlip = true
+            dragOriginSnapshot = currentOrigin
+            dragSplitSnapshot = isSplit
+            if abs(translation.x) < 1, let pair = activeTwoFingerTouchPair(in: host) {
+                let rawAvgX = ((pair.f0Cur.x - pair.f0Start.x) + (pair.f1Cur.x - pair.f1Start.x)) * 0.5
+                if abs(rawAvgX) > 1 {
+                    translation.x = rawAvgX
+                    gr.setTranslation(translation, in: host)
+                }
+            }
+            lastTwoFingerTranslationX = translation.x
+            lastTwoFingerVelocityX = velocity.x
+            cancelCompetingGestures(
+                startingFrom: twoFingerTouchViews.map(\.view),
+                upTo: host,
+                excluding: gr,
+                includeScrollAndPinch: true
+            )
+            onFlipBegan?(dragOriginSnapshot, dragSplitSnapshot)
+            let clamped = CGFloat(
+                WorkspaceFlipPhysics.clampedFlipOffset(
+                    translationX: Double(translation.x),
+                    containerWidth: Double(width),
+                    origin: dragOriginSnapshot,
+                    isSplit: dragSplitSnapshot
+                )
+            )
+            onFlipChanged?(clamped)
+
+        case .changed:
+            guard isTrackingTwoFingerFlip else { return }
+            // Preserve the last stable 2-finger metrics so lifting one finger slightly before the
+            // other never introduces a centroid jump right before `.ended`.
+            if gr.numberOfTouches >= 2 {
+                lastTwoFingerTranslationX = translation.x
+                lastTwoFingerVelocityX = velocity.x
+            }
+            let effectiveX = gr.numberOfTouches >= 2 ? translation.x : lastTwoFingerTranslationX
+            let clamped = CGFloat(
+                WorkspaceFlipPhysics.clampedFlipOffset(
+                    translationX: Double(effectiveX),
+                    containerWidth: Double(width),
+                    origin: dragOriginSnapshot,
+                    isSplit: dragSplitSnapshot
+                )
+            )
+            onFlipChanged?(clamped)
+
+        case .ended:
+            let wasTracking = isTrackingTwoFingerFlip
+            let originSnap = dragOriginSnapshot
+            let splitSnap = dragSplitSnapshot
+            let finalX = gr.numberOfTouches >= 2 ? translation.x : lastTwoFingerTranslationX
+            let finalVX = gr.numberOfTouches >= 2 ? velocity.x : lastTwoFingerVelocityX
+            resetTwoFingerTracking()
+            guard wasTracking else { return }
+            onFlipEnded?(finalX, finalVX, originSnap, splitSnap)
+
+        case .cancelled, .failed:
+            let wasTracking = isTrackingTwoFingerFlip
+            resetTwoFingerTracking()
+            guard wasTracking else { return }
+            onFlipCancelled?()
 
         default:
             break
@@ -1252,17 +1154,16 @@ private final class RightEdgeSwipeAnchorView: UIView {
 }
 
 @MainActor
-private final class RightEdgeSwipeDelegate: NSObject, UIGestureRecognizerDelegate {
-    private weak var anchorView: RightEdgeSwipeAnchorView?
+private final class WorkspaceFlipGestureDelegate: NSObject, UIGestureRecognizerDelegate {
+    private weak var anchorView: WorkspaceFlipAnchorView?
 
-    init(anchorView: RightEdgeSwipeAnchorView) {
+    init(anchorView: WorkspaceFlipAnchorView) {
         self.anchorView = anchorView
         super.init()
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard let anchor = anchorView,
-              anchor.isEdgeOpenEnabled,
               let hostView = anchor.hostView,
               hostView.window != nil,
               hostView.bounds.width > 1,
@@ -1272,27 +1173,112 @@ private final class RightEdgeSwipeDelegate: NSObject, UIGestureRecognizerDelegat
         if anchor.hasActiveModalPresentation() {
             return false
         }
-        let rightEdgeZone = max(44, hostView.safeAreaInsets.right + 44)
-        let x = touch.location(in: hostView).x
-        guard x >= (hostView.bounds.width - rightEdgeZone) else { return false }
-        anchor.lastEdgeTouchView = touch.view
+
+        if gestureRecognizer === anchor.topBarFlipGesture {
+            guard !anchor.isSidebarVisible else { return false }
+            let pt = touch.location(in: hostView)
+            let topMinY = hostView.safeAreaInsets.top
+            let topMaxY = topMinY + CGFloat(WorkspaceFlipPhysics.topBarBandHeightPt)
+            guard pt.y >= topMinY && pt.y <= topMaxY else { return false }
+            let minX = hostView.safeAreaInsets.left + CGFloat(WorkspaceFlipPhysics.topBarLeadingExclusionPt)
+            let maxX = hostView.bounds.width - hostView.safeAreaInsets.right - CGFloat(WorkspaceFlipPhysics.topBarTrailingExclusionPt)
+            guard pt.x >= minX && pt.x <= maxX else { return false }
+            guard !anchor.shouldYieldTopBarTouch(touch.view) else { return false }
+            anchor.lastTopBarTouchView = touch.view
+            anchor.topBarStartX = pt.x
+            return true
+        }
+
+        if gestureRecognizer === anchor.twoFingerFlipGesture {
+            anchor.recordTwoFingerTouch(touch, in: hostView)
+            return true
+        }
+
         return true
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard let anchor = anchorView,
-              anchor.isEdgeOpenEnabled,
               let hostView = anchor.hostView else {
             return false
         }
-        let velocity = anchor.rightEdgeGesture.velocity(in: hostView)
-        let translation = anchor.rightEdgeGesture.translation(in: hostView)
-        return CompanionThreadLayout.shouldBeginRightEdgeOpenPan(
-            translationX: Double(translation.x),
-            translationY: Double(translation.y),
-            velocityX: Double(velocity.x),
-            velocityY: Double(velocity.y)
-        )
+
+        if gestureRecognizer === anchor.topBarFlipGesture {
+            guard !anchor.isSidebarVisible else { return false }
+            let translation = anchor.topBarFlipGesture.translation(in: hostView)
+            let velocity = anchor.topBarFlipGesture.velocity(in: hostView)
+            return WorkspaceFlipPhysics.shouldBeginTopBarFlip(
+                translationX: Double(translation.x),
+                translationY: Double(translation.y),
+                velocityX: Double(velocity.x),
+                velocityY: Double(velocity.y),
+                origin: anchor.currentOrigin,
+                isSplit: anchor.isSplit
+            )
+        }
+
+        if gestureRecognizer === anchor.twoFingerFlipGesture {
+            guard anchor.twoFingerFlipGesture.numberOfTouches == 2 else { return false }
+            let translation = anchor.twoFingerFlipGesture.translation(in: hostView)
+            let velocity = anchor.twoFingerFlipGesture.velocity(in: hostView)
+            if let pair = anchor.activeTwoFingerTouchPair(in: hostView) {
+                let dx0 = Double(pair.f0Cur.x - pair.f0Start.x)
+                let dy0 = Double(pair.f0Cur.y - pair.f0Start.y)
+                let dx1 = Double(pair.f1Cur.x - pair.f1Start.x)
+                let dy1 = Double(pair.f1Cur.y - pair.f1Start.y)
+                let initialSpan = hypot(
+                    Double(pair.f1Start.x - pair.f0Start.x),
+                    Double(pair.f1Start.y - pair.f0Start.y)
+                )
+                let currentSpan = hypot(
+                    Double(pair.f1Cur.x - pair.f0Cur.x),
+                    Double(pair.f1Cur.y - pair.f0Cur.y)
+                )
+                return WorkspaceFlipPhysics.shouldBeginTwoFingerFlip(
+                    translationX: Double(translation.x),
+                    translationY: Double(translation.y),
+                    velocityX: Double(velocity.x),
+                    velocityY: Double(velocity.y),
+                    finger0DeltaX: dx0,
+                    finger0DeltaY: dy0,
+                    finger1DeltaX: dx1,
+                    finger1DeltaY: dy1,
+                    initialSpan: initialSpan,
+                    currentSpan: currentSpan,
+                    origin: anchor.currentOrigin,
+                    isSplit: anchor.isSplit
+                )
+            }
+            return WorkspaceFlipPhysics.shouldBeginTopBarFlip(
+                translationX: Double(translation.x),
+                translationY: Double(translation.y),
+                velocityX: Double(velocity.x),
+                velocityY: Double(velocity.y),
+                origin: anchor.currentOrigin,
+                isSplit: anchor.isSplit
+            )
+        }
+
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard let anchor = anchorView,
+              let hostView = anchor.hostView,
+              otherGestureRecognizer.isEnabled else {
+            return false
+        }
+        // Always yield to the Review Navigator slide-over close pan when that drawer is open.
+        if otherGestureRecognizer.name == SidebarSwipeGestureNames.overlayClosePan,
+           let otherView = otherGestureRecognizer.view,
+           otherView !== hostView,
+           otherView.isDescendant(of: hostView) {
+            return true
+        }
+        return false
     }
 
     func gestureRecognizer(
@@ -1300,22 +1286,22 @@ private final class RightEdgeSwipeDelegate: NSObject, UIGestureRecognizerDelegat
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         guard let anchor = anchorView,
-              anchor.isEdgeOpenEnabled,
               gestureRecognizer.isEnabled,
               let hostView = anchor.hostView,
               let window = hostView.window else {
             return false
         }
-        if let scrollView = otherGestureRecognizer.view as? UIScrollView,
-           scrollView.window === window,
-           otherGestureRecognizer === scrollView.panGestureRecognizer {
-            return true
-        }
-        if otherGestureRecognizer is UITapGestureRecognizer,
+        // Only require taps inside the top bar to defer to topBarFlipGesture; NEVER delay
+        // code canvas taps or 1-finger scroll views.
+        if gestureRecognizer === anchor.topBarFlipGesture,
+           !anchor.isSidebarVisible,
+           otherGestureRecognizer is UITapGestureRecognizer,
            let otherView = otherGestureRecognizer.view,
            otherView.window === window,
            otherView.isDescendant(of: hostView) {
-            return true
+            let otherFrame = otherView.convert(otherView.bounds, to: hostView)
+            let topMaxY = hostView.safeAreaInsets.top + CGFloat(WorkspaceFlipPhysics.topBarBandHeightPt)
+            return otherFrame.minY <= topMaxY
         }
         return false
     }
@@ -1325,21 +1311,52 @@ private final class RightEdgeSwipeDelegate: NSObject, UIGestureRecognizerDelegat
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         guard let anchor = anchorView,
-              anchor.isEdgeOpenEnabled,
               gestureRecognizer.isEnabled else {
             return false
         }
-        if otherGestureRecognizer is UIPanGestureRecognizer
-            || otherGestureRecognizer is UITapGestureRecognizer
-            || otherGestureRecognizer is UISwipeGestureRecognizer
-            || otherGestureRecognizer is UIPinchGestureRecognizer
-            || otherGestureRecognizer is UIRotationGestureRecognizer {
+        if otherGestureRecognizer === anchor.topBarFlipGesture
+            || otherGestureRecognizer === anchor.twoFingerFlipGesture {
             return false
         }
-        if let longPress = otherGestureRecognizer as? UILongPressGestureRecognizer,
-           longPress.minimumPressDuration > 0.05 {
-            return false
+
+        if gestureRecognizer === anchor.topBarFlipGesture {
+            if otherGestureRecognizer is UIPanGestureRecognizer
+                || otherGestureRecognizer is UITapGestureRecognizer
+                || otherGestureRecognizer is UISwipeGestureRecognizer
+                || otherGestureRecognizer is UIPinchGestureRecognizer
+                || otherGestureRecognizer is UIRotationGestureRecognizer {
+                return false
+            }
+            if let longPress = otherGestureRecognizer as? UILongPressGestureRecognizer,
+               longPress.minimumPressDuration > 0.05 {
+                return false
+            }
+            return true
         }
-        return true
+
+        if gestureRecognizer === anchor.twoFingerFlipGesture {
+            // Allow 1-finger scrolling & pinch recognizers to start unimpeded; once two parallel
+            // fingers confirm a horizontal flip in `.began`, we explicitly cancel competing scroll/pinch.
+            if let scrollView = otherGestureRecognizer.view as? UIScrollView,
+               otherGestureRecognizer === scrollView.panGestureRecognizer {
+                return true
+            }
+            if otherGestureRecognizer is UIPinchGestureRecognizer {
+                return true
+            }
+            if otherGestureRecognizer is UIPanGestureRecognizer
+                || otherGestureRecognizer is UITapGestureRecognizer
+                || otherGestureRecognizer is UISwipeGestureRecognizer
+                || otherGestureRecognizer is UIRotationGestureRecognizer {
+                return false
+            }
+            if let longPress = otherGestureRecognizer as? UILongPressGestureRecognizer,
+               longPress.minimumPressDuration > 0.05 {
+                return false
+            }
+            return true
+        }
+
+        return false
     }
 }

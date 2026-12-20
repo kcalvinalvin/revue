@@ -10,8 +10,14 @@ struct WorkQueueTabView: View {
     @ObservedObject var store: WorkQueueStore
     @Binding var isSidebarVisible: Bool
     var returnCodeTab: RevueWorkspaceTab = .reviews
-    let onSelectTab: @MainActor (RevueWorkspaceTab) -> Void
-    let onDockOverCode: @MainActor () -> Void
+    var activeReviewID: String? = nil
+    var canLandscapeSplit: Bool = false
+    var isLandscapeSplit: Bool = false
+    var isCompactFlipToggle: Bool = false
+    let onSelectTabFromSidebar: @MainActor (RevueWorkspaceTab) -> Void
+    let onFlipToCode: @MainActor () -> Void
+    let onFlipToThreads: @MainActor () -> Void
+    let onToggleLandscapeSplit: @MainActor () -> Void
     var isTabActive: Bool = true
     let onOpenReviewById: @MainActor (String) -> Void
 
@@ -190,18 +196,15 @@ struct WorkQueueTabView: View {
 
     private func sidebarPane(collapseAfterSelect: Bool) -> some View {
         VStack(spacing: 0) {
-            T3ThreadsSidebarTopBar(
-                returnCodeTab: returnCodeTab,
+            T3UnifiedSidebarHeader(
+                selectedTab: .threads,
                 isLoading: store.isLoading && (!store.sessions.isEmpty || !store.repos.isEmpty),
-                onBackToRevue: {
-                    onSelectTab(returnCodeTab)
+                threadsBadgeCount: store.activeBadgeCount,
+                hasUnsentThreadDraft: store.hasUnsentDraftForCurrentSelection,
+                onTapBrand: {
+                    store.selectManually(.newThread, forReviewID: activeReviewID ?? "__none__")
                 },
-                onSelectCodeTab: { tab in
-                    onSelectTab(tab)
-                },
-                onTapTitle: {
-                    store.selection = .newThread
-                }
+                onSelectTab: onSelectTabFromSidebar
             ) {
                 T3CircleIconButton(
                     systemImage: isSearchVisible ? "xmark" : "magnifyingglass",
@@ -226,7 +229,7 @@ struct WorkQueueTabView: View {
                     size: 30,
                     isActive: store.selection == .newThread
                 ) {
-                    store.selection = .newThread
+                    store.selectManually(.newThread, forReviewID: activeReviewID ?? "__none__")
                     if collapseAfterSelect {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             isSidebarVisible = false
@@ -538,7 +541,7 @@ struct WorkQueueTabView: View {
         let title = store.trimmedDraftPrompt.isEmpty ? "New thread" : store.trimmedDraftPrompt
 
         return Button {
-            store.selection = .newThread
+            store.selectManually(.newThread, forReviewID: activeReviewID ?? "__none__")
             if collapseAfterSelect {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     isSidebarVisible = false
@@ -595,7 +598,7 @@ struct WorkQueueTabView: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             Button {
-                store.selection = .session(sess.id)
+                store.selectManually(.session(sess.id), forReviewID: activeReviewID ?? "__none__")
                 if collapseAfterSelect {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         isSidebarVisible = false
@@ -795,11 +798,15 @@ struct WorkQueueTabView: View {
             }
         }
 
-        Button {
-            store.selection = .session(sess.id)
-            onDockOverCode()
-        } label: {
-            Label("Dock Alongside Code", systemImage: "rectangle.righthalf.inset.filled")
+        if canLandscapeSplit {
+            Button {
+                store.selectManually(.session(sess.id), forReviewID: activeReviewID ?? "__none__")
+                if !isLandscapeSplit {
+                    onToggleLandscapeSplit()
+                }
+            } label: {
+                Label("Split Alongside Code", systemImage: "rectangle.split.2x1")
+            }
         }
 
         if sess.isQueued {
@@ -1050,6 +1057,10 @@ struct WorkQueueTabView: View {
             isCompanionMode: false,
             isVisibleInTab: isTabActive,
             queueBadgeCount: store.activeBadgeCount,
+            returnCodeTab: returnCodeTab,
+            canLandscapeSplit: canLandscapeSplit,
+            isLandscapeSplit: isLandscapeSplit,
+            isCompactFlipToggle: isCompactFlipToggle,
             selectedRepo: $store.draftSelectedRepo,
             workspaceMode: $store.draftWorkspaceMode,
             availableRefs: $store.draftAvailableRefs,
@@ -1069,8 +1080,10 @@ struct WorkQueueTabView: View {
                     isSidebarVisible.toggle()
                 }
             },
-            onSelectWorkspaceTab: onSelectTab,
-            onDockOverCode: onDockOverCode,
+            onSelectWorkspaceTab: onSelectTabFromSidebar,
+            onFlipToCode: onFlipToCode,
+            onFlipToThreads: onFlipToThreads,
+            onToggleLandscapeSplit: onToggleLandscapeSplit,
             onModelSelectionChanged: { backend, model, effort in
                 store.persistDraftModelSelection(backend: backend, model: model, effort: effort)
             },
@@ -1128,6 +1141,10 @@ struct WorkQueueTabView: View {
             isSidebarVisible: isSidebarVisible,
             isVisibleInTab: isTabActive,
             queueBadgeCount: store.activeBadgeCount,
+            returnCodeTab: returnCodeTab,
+            canLandscapeSplit: canLandscapeSplit,
+            isLandscapeSplit: isLandscapeSplit,
+            isCompactFlipToggle: isCompactFlipToggle,
             isQueuePaused: store.queuePaused,
             isQueueActionBusy: store.busySessionID != nil,
             canMoveQueueUp: canUp,
@@ -1137,8 +1154,10 @@ struct WorkQueueTabView: View {
                     isSidebarVisible.toggle()
                 }
             },
-            onSelectWorkspaceTab: onSelectTab,
-            onDockOverCode: onDockOverCode,
+            onSelectWorkspaceTab: onSelectTabFromSidebar,
+            onFlipToCode: onFlipToCode,
+            onFlipToThreads: onFlipToThreads,
+            onToggleLandscapeSplit: onToggleLandscapeSplit,
             onMoveQueueUp: moveUpHandler,
             onMoveQueueDown: moveDownHandler,
             onEditQueuedSession: { target in

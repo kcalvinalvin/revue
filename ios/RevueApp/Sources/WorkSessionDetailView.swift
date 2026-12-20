@@ -17,13 +17,19 @@ struct WorkSessionDetailView: View {
     var isSidebarVisible: Bool = true
     var isVisibleInTab: Bool = true
     var queueBadgeCount: Int = 0
+    var returnCodeTab: RevueWorkspaceTab = .reviews
+    var canLandscapeSplit: Bool = false
+    var isLandscapeSplit: Bool = false
+    var isCompactFlipToggle: Bool = false
     var isQueuePaused: Bool = false
     var isQueueActionBusy: Bool = false
     var canMoveQueueUp: Bool = false
     var canMoveQueueDown: Bool = false
     var onToggleSidebar: (@MainActor () -> Void)? = nil
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
-    var onDockOverCode: (@MainActor () -> Void)? = nil
+    var onFlipToCode: (@MainActor () -> Void)? = nil
+    var onFlipToThreads: (@MainActor () -> Void)? = nil
+    var onToggleLandscapeSplit: (@MainActor () -> Void)? = nil
     var onMoveQueueUp: (@MainActor () -> Void)? = nil
     var onMoveQueueDown: (@MainActor () -> Void)? = nil
     var onEditQueuedSession: (@MainActor (WorkSession) -> Void)? = nil
@@ -75,13 +81,19 @@ struct WorkSessionDetailView: View {
         isSidebarVisible: Bool = true,
         isVisibleInTab: Bool = true,
         queueBadgeCount: Int = 0,
+        returnCodeTab: RevueWorkspaceTab = .reviews,
+        canLandscapeSplit: Bool = false,
+        isLandscapeSplit: Bool = false,
+        isCompactFlipToggle: Bool = false,
         isQueuePaused: Bool = false,
         isQueueActionBusy: Bool = false,
         canMoveQueueUp: Bool = false,
         canMoveQueueDown: Bool = false,
         onToggleSidebar: (@MainActor () -> Void)? = nil,
         onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil,
-        onDockOverCode: (@MainActor () -> Void)? = nil,
+        onFlipToCode: (@MainActor () -> Void)? = nil,
+        onFlipToThreads: (@MainActor () -> Void)? = nil,
+        onToggleLandscapeSplit: (@MainActor () -> Void)? = nil,
         onMoveQueueUp: (@MainActor () -> Void)? = nil,
         onMoveQueueDown: (@MainActor () -> Void)? = nil,
         onEditQueuedSession: (@MainActor (WorkSession) -> Void)? = nil,
@@ -99,13 +111,19 @@ struct WorkSessionDetailView: View {
         self.isSidebarVisible = isSidebarVisible
         self.isVisibleInTab = isVisibleInTab
         self.queueBadgeCount = queueBadgeCount
+        self.returnCodeTab = returnCodeTab
+        self.canLandscapeSplit = canLandscapeSplit
+        self.isLandscapeSplit = isLandscapeSplit
+        self.isCompactFlipToggle = isCompactFlipToggle
         self.isQueuePaused = isQueuePaused
         self.isQueueActionBusy = isQueueActionBusy
         self.canMoveQueueUp = canMoveQueueUp
         self.canMoveQueueDown = canMoveQueueDown
         self.onToggleSidebar = onToggleSidebar
         self.onSelectWorkspaceTab = onSelectWorkspaceTab
-        self.onDockOverCode = onDockOverCode
+        self.onFlipToCode = onFlipToCode
+        self.onFlipToThreads = onFlipToThreads
+        self.onToggleLandscapeSplit = onToggleLandscapeSplit
         self.onMoveQueueUp = onMoveQueueUp
         self.onMoveQueueDown = onMoveQueueDown
         self.onEditQueuedSession = onEditQueuedSession
@@ -221,11 +239,11 @@ struct WorkSessionDetailView: View {
     // MARK: - Top Header Bar
 
     private var topHeaderBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if let onToggleSidebar {
                 T3SidebarToggleButton(
                     isSidebarVisible: isSidebarVisible,
-                    showActiveHighlight: false,
+                    showActiveHighlight: true,
                     activeTab: .threads,
                     queueBadgeCount: queueBadgeCount,
                     accessibilityLabel: isSidebarVisible ? "Hide Threads Sidebar" : "Show Threads Sidebar",
@@ -234,14 +252,30 @@ struct WorkSessionDetailView: View {
                 )
             }
 
+            if let onFlipToCode, let onFlipToThreads {
+                T3WorkspaceFlipToggle(
+                    activeTab: .threads,
+                    codeTab: returnCodeTab,
+                    isLandscapeSplit: isLandscapeSplit,
+                    canLandscapeSplit: canLandscapeSplit,
+                    compact: isCompactFlipToggle,
+                    threadsBadgeCount: queueBadgeCount,
+                    hasLinkedThread: false,
+                    hasUnsentThreadDraft: false,
+                    onSelectCode: onFlipToCode,
+                    onSelectThreads: onFlipToThreads,
+                    onToggleLandscapeSplit: onToggleLandscapeSplit
+                )
+            }
+
             VStack(alignment: .leading, spacing: 1) {
                 Text(session.title)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(T3QueuePalette.textPrimary)
                     .lineLimit(1)
 
                 Text(subtitleLine)
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(T3QueuePalette.textSecondary)
                     .lineLimit(1)
             }
@@ -249,9 +283,8 @@ struct WorkSessionDetailView: View {
 
             headerActionCapsule
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 12)
+        .frame(height: 52)
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(T3QueuePalette.hairline)
@@ -261,26 +294,19 @@ struct WorkSessionDetailView: View {
 
     private var headerActionCapsule: some View {
         HStack(spacing: 0) {
-            if let onDockOverCode {
+            if canLandscapeSplit, let onToggleLandscapeSplit {
                 Button {
-                    onDockOverCode()
+                    onToggleLandscapeSplit()
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "rectangle.righthalf.inset.filled")
-                            .font(.system(size: 13.5, weight: .medium))
-                        if !session.canOpenReview {
-                            Text("Code")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                    }
-                    .foregroundStyle(T3QueuePalette.textPrimary)
-                    .padding(.horizontal, session.canOpenReview ? 10 : 11)
-                    .frame(height: 36)
-                    .contentShape(Rectangle())
+                    Image(systemName: isLandscapeSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(isLandscapeSplit ? T3QueuePalette.accentBlue : T3QueuePalette.textPrimary)
+                        .frame(width: 36, height: 34)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Dock Thread Alongside Code")
-                .accessibilityIdentifier("revue.session.dockOverCodeButton")
+                .accessibilityLabel(isLandscapeSplit ? "Exit Side-by-Side Split" : "Split Review and Thread Side-by-Side")
+                .accessibilityIdentifier("revue.topBar.landscapeSplitButton")
 
                 Rectangle()
                     .fill(T3QueuePalette.hairline)

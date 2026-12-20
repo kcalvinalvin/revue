@@ -202,6 +202,7 @@ enum RevueWorkspaceTab: String, CaseIterable, Identifiable, Hashable, Sendable {
     case threads
 
     static let codeTabs: [RevueWorkspaceTab] = [.reviews, .files]
+    static let unifiedSidebarTabs: [RevueWorkspaceTab] = [.reviews, .threads, .files]
 
     var id: String { rawValue }
 
@@ -212,6 +213,14 @@ enum RevueWorkspaceTab: String, CaseIterable, Identifiable, Hashable, Sendable {
     var title: String {
         switch self {
         case .reviews: return "Reviews"
+        case .files: return "Files"
+        case .threads: return "Threads"
+        }
+    }
+
+    var shortSegmentTitle: String {
+        switch self {
+        case .reviews: return "Review"
         case .files: return "Files"
         case .threads: return "Threads"
         }
@@ -238,263 +247,320 @@ enum T3SplitLayout {
     }
 }
 
-/// Top-level header for the Revue code workspace (`Reviews` & `Files`), keeping
-/// the standalone `Threads` menu clearly separated from code navigation.
+/// Unified top header shared pixel-for-pixel across Reviews, Threads, and Files in the
+/// left sidebar so switching sidebar sections never flashes, shifts height, or drops into
+/// a `< Revue` back-button detour.
 @MainActor
-struct T3CodeSidebarTopBar: View {
+struct T3UnifiedSidebarHeader<TrailingActions: View>: View {
+    let selectedTab: RevueWorkspaceTab
     var isLoading: Bool = false
     var threadsBadgeCount: Int = 0
+    var hasUnsentThreadDraft: Bool = false
     let onTapBrand: @MainActor () -> Void
-    let onOpenThreads: @MainActor () -> Void
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Button {
-                onTapBrand()
-            } label: {
-                Text("Revue")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(T3QueuePalette.textPrimary)
-                    .lineLimit(1)
-            }
-            .buttonStyle(.plain)
-
-            if isLoading {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(T3QueuePalette.textSecondary)
-            }
-
-            Spacer(minLength: 6)
-
-            Button {
-                onOpenThreads()
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: RevueWorkspaceTab.threads.systemImage)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(
-                            threadsBadgeCount > 0
-                                ? T3QueuePalette.accentBlue
-                                : T3QueuePalette.textSecondary
-                        )
-
-                    Text(RevueWorkspaceTab.threads.title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(T3QueuePalette.textPrimary)
-                        .lineLimit(1)
-
-                    if threadsBadgeCount > 0 {
-                        Text("\(threadsBadgeCount)")
-                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(Color.black.opacity(0.92))
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 1)
-                            .background(T3QueuePalette.accentBlue)
-                            .clipShape(Capsule())
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(
-                    threadsBadgeCount > 0
-                        ? T3QueuePalette.accentBlue.opacity(0.14)
-                        : T3QueuePalette.elevatedSurface
-                )
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule()
-                        .stroke(
-                            threadsBadgeCount > 0
-                                ? T3QueuePalette.accentBlue.opacity(0.42)
-                                : T3QueuePalette.border,
-                            lineWidth: 1
-                        )
-                )
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(
-                threadsBadgeCount > 0
-                    ? "\(RevueWorkspaceTab.threads.title), \(threadsBadgeCount) active"
-                    : RevueWorkspaceTab.threads.title
-            )
-            .accessibilityIdentifier("revue.workspaceTab.threads")
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 10)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(T3QueuePalette.hairline)
-                .frame(height: 0.5)
-        }
-    }
-}
-
-/// Clean, borderless `Reviews` / `Files` switcher paired with contextual sidebar actions.
-@MainActor
-struct T3CodeSectionBar<TrailingActions: View>: View {
-    let selectedTab: RevueWorkspaceTab
     let onSelectTab: @MainActor (RevueWorkspaceTab) -> Void
     let trailingActions: TrailingActions
 
     init(
         selectedTab: RevueWorkspaceTab,
+        isLoading: Bool = false,
+        threadsBadgeCount: Int = 0,
+        hasUnsentThreadDraft: Bool = false,
+        onTapBrand: @escaping @MainActor () -> Void,
         onSelectTab: @escaping @MainActor (RevueWorkspaceTab) -> Void,
         @ViewBuilder trailingActions: @MainActor () -> TrailingActions
     ) {
         self.selectedTab = selectedTab
+        self.isLoading = isLoading
+        self.threadsBadgeCount = threadsBadgeCount
+        self.hasUnsentThreadDraft = hasUnsentThreadDraft
+        self.onTapBrand = onTapBrand
         self.onSelectTab = onSelectTab
         self.trailingActions = trailingActions()
     }
 
     var body: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 16) {
-                ForEach(RevueWorkspaceTab.codeTabs) { tab in
-                    sectionTabButton(for: tab)
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    onTapBrand()
+                } label: {
+                    Text("Revue")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(T3QueuePalette.textPrimary)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(T3QueuePalette.textSecondary)
+                }
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 6) {
+                    trailingActions
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
 
-            Spacer(minLength: 6)
-
-            HStack(spacing: 6) {
-                trailingActions
+            HStack(spacing: 16) {
+                ForEach(RevueWorkspaceTab.unifiedSidebarTabs) { tab in
+                    sectionTabButton(for: tab)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 4)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(T3QueuePalette.hairline)
+                    .frame(height: 0.5)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 6)
-        .padding(.bottom, 8)
     }
 
     private func sectionTabButton(for tab: RevueWorkspaceTab) -> some View {
         let isSelected = (selectedTab == tab)
+        let isThreads = (tab == .threads)
         return Button {
             onSelectTab(tab)
         } label: {
-            Text(tab.title)
-                .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? T3QueuePalette.textPrimary : T3QueuePalette.textSecondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.vertical, 7)
-                .overlay(alignment: .bottom) {
-                    Capsule()
-                        .fill(isSelected ? T3QueuePalette.accentBlue : Color.clear)
-                        .frame(height: 2)
+            HStack(spacing: 4.5) {
+                Text(tab.title)
+                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? T3QueuePalette.textPrimary : T3QueuePalette.textSecondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                if isThreads && threadsBadgeCount > 0 {
+                    Text("\(threadsBadgeCount)")
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.black.opacity(0.92))
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(T3QueuePalette.accentBlue)
+                        .clipShape(Capsule())
+                } else if isThreads && hasUnsentThreadDraft && !isSelected {
+                    Circle()
+                        .fill(T3QueuePalette.queuedAmber)
+                        .frame(width: 6, height: 6)
                 }
-                .contentShape(Rectangle())
+            }
+            .padding(.vertical, 7)
+            .overlay(alignment: .bottom) {
+                Capsule()
+                    .fill(isSelected ? T3QueuePalette.accentBlue : Color.clear)
+                    .frame(height: 2)
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(tab.title)
+        .accessibilityLabel(
+            (isThreads && threadsBadgeCount > 0)
+                ? "\(tab.title), \(threadsBadgeCount) active"
+                : tab.title
+        )
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("revue.workspaceTab.\(tab.rawValue)")
     }
 }
 
-/// Standalone top header for the separate `Threads` menu, with a clean return
-/// button back to Revue (`Reviews` / `Files`) and zero code-tab clutter.
+/// Fixed-position `[ Review | Threads ]` top-bar segmented toggle placed immediately after
+/// `T3SidebarToggleButton` on every detail screen (`ReviewOverviewPane`, `FilesTabView`,
+/// `FileReaderPane`, `WorkSessionDetailView`, `T3NewThreadPane`, mirrored in UIKit by
+/// `ReviewShellViewController`) so flipping back and forth hits the exact same spot every time.
 @MainActor
-struct T3ThreadsSidebarTopBar<TrailingActions: View>: View {
-    let returnCodeTab: RevueWorkspaceTab
-    var isLoading: Bool = false
-    let onBackToRevue: @MainActor () -> Void
-    let onSelectCodeTab: @MainActor (RevueWorkspaceTab) -> Void
-    let onTapTitle: @MainActor () -> Void
-    let trailingActions: TrailingActions
+struct T3WorkspaceFlipToggle: View {
+    let activeTab: RevueWorkspaceTab
+    let codeTab: RevueWorkspaceTab
+    var isLandscapeSplit: Bool = false
+    var canLandscapeSplit: Bool = false
+    var compact: Bool = false
+    var threadsBadgeCount: Int = 0
+    var hasLinkedThread: Bool = false
+    var hasUnsentThreadDraft: Bool = false
+    let onSelectCode: @MainActor () -> Void
+    let onSelectThreads: @MainActor () -> Void
+    var onNewThread: (@MainActor () -> Void)? = nil
+    var onToggleLandscapeSplit: (@MainActor () -> Void)? = nil
 
-    init(
-        returnCodeTab: RevueWorkspaceTab,
-        isLoading: Bool = false,
-        onBackToRevue: @escaping @MainActor () -> Void,
-        onSelectCodeTab: @escaping @MainActor (RevueWorkspaceTab) -> Void,
-        onTapTitle: @escaping @MainActor () -> Void,
-        @ViewBuilder trailingActions: @MainActor () -> TrailingActions
-    ) {
-        self.returnCodeTab = returnCodeTab
-        self.isLoading = isLoading
-        self.onBackToRevue = onBackToRevue
-        self.onSelectCodeTab = onSelectCodeTab
-        self.onTapTitle = onTapTitle
-        self.trailingActions = trailingActions()
+    private var isCodeSelected: Bool {
+        activeTab.isCodeTab && !isLandscapeSplit
+    }
+
+    private var isThreadsSelected: Bool {
+        activeTab == .threads && !isLandscapeSplit
+    }
+
+    private var showThreadsDot: Bool {
+        threadsBadgeCount == 0 && !isThreadsSelected && (hasUnsentThreadDraft || hasLinkedThread)
     }
 
     var body: some View {
-        HStack(spacing: 8) {
-            Button {
-                onBackToRevue()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(T3QueuePalette.textSecondary)
-                    Text("Revue")
+        HStack(spacing: 2) {
+            codeSegmentButton
+            threadsSegmentButton
+        }
+        .padding(3)
+        .frame(height: 34)
+        .background(T3QueuePalette.elevatedSurface)
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(T3QueuePalette.border, lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("revue.topBar.workspaceFlipToggle")
+    }
+
+    private var codeSegmentButton: some View {
+        Button {
+            onSelectCode()
+        } label: {
+            HStack(spacing: 4) {
+                if compact {
+                    Image(systemName: codeTab == .files ? "folder" : "doc.text.magnifyingglass")
+                        .font(.system(size: 12, weight: .semibold))
+                } else {
+                    Text(codeTab == .files ? "Files" : "Review")
                         .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(T3QueuePalette.textPrimary)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(T3QueuePalette.elevatedSurface)
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule()
-                        .stroke(T3QueuePalette.border, lineWidth: 1)
-                )
-                .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Back to \(returnCodeTab.title)")
-            .accessibilityIdentifier("revue.threads.backToRevueButton")
-            .contextMenu {
-                ForEach(RevueWorkspaceTab.codeTabs) { tab in
+            .foregroundStyle(isCodeSelected ? T3QueuePalette.textPrimary : T3QueuePalette.textSecondary)
+            .padding(.horizontal, compact ? 9 : 11)
+            .frame(height: 28)
+            .background(
+                isCodeSelected
+                    ? T3QueuePalette.accentBlue.opacity(0.22)
+                    : Color.clear
+            )
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(
+                        isCodeSelected ? T3QueuePalette.accentBlue.opacity(0.45) : Color.clear,
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(codeTab == .files ? "Files" : "Review")
+        .accessibilityAddTraits(isCodeSelected ? .isSelected : [])
+        .accessibilityIdentifier("revue.topBar.flipCode")
+    }
+
+    @ViewBuilder
+    private var threadsSegmentButton: some View {
+        let baseButton = Button {
+            onSelectThreads()
+        } label: {
+            HStack(spacing: 4) {
+                if compact {
+                    Image(systemName: isThreadsSelected
+                        ? "bubble.left.and.text.bubble.right.fill"
+                        : "bubble.left.and.text.bubble.right")
+                        .font(.system(size: 12, weight: .semibold))
+                } else {
+                    Text("Threads")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                if threadsBadgeCount > 0 {
+                    Text("\(threadsBadgeCount)")
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.black.opacity(0.92))
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(T3QueuePalette.accentBlue)
+                        .clipShape(Capsule())
+                } else if showThreadsDot {
+                    Circle()
+                        .fill(hasUnsentThreadDraft ? T3QueuePalette.queuedAmber : T3QueuePalette.accentBlue)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .foregroundStyle(
+                isThreadsSelected
+                    ? T3QueuePalette.textPrimary
+                    : ((hasLinkedThread || threadsBadgeCount > 0) ? T3QueuePalette.accentBlue : T3QueuePalette.textSecondary)
+            )
+            .padding(.horizontal, compact ? (threadsBadgeCount > 0 || showThreadsDot ? 8 : 9) : 11)
+            .frame(height: 28)
+            .background(
+                isThreadsSelected
+                    ? T3QueuePalette.accentBlue.opacity(0.22)
+                    : Color.clear
+            )
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(
+                        isThreadsSelected ? T3QueuePalette.accentBlue.opacity(0.45) : Color.clear,
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            threadsBadgeCount > 0 ? "Threads, \(threadsBadgeCount) active" : "Threads"
+        )
+        .accessibilityAddTraits(isThreadsSelected ? .isSelected : [])
+        .accessibilityIdentifier("revue.topBar.flipThreads")
+
+        if onNewThread != nil || (canLandscapeSplit && onToggleLandscapeSplit != nil) {
+            baseButton.contextMenu {
+                if let onNewThread {
                     Button {
-                        onSelectCodeTab(tab)
+                        onNewThread()
                     } label: {
-                        if tab == returnCodeTab {
-                            Label(tab.title, systemImage: "checkmark")
-                        } else {
-                            Label(tab.title, systemImage: tab.systemImage)
-                        }
+                        Label("New Thread Here", systemImage: "square.and.pencil")
+                    }
+                }
+                if canLandscapeSplit, let onToggleLandscapeSplit {
+                    Button {
+                        onToggleLandscapeSplit()
+                    } label: {
+                        Label(
+                            isLandscapeSplit ? "Exit Side-by-Side Split" : "Side-by-Side Split",
+                            systemImage: "rectangle.split.2x1"
+                        )
                     }
                 }
             }
-
-            Button {
-                onTapTitle()
-            } label: {
-                HStack(spacing: 6) {
-                    Text(RevueWorkspaceTab.threads.title)
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(T3QueuePalette.textPrimary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-
-                    if isLoading {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(T3QueuePalette.textSecondary)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-
-            Spacer(minLength: 4)
-
-            HStack(spacing: 6) {
-                trailingActions
-            }
+        } else {
+            baseButton
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 10)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(T3QueuePalette.hairline)
-                .frame(height: 0.5)
+    }
+}
+
+/// Optional landscape-only (`>= 900 pt`) side-by-side split toggle button.
+@MainActor
+struct T3LandscapeSplitButton: View {
+    let isSplit: Bool
+    let onTap: @MainActor () -> Void
+
+    var body: some View {
+        T3CircleIconButton(
+            systemImage: isSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1",
+            size: 34,
+            isActive: isSplit
+        ) {
+            onTap()
         }
+        .accessibilityLabel(isSplit ? "Exit Side-by-Side Split" : "Split Review and Thread Side-by-Side")
+        .accessibilityIdentifier("revue.topBar.landscapeSplitButton")
     }
 }
 

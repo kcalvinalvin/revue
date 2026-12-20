@@ -14,25 +14,28 @@ final class RevueUITests: XCTestCase {
         XCTAssertTrue(threads.waitForExistence(timeout: 5))
         threads.tap()
 
-        let backToRevue = app.buttons["revue.threads.backToRevueButton"]
-        XCTAssertTrue(backToRevue.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["revue.workspaceTab.reviews"].exists)
-        XCTAssertFalse(app.buttons["revue.workspaceTab.files"].exists)
-
-        app.buttons["revue.workQueue.sidebarToggle"].tap()
+        // Unified sidebar keeps Reviews, Threads, and Files tabs visible directly (no back-button detour).
+        let reviewsTab = app.buttons["revue.workspaceTab.reviews"]
+        let filesTab = app.buttons["revue.workspaceTab.files"]
+        XCTAssertTrue(reviewsTab.waitForExistence(timeout: 5))
+        XCTAssertTrue(filesTab.exists)
 
         let prompt = app.descendants(matching: .any)["revue.newSession.promptEditor"]
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5))
         prompt.tap()
         prompt.typeText("Review the parser")
-        app.buttons["revue.workQueue.sidebarToggle"].press(forDuration: 1)
-        app.buttons["Files"].tap()
 
-        app.buttons["revue.files.overviewSidebarButton"].tap()
+        filesTab.tap()
+        XCTAssertTrue(app.buttons["revue.files.searchButton"].waitForExistence(timeout: 5))
+
         threads.tap()
         XCTAssertEqual(prompt.value as? String, "Review the parser")
 
-        backToRevue.tap()
-        XCTAssertTrue(app.buttons["revue.workspaceTab.files"].waitForExistence(timeout: 5))
+        // Fixed top-bar flip toggle switches straight back to Files with one tap.
+        let flipCode = app.buttons["revue.topBar.flipCode"]
+        XCTAssertTrue(flipCode.waitForExistence(timeout: 5))
+        flipCode.tap()
+        XCTAssertTrue(app.buttons["revue.files.overviewSidebarButton"].waitForExistence(timeout: 5))
     }
 
     @MainActor
@@ -109,27 +112,26 @@ final class RevueUITests: XCTestCase {
         )
         wait(for: [expectClosedFromCanvas], timeout: 3)
 
-        // 4. Switch to Threads tab and verify swipe-to-close works there too.
+        // 4. Switch to Threads tab via unified sidebar and verify swipe-to-close works there too.
         XCTAssertTrue(reviewSidebarBtn.waitForExistence(timeout: 3))
         reviewSidebarBtn.tap()
         XCTAssertTrue(threadsButton.waitForExistence(timeout: 3))
         threadsButton.tap()
 
-        let backToRevue = app.buttons["revue.threads.backToRevueButton"]
-        XCTAssertTrue(backToRevue.waitForExistence(timeout: 5), "Threads sidebar should be visible")
+        let newThreadBtn = app.buttons["revue.workQueue.newButton"]
+        XCTAssertTrue(newThreadBtn.waitForExistence(timeout: 5), "Threads sidebar should be visible")
         start.press(forDuration: 0.0, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
         let expectClosedInThreads = expectation(
             for: NSPredicate(format: "exists == false"),
-            evaluatedWith: backToRevue
+            evaluatedWith: newThreadBtn
         )
         wait(for: [expectClosedInThreads], timeout: 3)
 
-        // 5. Return to Reviews, switch to Files tab, and verify swipe-to-close works there too.
+        // 5. Reopen unified sidebar, switch straight to Files tab, and verify swipe-to-close works there too.
         let threadsToggle = app.buttons["revue.workQueue.sidebarToggle"]
         XCTAssertTrue(threadsToggle.waitForExistence(timeout: 3))
         threadsToggle.tap()
-        XCTAssertTrue(backToRevue.waitForExistence(timeout: 3))
-        backToRevue.tap()
+        XCTAssertTrue(newThreadBtn.waitForExistence(timeout: 3))
 
         let filesTab = app.buttons["revue.workspaceTab.files"]
         XCTAssertTrue(filesTab.waitForExistence(timeout: 3))
@@ -202,7 +204,7 @@ final class RevueUITests: XCTestCase {
     }
 
     @MainActor
-    func testCompanionThreadDrawerMinimizesRestoresAndQuotesFromReview() {
+    func testSeamlessReviewThreadsFlipAndQuoteFromReview() {
         let app = XCUIApplication()
         app.launch()
 
@@ -213,43 +215,30 @@ final class RevueUITests: XCTestCase {
         let canvas = app.scrollViews["revue.codeCanvas"]
         XCTAssertTrue(canvas.waitForExistence(timeout: 5))
 
-        // 1. Open Companion Thread drawer directly from Review top bar.
-        let threadToggle = app.buttons["revue.topBar.companionThreadButton"]
-        XCTAssertTrue(threadToggle.waitForExistence(timeout: 3))
-        threadToggle.tap()
-
-        let companionPanel = app.descendants(matching: .any)["revue.companion.panel"]
-        XCTAssertTrue(companionPanel.waitForExistence(timeout: 3))
+        // 1. Tap fixed top-bar Threads segment -> flips directly into full Threads workspace.
+        let flipThreads = app.buttons["revue.topBar.flipThreads"]
+        XCTAssertTrue(flipThreads.waitForExistence(timeout: 3))
+        flipThreads.tap()
 
         let prompt = app.descendants(matching: .any)["revue.newSession.promptEditor"]
         XCTAssertTrue(prompt.waitForExistence(timeout: 3))
         prompt.tap()
         prompt.typeText("Check validation path")
 
-        // 2. Minimize to floating mini-pill so full code is unobstructed, then restore with draft intact.
-        let minimizeBtn = app.buttons["revue.companion.minimizeButton"]
-        XCTAssertTrue(minimizeBtn.waitForExistence(timeout: 3))
-        minimizeBtn.tap()
+        // 2. Tap fixed top-bar Review segment -> flips straight back to the same diff with 0 state loss.
+        let flipCode = app.buttons["revue.topBar.flipCode"]
+        XCTAssertTrue(flipCode.waitForExistence(timeout: 3))
+        flipCode.tap()
+        XCTAssertTrue(canvas.waitForExistence(timeout: 3))
 
-        let miniPill = app.buttons["revue.companion.miniPill"]
-        XCTAssertTrue(miniPill.waitForExistence(timeout: 3))
-        miniPill.tap()
-
-        XCTAssertTrue(companionPanel.waitForExistence(timeout: 3))
-        XCTAssertEqual(prompt.value as? String, "Check validation path")
-
-        // 3. Close drawer, tap code to open Peek, and tap Quote to drop a reference straight into the thread composer.
-        let closeBtn = app.buttons["revue.companion.closeButton"]
-        XCTAssertTrue(closeBtn.waitForExistence(timeout: 3))
-        closeBtn.tap()
-
+        // 3. Tap code to open Peek and tap Quote -> inserts code reference and flips to Threads with draft intact.
         let codeTap = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.35))
         codeTap.tap()
 
         let quoteBtn = app.buttons["revue.peek.quoteInThread"]
         if quoteBtn.waitForExistence(timeout: 3) {
             quoteBtn.tap()
-            XCTAssertTrue(companionPanel.waitForExistence(timeout: 3))
+            XCTAssertTrue(prompt.waitForExistence(timeout: 3))
             let updatedPrompt = (prompt.value as? String) ?? ""
             XCTAssertTrue(updatedPrompt.contains("Check validation path"))
             XCTAssertTrue(updatedPrompt.contains("`"))

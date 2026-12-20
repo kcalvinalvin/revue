@@ -36,10 +36,14 @@ struct FilesTabView: View {
     @Binding var isSidebarVisible: Bool
     var queueBadgeCount: Int = 0
     var companionMode: CompanionThreadMode = .hidden
+    var canLandscapeSplit: Bool = false
+    var isCompactFlipToggle: Bool = false
     var hasUnsentThreadDraft: Bool = false
-    let onSelectTab: @MainActor (RevueWorkspaceTab) -> Void
-    var onToggleCompanionThread: (@MainActor () -> Void)? = nil
-    var onOpenNewCompanionThread: (@MainActor () -> Void)? = nil
+    let onSelectTabFromSidebar: @MainActor (RevueWorkspaceTab) -> Void
+    var onFlipToCode: (@MainActor () -> Void)? = nil
+    var onFlipToThreads: (@MainActor () -> Void)? = nil
+    var onToggleLandscapeSplit: (@MainActor () -> Void)? = nil
+    var onOpenNewThreadHere: (@MainActor () -> Void)? = nil
     var isTabActive: Bool = true
     let onOpenReviewById: @MainActor (String) -> Void
 
@@ -56,10 +60,14 @@ struct FilesTabView: View {
         isSidebarVisible: Binding<Bool>,
         queueBadgeCount: Int = 0,
         companionMode: CompanionThreadMode = .hidden,
+        canLandscapeSplit: Bool = false,
+        isCompactFlipToggle: Bool = false,
         hasUnsentThreadDraft: Bool = false,
-        onSelectTab: @escaping @MainActor (RevueWorkspaceTab) -> Void,
-        onToggleCompanionThread: (@MainActor () -> Void)? = nil,
-        onOpenNewCompanionThread: (@MainActor () -> Void)? = nil,
+        onSelectTabFromSidebar: @escaping @MainActor (RevueWorkspaceTab) -> Void,
+        onFlipToCode: (@MainActor () -> Void)? = nil,
+        onFlipToThreads: (@MainActor () -> Void)? = nil,
+        onToggleLandscapeSplit: (@MainActor () -> Void)? = nil,
+        onOpenNewThreadHere: (@MainActor () -> Void)? = nil,
         isTabActive: Bool = true,
         onOpenReviewById: @escaping @MainActor (String) -> Void
     ) {
@@ -67,10 +75,14 @@ struct FilesTabView: View {
         _isSidebarVisible = isSidebarVisible
         self.queueBadgeCount = queueBadgeCount
         self.companionMode = companionMode
+        self.canLandscapeSplit = canLandscapeSplit
+        self.isCompactFlipToggle = isCompactFlipToggle
         self.hasUnsentThreadDraft = hasUnsentThreadDraft
-        self.onSelectTab = onSelectTab
-        self.onToggleCompanionThread = onToggleCompanionThread
-        self.onOpenNewCompanionThread = onOpenNewCompanionThread
+        self.onSelectTabFromSidebar = onSelectTabFromSidebar
+        self.onFlipToCode = onFlipToCode
+        self.onFlipToThreads = onFlipToThreads
+        self.onToggleLandscapeSplit = onToggleLandscapeSplit
+        self.onOpenNewThreadHere = onOpenNewThreadHere
         self.isTabActive = isTabActive
         self.onOpenReviewById = onOpenReviewById
         let initialURL = serverURL.wrappedValue
@@ -299,20 +311,15 @@ struct FilesTabView: View {
 
     private func sidebarPane(collapseAfterFileSelect: Bool) -> some View {
         VStack(spacing: 0) {
-            T3CodeSidebarTopBar(
+            T3UnifiedSidebarHeader(
+                selectedTab: .files,
                 isLoading: isLoadingDirectory && listing != nil,
                 threadsBadgeCount: queueBadgeCount,
+                hasUnsentThreadDraft: hasUnsentThreadDraft,
                 onTapBrand: {
                     navigateToDirectory(listing?.rootPath ?? "", clearFile: true)
                 },
-                onOpenThreads: {
-                    onSelectTab(.threads)
-                }
-            )
-
-            T3CodeSectionBar(
-                selectedTab: .files,
-                onSelectTab: onSelectTab
+                onSelectTab: onSelectTabFromSidebar
             ) {
                 T3CircleIconButton(
                     systemImage: isSearchVisible ? "xmark" : "magnifyingglass",
@@ -351,6 +358,9 @@ struct FilesTabView: View {
                 }
                 .accessibilityLabel("Refresh Directory")
             }
+
+            Spacer()
+                .frame(height: 8)
 
             if isSearchVisible || !searchText.isEmpty {
                 sidebarSearchBar
@@ -1019,11 +1029,15 @@ struct FilesTabView: View {
                 isReviewActionBusy: openFile.gitProject.map { busyReviewRepoPath == $0.repoPath } ?? false,
                 queueBadgeCount: queueBadgeCount,
                 companionMode: companionMode,
+                canLandscapeSplit: canLandscapeSplit,
+                isCompactFlipToggle: isCompactFlipToggle,
                 hasUnsentThreadDraft: hasUnsentThreadDraft,
                 onToggleSidebar: toggleSidebar,
-                onSelectWorkspaceTab: onSelectTab,
-                onToggleCompanionThread: onToggleCompanionThread,
-                onOpenNewCompanionThread: onOpenNewCompanionThread,
+                onSelectWorkspaceTab: onSelectTabFromSidebar,
+                onFlipToCode: onFlipToCode,
+                onFlipToThreads: onFlipToThreads,
+                onToggleLandscapeSplit: onToggleLandscapeSplit,
+                onOpenNewThreadHere: onOpenNewThreadHere,
                 onRefresh: {
                     Task { await reloadOpenFile() }
                 },
@@ -1153,7 +1167,7 @@ struct FilesTabView: View {
     }
 
     private func overviewTopHeaderBar(title: String) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             T3SidebarToggleButton(
                 isSidebarVisible: isSidebarVisible,
                 showActiveHighlight: true,
@@ -1161,9 +1175,26 @@ struct FilesTabView: View {
                 queueBadgeCount: queueBadgeCount,
                 accessibilityLabel: isSidebarVisible ? "Hide Files Sidebar" : "Show Files Sidebar",
                 onToggleSidebar: toggleSidebar,
-                onSelectWorkspaceTab: onSelectTab
+                onSelectWorkspaceTab: onSelectTabFromSidebar
             )
             .accessibilityIdentifier("revue.files.overviewSidebarButton")
+
+            if let onFlipToCode, let onFlipToThreads {
+                T3WorkspaceFlipToggle(
+                    activeTab: .files,
+                    codeTab: .files,
+                    isLandscapeSplit: companionMode.isSplit,
+                    canLandscapeSplit: canLandscapeSplit,
+                    compact: isCompactFlipToggle,
+                    threadsBadgeCount: queueBadgeCount,
+                    hasLinkedThread: false,
+                    hasUnsentThreadDraft: hasUnsentThreadDraft,
+                    onSelectCode: onFlipToCode,
+                    onSelectThreads: onFlipToThreads,
+                    onNewThread: onOpenNewThreadHere,
+                    onToggleLandscapeSplit: onToggleLandscapeSplit
+                )
+            }
 
             HStack(spacing: 6) {
                 Image(systemName: listing?.gitProject != nil ? "arrow.triangle.branch" : "folder.fill")
@@ -1184,19 +1215,12 @@ struct FilesTabView: View {
                     .stroke(T3QueuePalette.border, lineWidth: 1)
             )
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            if let onToggleCompanionThread {
-                T3CompanionThreadToggleButton(
-                    companionMode: companionMode,
-                    badgeCount: queueBadgeCount,
-                    hasLinkedThread: false,
-                    hasUnsentDraft: hasUnsentThreadDraft,
-                    onTap: onToggleCompanionThread,
-                    onOpenFullThreads: {
-                        onSelectTab(.threads)
-                    },
-                    onNewThread: onOpenNewCompanionThread
+            if canLandscapeSplit, let onToggleLandscapeSplit {
+                T3LandscapeSplitButton(
+                    isSplit: companionMode.isSplit,
+                    onTap: onToggleLandscapeSplit
                 )
             }
 
@@ -1212,7 +1236,7 @@ struct FilesTabView: View {
             }
             .accessibilityLabel("Refresh")
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .frame(height: 52)
         .overlay(alignment: .bottom) {
             Rectangle()

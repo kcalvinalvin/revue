@@ -6134,33 +6134,19 @@ final class RevueCoreTests: XCTestCase {
         XCTAssertEqual(clearedWhenBluetoothDisconnected.map(\.uid), [builtIn.uid])
     }
 
-    func testCompanionThreadLayoutBreakpointsDetentsRotationAndRightEdgeSwipe() {
-        // 1. iPad mini portrait (756 x 1158) uses overlay sheet; landscape (1158 x 756) uses side-by-side split.
-        XCTAssertFalse(CompanionThreadLayout.isSplitLayout(forWidth: 756))
-        XCTAssertEqual(CompanionThreadLayout.defaultOpenMode(forWidth: 756), .half)
-        XCTAssertTrue(CompanionThreadLayout.isSplitLayout(forWidth: 1158))
-        XCTAssertEqual(CompanionThreadLayout.defaultOpenMode(forWidth: 1158), .split)
+    func testCompanionThreadLayoutWorkspaceFlipPhysicsAndSidebarPolicy() {
+        // 1. iPad mini portrait (744 x 1133) is full-screen flip only; landscape (1133 x 744) offers optional split.
+        XCTAssertFalse(CompanionThreadLayout.isSplitLayout(forWidth: 744))
+        XCTAssertTrue(CompanionThreadLayout.isSplitLayout(forWidth: 1133))
+        XCTAssertTrue(CompanionThreadLayout.isCompactSwitcher(forWidth: 472))
+        XCTAssertFalse(CompanionThreadLayout.isCompactSwitcher(forWidth: 744))
 
-        // 2. Portrait half-sheet leaves at least minVisibleCodeAboveHalfSheet of live code above it.
-        let portraitH = 1158.0
-        let halfH = CompanionThreadLayout.sheetHeight(forContainerHeight: portraitH, mode: .half)
-        let expandedH = CompanionThreadLayout.sheetHeight(forContainerHeight: portraitH, mode: .expanded)
-        XCTAssertGreaterThanOrEqual(halfH, CompanionThreadLayout.minHalfSheetHeight)
-        XCTAssertGreaterThanOrEqual(portraitH - halfH, CompanionThreadLayout.minVisibleCodeAboveHalfSheet)
-        XCTAssertGreaterThan(expandedH, halfH + 200)
-        // Tight container (e.g. Slide Over / compact height with keyboard up) keeps at least minHalfSheetHeight.
-        let tightHalfH = CompanionThreadLayout.sheetHeight(forContainerHeight: 460, mode: .half)
-        XCTAssertGreaterThanOrEqual(tightHalfH, CompanionThreadLayout.minHalfSheetHeight)
-        XCTAssertLessThanOrEqual(tightHalfH, 460 - 24)
-        XCTAssertEqual(CompanionThreadLayout.sheetHeight(forContainerHeight: portraitH, mode: .minimized), 0)
-        XCTAssertEqual(CompanionThreadLayout.sheetHeight(forContainerHeight: portraitH, mode: .split), 0)
-
-        // 3. Landscape split pane width clamping guarantees code always keeps >= 46% width.
-        let defaultSplit = CompanionThreadLayout.splitPaneWidth(forTotalWidth: 1158)
+        // 2. Landscape split pane width clamping guarantees code always keeps >= 46% width.
+        let defaultSplit = CompanionThreadLayout.splitPaneWidth(forTotalWidth: 1133)
         XCTAssertGreaterThanOrEqual(defaultSplit, CompanionThreadLayout.minSplitPaneWidth)
         XCTAssertLessThanOrEqual(defaultSplit, 500)
         XCTAssertEqual(
-            CompanionThreadLayout.splitPaneWidth(forTotalWidth: 1158, preferredWidth: 120),
+            CompanionThreadLayout.splitPaneWidth(forTotalWidth: 1133, preferredWidth: 120),
             CompanionThreadLayout.minSplitPaneWidth
         )
         XCTAssertLessThanOrEqual(
@@ -6168,73 +6154,109 @@ final class RevueCoreTests: XCTestCase {
             920 * CompanionThreadLayout.maxSplitWidthFraction + 0.01
         )
 
-        // 4. Rotation smoothly adapts .half/.expanded <-> .split while preserving .hidden & .minimized.
-        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .half, newWidth: 1158), .split)
-        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .expanded, newWidth: 1158), .split)
-        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .split, newWidth: 756), .half)
-        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .minimized, newWidth: 1158), .minimized)
-        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .hidden, newWidth: 1158), .hidden)
+        // 3. Rotation exits landscape split cleanly when narrowing below splitThreshold.
+        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .split, newWidth: 1133), .split)
+        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .split, newWidth: 744), .hidden)
+        XCTAssertEqual(CompanionThreadLayout.resolveModeForWidthChange(currentMode: .hidden, newWidth: 1133), .hidden)
 
-        // 5. Portrait drag-handle detent snap physics.
+        // 4. Top-bar horizontal flip gesture: left drag from Code -> Threads; right drag from Threads -> Code.
+        XCTAssertTrue(WorkspaceFlipPhysics.shouldBeginTopBarFlip(
+            translationX: -24, translationY: 4, velocityX: -320, velocityY: 20, origin: .code, isSplit: false
+        ))
+        XCTAssertFalse(WorkspaceFlipPhysics.shouldBeginTopBarFlip(
+            translationX: 24, translationY: 4, velocityX: 320, velocityY: 20, origin: .code, isSplit: false
+        ))
+        XCTAssertTrue(WorkspaceFlipPhysics.shouldBeginTopBarFlip(
+            translationX: 24, translationY: 5, velocityX: 310, velocityY: 20, origin: .threads, isSplit: false
+        ))
+        XCTAssertFalse(WorkspaceFlipPhysics.shouldBeginTopBarFlip(
+            translationX: -24, translationY: 5, velocityX: -310, velocityY: 20, origin: .threads, isSplit: false
+        ))
+        // Vertical drag or tiny tap jitter on top bar never begins a flip.
+        XCTAssertFalse(WorkspaceFlipPhysics.shouldBeginTopBarFlip(
+            translationX: -4, translationY: 2, velocityX: -40, velocityY: 10, origin: .code, isSplit: false
+        ))
+        XCTAssertFalse(WorkspaceFlipPhysics.shouldBeginTopBarFlip(
+            translationX: -16, translationY: 24, velocityX: -120, velocityY: 240, origin: .code, isSplit: false
+        ))
+        // Landscape split allows swiping left (to full Threads) or right (to full Code).
+        XCTAssertTrue(WorkspaceFlipPhysics.shouldBeginTopBarFlip(
+            translationX: 22, translationY: 3, velocityX: 300, velocityY: 10, origin: .code, isSplit: true
+        ))
+
+        // 5. Two-finger parallel horizontal swipe begins flip, while pinch-to-zoom & vertical scroll are rejected.
+        XCTAssertTrue(WorkspaceFlipPhysics.shouldBeginTwoFingerFlip(
+            translationX: -32, translationY: 4, velocityX: -340, velocityY: 10,
+            finger0DeltaX: -30, finger0DeltaY: 4, finger1DeltaX: -34, finger1DeltaY: 4,
+            initialSpan: 84, currentSpan: 88, origin: .code, isSplit: false
+        ))
+        // Pinch-out (fingers moving in opposite horizontal directions, span growing): rejected!
+        XCTAssertFalse(WorkspaceFlipPhysics.shouldBeginTwoFingerFlip(
+            translationX: -24, translationY: 2, velocityX: -280, velocityY: 0,
+            finger0DeltaX: -40, finger0DeltaY: 2, finger1DeltaX: 22, finger1DeltaY: 2,
+            initialSpan: 80, currentSpan: 142, origin: .code, isSplit: false
+        ))
+        // Pinch-in (span shrinking significantly even with net drift): rejected!
+        XCTAssertFalse(WorkspaceFlipPhysics.shouldBeginTwoFingerFlip(
+            translationX: -28, translationY: 2, velocityX: -280, velocityY: 0,
+            finger0DeltaX: -48, finger0DeltaY: 2, finger1DeltaX: -2, finger1DeltaY: 2,
+            initialSpan: 140, currentSpan: 94, origin: .code, isSplit: false
+        ))
+        // Two-finger vertical scroll: rejected!
+        XCTAssertFalse(WorkspaceFlipPhysics.shouldBeginTwoFingerFlip(
+            translationX: -18, translationY: 40, velocityX: -100, velocityY: 320,
+            finger0DeltaX: -18, finger0DeltaY: 40, finger1DeltaX: -18, finger1DeltaY: 40,
+            initialSpan: 80, currentSpan: 81, origin: .code, isSplit: false
+        ))
+
+        // 6. Clamping & commit/cancel resolution on release.
         XCTAssertEqual(
-            CompanionThreadLayout.resolveSheetDragEnd(
-                currentMode: .half,
-                dragTranslationY: 40,
-                velocityY: 650,
-                containerHeight: portraitH
-            ),
-            .minimized
+            WorkspaceFlipPhysics.clampedFlipOffset(translationX: 40, containerWidth: 744, origin: .code, isSplit: false),
+            0
         )
         XCTAssertEqual(
-            CompanionThreadLayout.resolveSheetDragEnd(
-                currentMode: .expanded,
-                dragTranslationY: 80,
-                velocityY: 650,
-                containerHeight: portraitH
-            ),
-            .half
+            WorkspaceFlipPhysics.clampedFlipOffset(translationX: -200, containerWidth: 744, origin: .code, isSplit: false),
+            -200
         )
         XCTAssertEqual(
-            CompanionThreadLayout.resolveSheetDragEnd(
-                currentMode: .expanded,
-                dragTranslationY: 340,
-                velocityY: 700,
-                containerHeight: portraitH
-            ),
-            .minimized
+            WorkspaceFlipPhysics.clampedFlipOffset(translationX: -40, containerWidth: 744, origin: .threads, isSplit: false),
+            0
         )
         XCTAssertEqual(
-            CompanionThreadLayout.resolveSheetDragEnd(
-                currentMode: .half,
-                dragTranslationY: -60,
-                velocityY: -650,
-                containerHeight: portraitH
-            ),
-            .expanded
+            WorkspaceFlipPhysics.resolveFlipEnd(translationX: -200, velocityX: -120, containerWidth: 744, origin: .code, isSplit: false),
+            .flipToThreads
         )
         XCTAssertEqual(
-            CompanionThreadLayout.resolveSheetDragEnd(
-                currentMode: .half,
-                dragTranslationY: 15,
-                velocityY: 10,
-                containerHeight: portraitH
-            ),
-            .half
+            WorkspaceFlipPhysics.resolveFlipEnd(translationX: -45, velocityX: -520, containerWidth: 744, origin: .code, isSplit: false),
+            .flipToThreads
+        )
+        // Reversing direction right at release cancels the flip.
+        XCTAssertEqual(
+            WorkspaceFlipPhysics.resolveFlipEnd(translationX: -200, velocityX: 450, containerWidth: 744, origin: .code, isSplit: false),
+            .stay
+        )
+        XCTAssertEqual(
+            WorkspaceFlipPhysics.resolveFlipEnd(translationX: 190, velocityX: 200, containerWidth: 744, origin: .threads, isSplit: false),
+            .flipToCode
+        )
+        XCTAssertEqual(
+            WorkspaceFlipPhysics.resolveFlipEnd(translationX: 60, velocityX: 90, containerWidth: 744, origin: .threads, isSplit: false),
+            .stay
         )
 
-        // 6. Right-edge inward pan accepts leftward horizontal drags and rejects rightward/vertical drags.
-        XCTAssertTrue(CompanionThreadLayout.shouldBeginRightEdgeOpenPan(
-            translationX: 0, translationY: 0, velocityX: 0, velocityY: 0
-        ))
-        XCTAssertTrue(CompanionThreadLayout.shouldBeginRightEdgeOpenPan(
-            translationX: -24, translationY: 8, velocityX: -300, velocityY: 40
-        ))
-        XCTAssertFalse(CompanionThreadLayout.shouldBeginRightEdgeOpenPan(
-            translationX: 20, translationY: 2, velocityX: 250, velocityY: 0
-        ))
-        XCTAssertFalse(CompanionThreadLayout.shouldBeginRightEdgeOpenPan(
-            translationX: -8, translationY: 32, velocityX: -60, velocityY: 280
-        ))
+        // 7. Unified sidebar vs distraction-free full-screen flip policy.
+        let initial = WorkspaceSidebarPolicy.State(codeVisible: true, threadsVisible: false)
+        let afterSidebarThreadsTap = WorkspaceSidebarPolicy.onSidebarTabTapped(targetIsThreads: true, current: initial)
+        XCTAssertTrue(afterSidebarThreadsTap.threadsVisible)
+        let afterOpenReview = WorkspaceSidebarPolicy.onOpenReviewFromThread(current: afterSidebarThreadsTap)
+        XCTAssertFalse(afterOpenReview.codeVisible)
+        // Flipping from full-screen review to Threads stays full-screen (doesn't pop old Threads sidebar).
+        let afterFullscreenFlipToThreads = WorkspaceSidebarPolicy.onFlipToThreads(current: afterOpenReview)
+        XCTAssertFalse(afterFullscreenFlipToThreads.threadsVisible)
+        // Opening Threads sidebar then flipping back to Review preserves full-screen Review.
+        let threadsSidebarOpened = WorkspaceSidebarPolicy.State(codeVisible: false, threadsVisible: true)
+        let afterFlipBackToCode = WorkspaceSidebarPolicy.onFlipToCode(current: threadsSidebarOpened)
+        XCTAssertFalse(afterFlipBackToCode.codeVisible)
     }
 
     func testThreadReviewLinkerPrioritySelectionQuoteFormattingAndLosslessSwitchPolicy() {
@@ -6506,7 +6528,7 @@ final class RevueCoreTests: XCTestCase {
         ("testWholeFileReviewReloadPreservesVisibleCode", testWholeFileReviewReloadPreservesVisibleCode),
         ("testReviewQueueServerSyncMigrationAndParity", testReviewQueueServerSyncMigrationAndParity),
         ("testDictationAudioInputSelectionPersistenceResolutionAndRoutingPolicy", testDictationAudioInputSelectionPersistenceResolutionAndRoutingPolicy),
-        ("testCompanionThreadLayoutBreakpointsDetentsRotationAndRightEdgeSwipe", testCompanionThreadLayoutBreakpointsDetentsRotationAndRightEdgeSwipe),
+        ("testCompanionThreadLayoutWorkspaceFlipPhysicsAndSidebarPolicy", testCompanionThreadLayoutWorkspaceFlipPhysicsAndSidebarPolicy),
         ("testThreadReviewLinkerPrioritySelectionQuoteFormattingAndLosslessSwitchPolicy", testThreadReviewLinkerPrioritySelectionQuoteFormattingAndLosslessSwitchPolicy),
     ]
 }

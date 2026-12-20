@@ -21,6 +21,10 @@ struct T3NewThreadPane: View {
     var isCompanionMode: Bool = false
     var isVisibleInTab: Bool = true
     var queueBadgeCount: Int = 0
+    var returnCodeTab: RevueWorkspaceTab = .reviews
+    var canLandscapeSplit: Bool = false
+    var isLandscapeSplit: Bool = false
+    var isCompactFlipToggle: Bool = false
 
     @Binding var selectedRepo: RepoInfo?
     @Binding var workspaceMode: String
@@ -39,7 +43,9 @@ struct T3NewThreadPane: View {
     let submitError: String?
     let onToggleSidebar: @MainActor () -> Void
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
-    var onDockOverCode: (@MainActor () -> Void)? = nil
+    var onFlipToCode: (@MainActor () -> Void)? = nil
+    var onFlipToThreads: (@MainActor () -> Void)? = nil
+    var onToggleLandscapeSplit: (@MainActor () -> Void)? = nil
     var onModelSelectionChanged: (@MainActor (String, String, String) -> Void)? = nil
     let onOpenRepoPicker: @MainActor () -> Void
     let onOpenBranchOptions: @MainActor () -> Void
@@ -140,10 +146,10 @@ struct T3NewThreadPane: View {
     // MARK: - Top Header Bar
 
     private var topHeaderBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             T3SidebarToggleButton(
                 isSidebarVisible: isSidebarVisible,
-                showActiveHighlight: false,
+                showActiveHighlight: true,
                 activeTab: .threads,
                 queueBadgeCount: queueBadgeCount,
                 accessibilityLabel: isSidebarVisible ? "Hide Threads Sidebar" : "Show Threads Sidebar",
@@ -152,32 +158,43 @@ struct T3NewThreadPane: View {
             )
             .accessibilityIdentifier("revue.workQueue.sidebarToggle")
 
+            if let onFlipToCode, let onFlipToThreads {
+                T3WorkspaceFlipToggle(
+                    activeTab: .threads,
+                    codeTab: returnCodeTab,
+                    isLandscapeSplit: isLandscapeSplit,
+                    canLandscapeSplit: canLandscapeSplit,
+                    compact: isCompactFlipToggle,
+                    threadsBadgeCount: queueBadgeCount,
+                    hasLinkedThread: false,
+                    hasUnsentThreadDraft: false,
+                    onSelectCode: onFlipToCode,
+                    onSelectThreads: onFlipToThreads,
+                    onToggleLandscapeSplit: onToggleLandscapeSplit
+                )
+            }
+
             Text("New thread")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(T3QueuePalette.textPrimary)
                 .lineLimit(1)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             HStack(spacing: 0) {
-                if let onDockOverCode {
+                if canLandscapeSplit, let onToggleLandscapeSplit {
                     Button {
-                        onDockOverCode()
+                        onToggleLandscapeSplit()
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "rectangle.righthalf.inset.filled")
-                                .font(.system(size: 13.5, weight: .medium))
-                            Text("Code")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundStyle(T3QueuePalette.textPrimary)
-                        .padding(.horizontal, 11)
-                        .frame(height: 36)
-                        .contentShape(Rectangle())
+                        Image(systemName: isLandscapeSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(isLandscapeSplit ? T3QueuePalette.accentBlue : T3QueuePalette.textPrimary)
+                            .frame(width: 38, height: 34)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Dock New Thread Alongside Code")
-                    .accessibilityIdentifier("revue.newSession.dockOverCodeButton")
+                    .accessibilityLabel(isLandscapeSplit ? "Exit Side-by-Side Split" : "Split Review and Thread Side-by-Side")
+                    .accessibilityIdentifier("revue.topBar.landscapeSplitButton")
 
                     Rectangle()
                         .fill(T3QueuePalette.hairline)
@@ -194,7 +211,7 @@ struct T3NewThreadPane: View {
                                 ? T3QueuePalette.accentBlue
                                 : T3QueuePalette.textPrimary
                         )
-                        .frame(width: 42, height: 36)
+                        .frame(width: 40, height: 34)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -210,7 +227,7 @@ struct T3NewThreadPane: View {
                     Image(systemName: "folder")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(T3QueuePalette.textPrimary)
-                        .frame(width: 42, height: 36)
+                        .frame(width: 40, height: 34)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -224,9 +241,13 @@ struct T3NewThreadPane: View {
                     .stroke(T3QueuePalette.border, lineWidth: 1)
             )
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 12)
+        .frame(height: 52)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(T3QueuePalette.hairline)
+                .frame(height: 0.5)
+        }
     }
 
     // MARK: - Companion Compact Hero

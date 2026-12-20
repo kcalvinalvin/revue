@@ -631,12 +631,16 @@ struct FileReaderPane: View {
     let isReviewActionBusy: Bool
     var queueBadgeCount: Int = 0
     var companionMode: CompanionThreadMode = .hidden
+    var canLandscapeSplit: Bool = false
+    var isCompactFlipToggle: Bool = false
     var hasUnsentThreadDraft: Bool = false
 
     let onToggleSidebar: @MainActor () -> Void
     var onSelectWorkspaceTab: (@MainActor (RevueWorkspaceTab) -> Void)? = nil
-    var onToggleCompanionThread: (@MainActor () -> Void)? = nil
-    var onOpenNewCompanionThread: (@MainActor () -> Void)? = nil
+    var onFlipToCode: (@MainActor () -> Void)? = nil
+    var onFlipToThreads: (@MainActor () -> Void)? = nil
+    var onToggleLandscapeSplit: (@MainActor () -> Void)? = nil
+    var onOpenNewThreadHere: (@MainActor () -> Void)? = nil
     let onRefresh: @MainActor () -> Void
     let onLoadMoreLines: @MainActor () -> Void
     let onRevealContainingFolder: @MainActor () -> Void
@@ -711,7 +715,7 @@ struct FileReaderPane: View {
     // MARK: - Top Header Bar
 
     private var topHeaderBar: some View {
-        HStack(spacing: 9) {
+        HStack(spacing: 8) {
             T3SidebarToggleButton(
                 isSidebarVisible: isSidebarVisible,
                 showActiveHighlight: true,
@@ -722,6 +726,23 @@ struct FileReaderPane: View {
                 onSelectWorkspaceTab: onSelectWorkspaceTab
             )
             .accessibilityIdentifier("revue.files.readerSidebarButton")
+
+            if let onFlipToCode, let onFlipToThreads {
+                T3WorkspaceFlipToggle(
+                    activeTab: .files,
+                    codeTab: .files,
+                    isLandscapeSplit: companionMode.isSplit,
+                    canLandscapeSplit: canLandscapeSplit,
+                    compact: isCompactFlipToggle,
+                    threadsBadgeCount: queueBadgeCount,
+                    hasLinkedThread: false,
+                    hasUnsentThreadDraft: hasUnsentThreadDraft,
+                    onSelectCode: onFlipToCode,
+                    onSelectThreads: onFlipToThreads,
+                    onNewThread: onOpenNewThreadHere,
+                    onToggleLandscapeSplit: onToggleLandscapeSplit
+                )
+            }
 
             VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 6) {
@@ -777,19 +798,10 @@ struct FileReaderPane: View {
                 .accessibilityLabel("Find in File")
             }
 
-            if let onToggleCompanionThread {
-                let openFullThreads: (@MainActor () -> Void)? = {
-                    guard let selectTab = onSelectWorkspaceTab else { return nil }
-                    return { @MainActor in selectTab(.threads) }
-                }()
-                T3CompanionThreadToggleButton(
-                    companionMode: companionMode,
-                    badgeCount: queueBadgeCount,
-                    hasLinkedThread: false,
-                    hasUnsentDraft: hasUnsentThreadDraft,
-                    onTap: onToggleCompanionThread,
-                    onOpenFullThreads: openFullThreads,
-                    onNewThread: onOpenNewCompanionThread
+            if canLandscapeSplit, let onToggleLandscapeSplit {
+                T3LandscapeSplitButton(
+                    isSplit: companionMode.isSplit,
+                    onTap: onToggleLandscapeSplit
                 )
             }
 
@@ -799,7 +811,7 @@ struct FileReaderPane: View {
 
             moreActionsMenu
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .frame(height: 52)
         .background(T3QueuePalette.canvasBackground)
         .overlay(alignment: .bottom) {
